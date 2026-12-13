@@ -52,7 +52,7 @@
 - **Automix and crossfade** — DJ-style transitions between songs, with a mixing state shown in the player during transitions.
 - **Playback speed** — play songs faster or slower from a button in the player bar, from 0.5× to 2×. The pitch goes with the speed, like a record, and lyrics stay in time.
 - **Queue and playback controls** — shuffle, repeat, autoplay, song radio, next-track prefetch, volume normalization, and output device selection.
-- **Downloads** — save songs for offline playback.
+- **Downloads** — save songs for offline playback; saved songs are marked in lists.
 
 **Lyrics and interface**
 - **Synced lyrics** — timed lyrics with provider fallbacks, timing controls, romanization and translation options.
@@ -62,7 +62,7 @@
 
 **Accounts and library**
 - **Google sign-in** — unlock your YouTube Music feed, likes, playlists, history and recommendations.
-- **Library and uploads** — access saved music and uploaded tracks where available.
+- **Library and uploads** — access saved music and uploaded tracks where available. Edit your own playlists, with a picture of your own as the cover.
 - **Listen Together / jams** — start or join a shared listening session.
 - **Spotify transfer** — bring playlists and liked music over from Spotify.
 

@@ -126,12 +126,15 @@ fn big_button(ui: &mut Ui, label: &str, accent: Color32, enabled: bool, width: f
 }
 
 fn breadcrumb(app: &mut App, ui: &mut Ui) {
-    let g = widgets::galley(ui, "Settings › Transfer from Spotify", theme::regular(13.0), theme::text_dim(), 400.0);
+    let g = widgets::galley(ui, "Settings › Account › Transfer from Spotify", theme::regular(13.0), theme::text_dim(), 400.0);
     let (rect, resp) = ui.allocate_exact_size(g.size(), Sense::click());
     let resp = named(resp, "Back to Settings").on_hover_cursor(egui::CursorIcon::PointingHand);
     let c = if resp.hovered() { theme::text() } else { theme::text_dim() };
     ui.painter().galley(rect.min, g, c);
     if resp.clicked() {
+        // Its card is in Settings' Account tab: the path says so, and the click lands there.
+        app.settings_tab = super::pages::SettingsTab::Account;
+        app.settings_search.clear();
         app.actions.push(Action::Go(Page::Settings));
     }
 }
