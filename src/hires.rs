@@ -191,6 +191,7 @@ pub struct Stream {
     pub info: Info,
     /// Already-decoded audio (Dolby Atmos out of DASH): no download to run.
     pub data: Option<Vec<u8>>,
+    pub segments: Option<(Vec<String>, Vec<f64>)>,
     pub selection: Selection,
 }
 
@@ -521,22 +522,30 @@ impl Client {
         let container = if container.is_empty() && !is_manifest(transport_line) { transport_line } else { container };
         let mime = json.get("mimeType").and_then(Value::as_str).unwrap_or("");
         if is_manifest(transport) {
-            // DASH arrives as an MPD, not a file: the Atmos E-AC-3 rendition (or the
-            // hi-res FLAC one) is fetched whole and decoded to PCM, so it plays and
-            // seeks like any other stream.
+            // DASH arrives as an MPD rather than a directly ranged media file. FLAC
+            // can open with just the manifest and initialization segment.
             let dash = matches!(transport.trim().to_ascii_lowercase().as_str(), "dash" | "mpd" | "application/dash+xml");
-            // Avoid an expensive download while fallback audio can start. When
-            // nothing else can play, the startup lookup can try within its deadline.
-            anyhow::ensure!(matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh), "a manifest rendition is deferred until needed for playback or an upgrade");
+            // Allow ordinary playback to open a known FLAC manifest. Atmos can
+            // still require a full download, so defer it when a fallback can play.
+            let progressive_playback = matches!(lookup, Lookup::Playback) && codec.eq_ignore_ascii_case("flac") && !atmos;
+            anyhow::ensure!(
+                progressive_playback || matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh),
+                "a manifest rendition is deferred until needed for playback or an upgrade",
+            );
             anyhow::ensure!(dash, "the addon returned a streaming manifest, not a file");
-            let audio = match crate::dash::fetch(http, &stated_url).await {
+            let rate_hint = json.get("sampleRate").and_then(Value::as_f64).filter(|r| *r > 0.0)
+                .map(|r| if r < 1000.0 { (r * 1000.0) as u32 } else { r as u32 });
+            let depth_hint = json.get("bitDepth").and_then(Value::as_f64).filter(|b| *b > 0.0).map(|b| b as u32);
+            let bitrate_hint = json.get("bitrate").and_then(Value::as_f64).filter(|k| *k > 0.0)
+                .map(|k| if k > 3000.0 { (k / 1000.0) as u32 } else { k as u32 });
+            let audio = match crate::dash::fetch_with_hints(http, &stated_url, rate_hint, depth_hint, bitrate_hint).await {
                 Err(e) if !matches!(lookup, Lookup::Refresh) && crate::stream::is_media_rejected(&e) => {
                     selection.invalidate().await;
                     return Box::pin(self.stream(http, manifest, candidate, atmos, Lookup::Refresh)).await;
                 }
                 result => result?,
             };
-            let size = audio.pcm.len() as u64;
+            let size = audio.source_size;
             let info = Info {
                 source: manifest.name.clone().unwrap_or_else(|| host_of(&self.base)),
                 host: host_of(&stated_url),
@@ -550,7 +559,16 @@ impl Client {
                 size,
                 duration_ms: audio.duration_ms,
             };
-            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format: Format::Pcm { rate: audio.sample_rate, channels: 2 }, info, data: Some(audio.pcm), selection };
+            let mut segments = None;
+            let format = if let Some((init, urls, starts)) = audio.progressive {
+                segments = Some((urls, starts));
+                Format::DashFlac { init, rate: audio.sample_rate }
+            } else if audio.decoded_float {
+                Format::PcmF32 { rate: audio.sample_rate, channels: 2 }
+            } else {
+                Format::Pcm { rate: audio.sample_rate, channels: 2 }
+            };
+            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format, info, data: segments.is_none().then_some(audio.pcm), segments, selection };
             return Ok(Some(stream));
         }
         let Some(format) = format_of(&codec, container, mime, &stated_url, &label) else {
@@ -594,7 +612,7 @@ impl Client {
         if info.lossless() && size < SUSPICIOUS_SIZE {
             anyhow::bail!("the addon's lossless copy is only {size} bytes, too small to be real");
         }
-        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, selection };
+        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, segments: None, selection };
         Ok(Some(stream))
     }
 
@@ -1039,6 +1057,8 @@ fn codec_name(codec: &str, format: &Format) -> String {
         Format::Aac => "AAC",
         Format::Opus => "OPUS",
         Format::Pcm { .. } => "PCM",
+        Format::PcmF32 { .. } => "PCM",
+        Format::DashFlac { .. } => "FLAC",
         Format::File { hint, .. } => match *hint {
             "flac" => "FLAC",
             "wav" => "WAV",
