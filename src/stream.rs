@@ -96,6 +96,9 @@ pub enum Format {
     File { hint: &'static str, mime: Option<String> },
     /// Interleaved signed 16-bit little-endian PCM (decoded in-process, e.g. Atmos).
     Pcm { rate: u32, channels: u16 },
+    /// Interleaved 32-bit float PCM. FLAC decodes here without first quantizing
+    /// 24-bit source samples to 16 bits.
+    PcmF32 { rate: u32, channels: u16 },
 }
 
 impl Format {
@@ -1032,6 +1035,7 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
             Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(StreamReader::new(shared), size, duration_ms)?)))
         }
         Format::Pcm { rate, channels } => Ok(TrackDecoder::Pcm(PcmSource::new(shared, rate, channels))),
+        Format::PcmF32 { rate, channels } => Ok(TrackDecoder::PcmF32(PcmF32Source::new(shared, rate, channels))),
         Format::Aac => {
             let mut reader = StreamReader::new(shared.clone());
             // Symphonia's ISO-MP4 demuxer ignores the `elst` edit list, leaving ~36 ms of leading
@@ -1241,14 +1245,14 @@ impl Stats {
                 Format::Opus => "Opus".to_owned(),
                 Format::File { hint, .. } => codec_label(hint),
                 Format::Pcm { .. } => "PCM".to_owned(),
+                Format::PcmF32 { .. } => "PCM".to_owned(),
             },
         };
         let bit_depth = info.and_then(|i| i.bit_depth);
-        let measured = (duration_ms > 0 && size != crate::hires::UNKNOWN_SIZE).then(|| (size * 8 / duration_ms) as u32);
-        let bitrate_kbps = match bit_depth {
-            Some(bits) if info.is_some_and(|i| i.lossless()) => Some(sample_rate * bits * channels as u32 / 1000),
-            _ => info.and_then(|i| i.bitrate_kbps).or(measured),
-        };
+        let measured_size = info.map_or(size, |i| i.size);
+        let measured = (duration_ms > 0 && measured_size != crate::hires::UNKNOWN_SIZE)
+            .then(|| (measured_size * 8 / duration_ms) as u32);
+        let bitrate_kbps = info.and_then(|i| i.bitrate_kbps).or(measured);
         Self { codec, bit_depth, sample_rate, channels, bitrate_kbps: bitrate_kbps.filter(|k| *k > 0) }
     }
 }
@@ -1268,6 +1272,7 @@ pub enum TrackDecoder {
     /// Boxed: its decoder state is about 11 KB.
     Opus(Box<crate::opus::OpusSource>),
     Pcm(PcmSource),
+    PcmF32(PcmF32Source),
     /// AAC from HLS segments.
     Hls(Box<crate::hls::HlsSource>),
     /// AAC in an MP4 (YouTube's, uploads, downloads, JioSaavn's), trimmed to its edit list.
@@ -1282,6 +1287,7 @@ impl Iterator for TrackDecoder {
             Self::Rodio(d) => d.next(),
             Self::Opus(d) => d.next(),
             Self::Pcm(d) => d.next(),
+            Self::PcmF32(d) => d.next(),
             Self::Hls(d) => d.next(),
             Self::Aac(d) => d.next(),
         }
@@ -1294,6 +1300,7 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.current_span_len(),
             Self::Opus(d) => d.current_span_len(),
             Self::Pcm(d) => d.current_span_len(),
+            Self::PcmF32(d) => d.current_span_len(),
             Self::Hls(d) => d.current_span_len(),
             Self::Aac(d) => d.current_span_len(),
         }
@@ -1303,6 +1310,7 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.channels(),
             Self::Opus(d) => d.channels(),
             Self::Pcm(d) => d.channels(),
+            Self::PcmF32(d) => d.channels(),
             Self::Hls(d) => d.channels(),
             Self::Aac(d) => d.channels(),
         }
@@ -1312,6 +1320,7 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.sample_rate(),
             Self::Opus(d) => d.sample_rate(),
             Self::Pcm(d) => d.sample_rate(),
+            Self::PcmF32(d) => d.sample_rate(),
             Self::Hls(d) => d.sample_rate(),
             Self::Aac(d) => d.sample_rate(),
         }
@@ -1321,6 +1330,7 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.total_duration(),
             Self::Opus(d) => d.total_duration(),
             Self::Pcm(d) => d.total_duration(),
+            Self::PcmF32(d) => d.total_duration(),
             Self::Hls(d) => d.total_duration(),
             Self::Aac(d) => d.total_duration(),
         }
@@ -1330,6 +1340,7 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.try_seek(pos),
             Self::Opus(d) => d.try_seek(pos),
             Self::Pcm(d) => d.try_seek(pos),
+            Self::PcmF32(d) => d.try_seek(pos),
             Self::Hls(d) => d.try_seek(pos),
             Self::Aac(d) => d.try_seek(pos),
         }
@@ -1348,6 +1359,60 @@ pub struct PcmSource {
     /// How much of `chunk` holds unread PCM.
     len: usize,
     at: usize,
+}
+
+/// Interleaved float PCM held by a decoded DASH FLAC rendition.
+pub struct PcmF32Source {
+    reader: StreamReader,
+    rate: u32,
+    channels: u16,
+    duration: Option<Duration>,
+    chunk: Box<[u8; CHUNK]>,
+    len: usize,
+    at: usize,
+}
+
+impl PcmF32Source {
+    fn new(shared: Arc<Shared>, rate: u32, channels: u16) -> Self {
+        let duration_ms = shared.duration_ms;
+        Self {
+            reader: StreamReader::new(shared), rate, channels,
+            duration: (duration_ms > 0).then(|| Duration::from_millis(duration_ms)),
+            chunk: Box::new([0; CHUNK]), len: 0, at: 0,
+        }
+    }
+}
+
+impl Iterator for PcmF32Source {
+    type Item = rodio::Sample;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at + 4 > self.len {
+            self.at = 0;
+            self.len = self.reader.read(&mut self.chunk[..]).ok()?;
+            if self.len == 0 { return None; }
+        }
+        let sample = f32::from_le_bytes(self.chunk[self.at..self.at + 4].try_into().ok()?);
+        self.at += 4;
+        Some(sample)
+    }
+}
+
+impl rodio::Source for PcmF32Source {
+    fn current_span_len(&self) -> Option<usize> {
+        let ch = self.channels.max(1) as usize;
+        Some((4096 / ch) * ch)
+    }
+    fn channels(&self) -> rodio::ChannelCount { std::num::NonZeroU16::new(self.channels).unwrap_or(std::num::NonZeroU16::MIN) }
+    fn sample_rate(&self) -> rodio::SampleRate { std::num::NonZeroU32::new(self.rate).unwrap_or(std::num::NonZeroU32::MIN) }
+    fn total_duration(&self) -> Option<Duration> { self.duration }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        let frame = (pos.as_secs_f64() * self.rate as f64) as u64;
+        let byte = frame * self.channels as u64 * 4;
+        self.reader.seek(SeekFrom::Start(byte)).map_err(|e| rodio::source::SeekError::Other(std::sync::Arc::new(e)))?;
+        self.at = 0;
+        self.len = 0;
+        Ok(())
+    }
 }
 
 /// Two spans of the resampler's view at stereo, and past that just a slice of a block.
@@ -1415,6 +1480,30 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rodio::Source;
+
+    #[test]
+    fn float_pcm_keeps_hi_res_samples_without_sixteen_bit_quantization() {
+        let expected = [0.000_000_2f32, -0.375_000_03, 0.875_000_06, -1.0];
+        let bytes = expected.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let shared = super::Shared::from_bytes_with_format(
+            bytes, 0, None, super::Format::PcmF32 { rate: 96_000, channels: 2 }, None,
+        );
+        let actual: Vec<_> = super::PcmF32Source::new(shared, 96_000, 2).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn addon_bitrate_uses_encoded_source_metadata() {
+        let info = crate::hires::Info {
+            source: "fixture".into(), host: "media.example".into(), codec: "FLAC".into(),
+            quality: "Hi-Res Lossless".into(), bitrate_kbps: None, sample_rate: Some(96_000),
+            bit_depth: Some(24), channels: Some(2), atmos: false, size: 1_000, duration_ms: 1_000,
+        };
+        let stats = super::Stats::from_parts(
+            &super::Format::PcmF32 { rate: 96_000, channels: 2 }, Some(&info), 768_000, 1_000, 96_000, 2,
+        );
+        assert_eq!(stats.bitrate_kbps, Some(8));
+    }
 
     #[test]
     fn backup_offer_requires_both_a_bot_check_and_a_refused_stream() {

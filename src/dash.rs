@@ -11,7 +11,7 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
@@ -30,8 +30,12 @@ const CDN_PARALLEL: usize = 6;
 const ADDON_PARALLEL: usize = 3;
 
 pub struct Audio {
-    /// Interleaved stereo 16-bit PCM, little-endian.
+    /// Interleaved PCM. FLAC is float32 to retain its decoded 24-bit precision;
+    /// Dolby keeps the existing signed 16-bit downmix.
     pub pcm: Vec<u8>,
+    pub decoded_float: bool,
+    /// Bytes fetched from the encoded rendition, as distinct from decoded PCM size.
+    pub source_size: u64,
     pub sample_rate: u32,
     pub duration_ms: u64,
     pub bitrate_kbps: u32,
@@ -43,24 +47,53 @@ pub struct Audio {
 
 /// Fetch the manifest's Dolby (E-)AC-3 or FLAC rendition and decode it to stereo PCM.
 pub async fn fetch(http: &reqwest::Client, mpd_url: &str) -> anyhow::Result<Audio> {
+    fetch_with_hints(http, mpd_url, None, None, None).await
+}
+
+/// Addon metadata fills in MPDs that omit format details; explicit MPD values
+/// remain authoritative.
+pub async fn fetch_with_hints(
+    http: &reqwest::Client,
+    mpd_url: &str,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u32>,
+    bitrate_kbps: Option<u32>,
+) -> anyhow::Result<Audio> {
+    let started = std::time::Instant::now();
     let text = http.get(mpd_url).timeout(FETCH_TIMEOUT).header("User-Agent", crate::hires::agent()).send().await.map_err(wire)?.error_for_status().map_err(wire)?.text().await.map_err(wire)?;
-    let plan = Plan::parse(&text, mpd_url)?;
+    let manifest_fetch_ms = started.elapsed().as_millis();
+    let parse_started = std::time::Instant::now();
+    let plan = Plan::parse_with_hints(&text, mpd_url, sample_rate, bit_depth, bitrate_kbps)?;
+    log::debug!("DASH manifest ready: segments={} fetch_ms={} parse_ms={}", plan.segments.len(), manifest_fetch_ms, parse_started.elapsed().as_millis());
     // The host the rendition comes from decides the pace. A CDN spreads a file
     // wide enough for parallel lanes; an addon serving its own audio (the MPD
     // host matching the addon host that handed it out) is carrying every byte
     // through one small origin and gets the gentle walk.
     let lanes = if serves_own_audio(mpd_url) { ADDON_PARALLEL } else { CDN_PARALLEL };
-    let mut bytes = Vec::new();
     let init = get(http, &plan.init).await?;
-    bytes.extend_from_slice(&init);
-    let mut stream = futures_util::stream::iter(plan.segments.into_iter().map(|u| {
+    let segments_started = std::time::Instant::now();
+    let mut fetched_bytes = init.len();
+    let mut stream = futures_util::stream::iter(plan.segments.into_iter().enumerate().map(|(idx, u)| {
         let http = http.clone();
-        async move { get(&http, &u).await }
-    })).buffered(lanes);
-    while let Some(part) = stream.next().await {
-        let part = part?;
-        anyhow::ensure!(bytes.len() + part.len() <= MAX_BYTES, "the rendition is too large");
-        bytes.extend_from_slice(&part);
+        async move { (idx, get(&http, &u).await) }
+    })).buffer_unordered(lanes);
+    let mut parts: Vec<Option<bytes::Bytes>> = Vec::new();
+    while let Some((idx, result)) = stream.next().await {
+        let part = result?;
+        if idx == 0 {
+            log::debug!("DASH first audio segment ready: bytes={} elapsed_ms={}", part.len(), segments_started.elapsed().as_millis());
+        }
+        fetched_bytes = fetched_bytes.saturating_add(part.len());
+        anyhow::ensure!(fetched_bytes <= MAX_BYTES, "the rendition is too large");
+        if parts.len() <= idx { parts.resize_with(idx + 1, || None); }
+        parts[idx] = Some(part);
+    }
+    let download_ms = segments_started.elapsed().as_millis().max(1);
+    log::debug!("DASH segments ready: count={} bytes={} concurrency={} elapsed_ms={} throughput_kbps={}", parts.len(), fetched_bytes, lanes, download_ms, fetched_bytes as u128 * 8 / download_ms);
+    let mut encoded = Vec::with_capacity(parts.len() + 1);
+    encoded.push(init);
+    for part in parts {
+        encoded.push(part.ok_or_else(|| anyhow::anyhow!("a DASH segment was not received"))?);
     }
     let kind = plan.kind;
     let stated_rate = plan.sample_rate;
@@ -68,17 +101,28 @@ pub async fn fetch(http: &reqwest::Client, mpd_url: &str) -> anyhow::Result<Audi
     let bandwidth = plan.bandwidth;
     // The decoders write the little-endian bytes the player reads straight off, so the
     // sample vector is never held alongside a byte copy of itself.
+    let source_size = fetched_bytes as u64;
+    let decode_started = std::time::Instant::now();
     let (pcm, sample_rate) = tokio::task::spawn_blocking(move || match kind {
-        Kind::Dolby => decode(&bytes),
-        Kind::Flac => decode_flac(bytes),
+        Kind::Dolby => {
+            let mut bytes = Vec::with_capacity(source_size as usize);
+            for part in encoded { bytes.extend_from_slice(&part); }
+            decode(&bytes)
+        }
+        Kind::Flac => decode_flac(encoded),
     }).await??;
+    log::debug!("DASH decode complete: elapsed_ms={} pcm_bytes={}", decode_started.elapsed().as_millis(), pcm.len());
     anyhow::ensure!(!pcm.is_empty(), "the rendition decoded to nothing");
     let sample_rate = if sample_rate > 0 { sample_rate } else { stated_rate };
     anyhow::ensure!(sample_rate > 0, "the rendition states no sample rate");
-    // `pcm` counts bytes: stereo frames are four of them.
-    let duration_ms = pcm.len() as u64 / 4 * 1000 / sample_rate as u64;
+    // FLAC's decoded float samples use eight bytes per stereo frame; Dolby's
+    // existing i16 downmix uses four.
+    let decoded_float = kind == Kind::Flac;
+    let duration_ms = pcm.len() as u64 / if decoded_float { 8 } else { 4 } * 1000 / sample_rate as u64;
     Ok(Audio {
         pcm,
+        decoded_float,
+        source_size,
         sample_rate,
         duration_ms,
         bitrate_kbps: bandwidth / 1000,
@@ -171,6 +215,10 @@ struct Plan {
 
 impl Plan {
     fn parse(xml: &str, mpd_url: &str) -> anyhow::Result<Self> {
+        Self::parse_with_hints(xml, mpd_url, None, None, None)
+    }
+
+    fn parse_with_hints(xml: &str, mpd_url: &str, rate_hint: Option<u32>, depth_hint: Option<u32>, bitrate_hint: Option<u32>) -> anyhow::Result<Self> {
         let doc = roxmltree::Document::parse(xml)?;
         let mpd = doc.root_element();
         anyhow::ensure!(mpd.tag_name().name() == "MPD", "not a DASH manifest");
@@ -192,11 +240,11 @@ impl Plan {
         let (set, rep) = reps.into_iter().find(|(_, r)| rank(r.attribute("codecs").unwrap_or("")) < 3).ok_or_else(|| anyhow::anyhow!("the manifest has no Dolby or FLAC rendition"))?;
         let codecs = rep.attribute("codecs").unwrap_or("");
         let kind = if codecs.contains("ec-3") || codecs.contains("ac-3") { Kind::Dolby } else { Kind::Flac };
-        let bandwidth = rep.attribute("bandwidth").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let bandwidth = rep.attribute("bandwidth").and_then(|v| v.parse().ok()).or_else(|| bitrate_hint.map(|k| k.saturating_mul(1000))).unwrap_or(0);
         // The representation id carries `NAME,samplerate,bits` when the attributes don't.
         let id_field = |n: usize| rep.attribute("id").and_then(|id| id.split(',').nth(n)).and_then(|v| v.trim().parse::<u32>().ok());
-        let sample_rate = rep.attribute("audioSamplingRate").or_else(|| set.attribute("audioSamplingRate")).and_then(|v| v.parse().ok()).or_else(|| id_field(1)).unwrap_or(match kind { Kind::Dolby => 48_000, Kind::Flac => 44_100 });
-        let bit_depth = rep.attribute("audioBitsPerSample").or_else(|| set.attribute("audioBitsPerSample")).and_then(|v| v.parse().ok()).or_else(|| id_field(2)).unwrap_or(16);
+        let sample_rate = rep.attribute("audioSamplingRate").or_else(|| set.attribute("audioSamplingRate")).and_then(|v| v.parse().ok()).or_else(|| id_field(1)).or(rate_hint).unwrap_or(match kind { Kind::Dolby => 48_000, Kind::Flac => 44_100 });
+        let bit_depth = rep.attribute("audioBitsPerSample").or_else(|| set.attribute("audioBitsPerSample")).and_then(|v| v.parse().ok()).or_else(|| id_field(2)).or(depth_hint).unwrap_or(16);
         // SegmentTemplate and BaseURL may sit on any level from the representation up.
         fn up<'a, 'i>(n: roxmltree::Node<'a, 'i>, tag: &str) -> Option<roxmltree::Node<'a, 'i>> {
             let mut cur = Some(n);
@@ -261,6 +309,7 @@ impl Plan {
                     r as u64 + 1
                 };
                 for _ in 0..count {
+                    anyhow::ensure!(segments.len() < 100_000, "the rendition lists too many segments");
                     segments.push(address(media, number, time)?);
                     time += d;
                     number += 1;
@@ -337,11 +386,70 @@ fn decode(bytes: &[u8]) -> anyhow::Result<(Vec<u8>, u32)> {
     Ok((pcm, rate))
 }
 
-/// The FLAC track inside the (fragmented) MP4, decoded to interleaved stereo 16-bit
-/// little-endian PCM. Takes the rendition by value: the reader symphonia probes wants
-/// to own it, and borrowing would mean holding a second copy of the whole file.
-fn decode_flac(bytes: Vec<u8>) -> anyhow::Result<(Vec<u8>, u32)> {
-    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+/// A seekable view over the init segment and media fragments. Symphonia's MP4
+/// reader can cross fragment boundaries without first copying the encoded track.
+struct SegmentedBytes {
+    parts: Vec<bytes::Bytes>,
+    starts: Vec<u64>,
+    len: u64,
+    pos: u64,
+}
+
+impl SegmentedBytes {
+    fn new(parts: Vec<bytes::Bytes>) -> Self {
+        let parts: Vec<_> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+        let mut starts = Vec::with_capacity(parts.len() + 1);
+        starts.push(0);
+        for part in &parts {
+            starts.push(starts.last().copied().unwrap_or_default() + part.len() as u64);
+        }
+        let len = starts.last().copied().unwrap_or_default();
+        Self { parts, starts, len, pos: 0 }
+    }
+}
+
+impl std::io::Read for SegmentedBytes {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() || self.pos >= self.len { return Ok(0); }
+        let mut written = 0;
+        while written < out.len() && self.pos < self.len {
+            let idx = self.starts.partition_point(|&start| start <= self.pos).saturating_sub(1);
+            let offset = (self.pos - self.starts[idx]) as usize;
+            let part = &self.parts[idx];
+            let count = (part.len() - offset).min(out.len() - written);
+            out[written..written + count].copy_from_slice(&part[offset..offset + count]);
+            written += count;
+            self.pos += count as u64;
+        }
+        Ok(written)
+    }
+}
+
+impl std::io::Seek for SegmentedBytes {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        let pos = match from {
+            std::io::SeekFrom::Start(pos) => pos as i128,
+            std::io::SeekFrom::Current(off) => self.pos as i128 + off as i128,
+            std::io::SeekFrom::End(off) => self.len as i128 + off as i128,
+        };
+        if pos < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start"));
+        }
+        self.pos = pos as u64;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for SegmentedBytes {
+    fn is_seekable(&self) -> bool { true }
+    fn byte_len(&self) -> Option<u64> { Some(self.len) }
+}
+
+/// The FLAC track inside the (fragmented) MP4, decoded to interleaved stereo float32
+/// PCM. The encoded fragments stay separate and aren't copied into a second
+/// whole-track buffer.
+fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32)> {
+    let mss = MediaSourceStream::new(Box::new(SegmentedBytes::new(parts)), Default::default());
     let mut hint = Hint::new();
     hint.mime_type("audio/mp4");
     let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())?;
@@ -357,7 +465,6 @@ fn decode_flac(bytes: Vec<u8>) -> anyhow::Result<(Vec<u8>, u32)> {
     let mut pcm: Vec<u8> = Vec::new();
     // Reused across frames, re-made only when a later frame needs more room.
     let mut buf: Option<SampleBuffer<f32>> = None;
-    let sample = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0) as i16;
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -387,14 +494,14 @@ fn decode_flac(bytes: Vec<u8>) -> anyhow::Result<(Vec<u8>, u32)> {
         let samples = sb.samples();
         if channels < 2 {
             for &s in samples {
-                let v = sample(s).to_le_bytes();
+                let v = s.to_le_bytes();
                 pcm.extend_from_slice(&v);
                 pcm.extend_from_slice(&v);
             }
         } else {
             for frame in samples.chunks_exact(channels) {
-                pcm.extend_from_slice(&sample(frame[0]).to_le_bytes());
-                pcm.extend_from_slice(&sample(frame[1]).to_le_bytes());
+                pcm.extend_from_slice(&frame[0].to_le_bytes());
+                pcm.extend_from_slice(&frame[1].to_le_bytes());
             }
         }
     }
@@ -492,10 +599,22 @@ mod tests {
             </Representation>
           </AdaptationSet></Period>
         </MPD>"#;
-        let plan = Plan::parse(xml, "https://cdn.example.com/album/manifest.mpd").unwrap();
+        // Addon MPDs often use opaque, extensionless ticket URLs.
+        let plan = Plan::parse(xml, "https://cdn.example.com/album/stream").unwrap();
         assert_eq!(plan.init, "https://cdn.example.com/album/init.mp4");
         assert_eq!(plan.segments, vec!["https://cdn.example.com/album/seg-1.m4s"]);
         assert_eq!(plan.bandwidth, 769_208);
+    }
+
+    #[test]
+    fn addon_format_hints_fill_manifest_gaps() {
+        let xml = r#"<MPD mediaPresentationDuration="PT2S"><Period><AdaptationSet mimeType="audio/mp4">
+          <Representation id="flac" codecs="flac"><SegmentTemplate timescale="1000" initialization="init" media="part-$Number$.m4s" duration="2000"/></Representation>
+        </AdaptationSet></Period></MPD>"#;
+        let plan = Plan::parse_with_hints(xml, "https://media.example/manifest", Some(96_000), Some(24), Some(2304)).unwrap();
+        assert_eq!(plan.sample_rate, 96_000);
+        assert_eq!(plan.bit_depth, 24);
+        assert_eq!(plan.bandwidth, 2_304_000);
     }
 
     #[test]
@@ -508,6 +627,20 @@ mod tests {
         bytes.extend_from_slice(b"mdat");
         bytes.extend_from_slice(&[1, 2, 3, 4]);
         assert_eq!(mdat_payloads(&bytes), vec![&[1u8, 2, 3, 4][..]]);
+    }
+
+    #[test]
+    fn segmented_mp4_reader_crosses_fragments_and_seeks() {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut source = SegmentedBytes::new(vec![bytes::Bytes::from_static(b"init"), bytes::Bytes::from_static(b"-frag"), bytes::Bytes::from_static(b"-tail")]);
+        let mut all = [0; 14];
+        source.read_exact(&mut all).unwrap();
+        assert_eq!(&all, b"init-frag-tail");
+        source.seek(SeekFrom::Start(3)).unwrap();
+        let mut crossing = [0; 5];
+        source.read_exact(&mut crossing).unwrap();
+        assert_eq!(&crossing, b"t-fra");
+        assert_eq!(source.seek(SeekFrom::End(-4)).unwrap(), 10);
     }
 
     #[test]
