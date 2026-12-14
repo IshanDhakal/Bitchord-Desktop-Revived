@@ -41,6 +41,8 @@ const HEAD_BLOCKS: usize = 2;
 const WINDOWED_FROM: u64 = 40 * 1024 * 1024;
 const AHEAD: usize = 40;
 const BEHIND: usize = 8;
+const DASH_AHEAD: usize = 6;
+const MAX_DASH_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Block `idx`'s first byte in a file.
 fn block_start(idx: usize) -> u64 {
@@ -99,6 +101,7 @@ pub enum Format {
     /// Interleaved 32-bit float PCM. FLAC decodes here without first quantizing
     /// 24-bit source samples to 16 bits.
     PcmF32 { rate: u32, channels: u16 },
+    DashFlac { init: Bytes, rate: u32 },
 }
 
 impl Format {
@@ -134,6 +137,7 @@ struct Inner {
     /// what's near these).
     wants: Vec<(u64, usize)>,
     windowed: bool,
+    dash: bool,
     /// Blocks fetched at least once, and how many: the download counts as finished
     /// once each was, even if a windowed file has dropped some since.
     ever: Vec<bool>,
@@ -143,6 +147,10 @@ struct Inner {
 impl Inner {
     /// Whether block `i` belongs in memory now.
     fn in_window(&self, i: usize) -> bool {
+        if self.dash {
+            let near = |w| i + 1 >= w && i < w + DASH_AHEAD;
+            return if self.wants.is_empty() { near(0) } else { self.wants.iter().any(|&(_, w)| near(w)) };
+        }
         !self.windowed || self.wants.is_empty() || self.wants.iter().any(|&(_, w)| i + BEHIND >= w && i < w + AHEAD)
     }
 }
@@ -208,6 +216,17 @@ impl Shared {
         Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, Format::Aac, None, false, Some(starts.into()), head_only)
     }
 
+    pub fn dash(starts: Vec<f64>, duration_ms: u64, format: Format, info: Option<crate::hires::Info>, head_only: bool) -> Arc<Self> {
+        Self::build(starts.len(), 0, true, duration_ms, None, format, info, false, Some(starts.into()), head_only)
+    }
+
+    pub(crate) fn dash_decode_failed(&self) {
+        if !self.is_stopped() {
+            self.fail("could not decode a DASH audio fragment".into(), false);
+            self.changed.notify_waiters();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(n: usize, total: u64, windowed: bool, duration_ms: u64, loudness_db: Option<f32>, format: Format, info: Option<crate::hires::Info>, feed: bool, segments: Option<Arc<[f64]>>, head_only: bool) -> Arc<Self> {
         let limit = if head_only { HEAD_BLOCKS.min(n) } else { n };
@@ -225,6 +244,7 @@ impl Shared {
                 limit,
                 wants: Vec::new(),
                 windowed,
+                dash: matches!(format, Format::DashFlac { .. }),
                 ever: vec![false; n],
                 fetched: 0,
             }),
@@ -518,6 +538,7 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
     let _done = DownloadDone(&shared.done);
     let addon = refresh.as_ref().is_some_and(|r| r.once);
     let segments = shared.segments.as_ref().map(|s| s.len());
+    let dash = matches!(shared.format, Format::DashFlac { .. });
     let transport_stream = matches!(&media, Media::TransportStream(_));
     // YouTube sometimes ends a Safari playlist with an empty segment shorter
     // than one AAC frame (e.g. 2 ms).
@@ -604,17 +625,39 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
                     // A refreshed URL is tied to the address that resolved it, which is the
                     // current shared client's (a proxy may have switched exits since).
                     let client = if version > 0 { crate::proxy::http() } else { http.clone() };
-                    let res = if idx >= FAIL_FROM.load(std::sync::atomic::Ordering::Relaxed) {
-                        Err(anyhow::anyhow!("simulated network failure"))
-                    } else if segments.is_none() && idx >= REFUSE_FROM.load(std::sync::atomic::Ordering::Relaxed) {
-                        Err(anyhow::Error::new(SimulatedRefusal))
-                    } else {
-                        match ranging {
-                            Ranging::Query if segments.is_none() => fetch(&client, &url, &ua, expect).await,
-                            Ranging::Header if segments.is_none() => fetch_range(&client, &url, &ua, a, b, shared.total).await,
-                            _ => fetch(&client, &url, &ua, None).await,
+                    let request = async {
+                        if idx >= FAIL_FROM.load(std::sync::atomic::Ordering::Relaxed) {
+                            Err(anyhow::anyhow!("simulated network failure"))
+                        } else if segments.is_none() && idx >= REFUSE_FROM.load(std::sync::atomic::Ordering::Relaxed) {
+                            Err(anyhow::Error::new(SimulatedRefusal))
+                        } else {
+                            match ranging {
+                                Ranging::Query if segments.is_none() => fetch(&client, &url, &ua, expect).await,
+                                Ranging::Header if segments.is_none() => fetch_range(&client, &url, &ua, a, b, shared.total).await,
+                                _ => fetch_limited(&client, &url, &ua, None, if dash { MAX_DASH_SEGMENT_BYTES } else { usize::MAX }).await,
+                            }
                         }
                     };
+                    tokio::pin!(request);
+                    let res = loop {
+                        let changed = shared.changed.notified();
+                        tokio::pin!(changed);
+                        changed.as_mut().enable();
+                        if dash {
+                            let mut inner = shared.inner.lock().unwrap();
+                            if inner.cancelled || inner.error.is_some() || !inner.in_window(idx) {
+                                inner.in_flight[idx] = false;
+                                drop(inner);
+                                shared.changed.notify_waiters();
+                                break None;
+                            }
+                        }
+                        tokio::select! {
+                            result = &mut request => break Some(result),
+                            _ = &mut changed, if dash => {}
+                        }
+                    };
+                    let Some(res) = res else { break };
                     // A Safari segment carries AAC and video in MPEG-TS: only the AAC is
                     // buffered, in place of the segment itself. An empty final segment is
                     // the playlist's own oddity, kept empty as it is.
@@ -647,7 +690,7 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
                         Err(e) if unresponsive(&e) && slot.fall_back(host_of(&url).unwrap_or_default()).await => {
                             log::warn!("{what}: {e:#}");
                         }
-                        Err(e) if attempt < RETRIES => {
+                        Err(e) if attempt < if dash { 2 } else { RETRIES } => {
                             if shared.is_stopped() {
                                 break;
                             }
@@ -821,6 +864,10 @@ pub async fn probe_feed(http: &reqwest::Client, url: &str, ua: &str) -> anyhow::
 
 /// `expect`: the exact length a range must come back with (a segment's isn't known).
 async fn fetch(http: &reqwest::Client, url: &str, ua: &str, expect: Option<u64>) -> anyhow::Result<Bytes> {
+    fetch_limited(http, url, ua, expect, usize::MAX).await
+}
+
+async fn fetch_limited(http: &reqwest::Client, url: &str, ua: &str, expect: Option<u64>, limit: usize) -> anyhow::Result<Bytes> {
     let stalled = || anyhow::Error::new(Stalled);
     // Errors leave the URL out: it carries the client's IP address and signatures (logs).
     let mut resp = tokio::time::timeout(STALL, http.get(url).header("User-Agent", ua).send())
@@ -828,8 +875,11 @@ async fn fetch(http: &reqwest::Client, url: &str, ua: &str, expect: Option<u64>)
         .map_err(|_| stalled())?
         .and_then(reqwest::Response::error_for_status)
         .map_err(reqwest::Error::without_url)?;
-    let mut buf = bytes::BytesMut::with_capacity(expect.or(resp.content_length()).unwrap_or(0) as usize);
+    let capacity = expect.or(resp.content_length()).unwrap_or(0);
+    anyhow::ensure!(capacity <= limit as u64, "audio segment too large");
+    let mut buf = bytes::BytesMut::with_capacity(capacity as usize);
     while let Some(chunk) = tokio::time::timeout(STALL, resp.chunk()).await.map_err(|_| stalled())?.map_err(reqwest::Error::without_url)? {
+        anyhow::ensure!(chunk.len() <= limit - buf.len(), "audio segment too large");
         buf.extend_from_slice(&chunk);
     }
     if let Some(expect) = expect {
@@ -1018,6 +1068,10 @@ impl Seek for StreamReader {
 pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
     if let Some(starts) = shared.segments.clone() {
         let duration_ms = shared.duration_ms;
+        if let Format::DashFlac { init, rate } = &shared.format {
+            let source = crate::dash::Source::new(shared.clone(), init.clone(), starts, *rate, seekable)?;
+            return Ok(TrackDecoder::DashFlac(Box::new(source)));
+        }
         return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(StreamReader::new(shared), starts, duration_ms)?)));
     }
     let size = shared.total;
@@ -1030,6 +1084,7 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
         return Ok(TrackDecoder::Rodio(builder.build()?));
     }
     match shared.format {
+        Format::DashFlac { .. } => anyhow::bail!("DASH stream has no timeline"),
         Format::Opus => {
             let duration_ms = shared.duration_ms;
             Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(StreamReader::new(shared), size, duration_ms)?)))
@@ -1246,6 +1301,7 @@ impl Stats {
                 Format::File { hint, .. } => codec_label(hint),
                 Format::Pcm { .. } => "PCM".to_owned(),
                 Format::PcmF32 { .. } => "PCM".to_owned(),
+                Format::DashFlac { .. } => "FLAC".to_owned(),
             },
         };
         let bit_depth = info.and_then(|i| i.bit_depth);
@@ -1273,6 +1329,7 @@ pub enum TrackDecoder {
     Opus(Box<crate::opus::OpusSource>),
     Pcm(PcmSource),
     PcmF32(PcmF32Source),
+    DashFlac(Box<crate::dash::Source>),
     /// AAC from HLS segments.
     Hls(Box<crate::hls::HlsSource>),
     /// AAC in an MP4 (YouTube's, uploads, downloads, JioSaavn's), trimmed to its edit list.
@@ -1288,6 +1345,7 @@ impl Iterator for TrackDecoder {
             Self::Opus(d) => d.next(),
             Self::Pcm(d) => d.next(),
             Self::PcmF32(d) => d.next(),
+            Self::DashFlac(d) => d.next(),
             Self::Hls(d) => d.next(),
             Self::Aac(d) => d.next(),
         }
@@ -1301,6 +1359,7 @@ impl rodio::Source for TrackDecoder {
             Self::Opus(d) => d.current_span_len(),
             Self::Pcm(d) => d.current_span_len(),
             Self::PcmF32(d) => d.current_span_len(),
+            Self::DashFlac(d) => d.current_span_len(),
             Self::Hls(d) => d.current_span_len(),
             Self::Aac(d) => d.current_span_len(),
         }
@@ -1311,6 +1370,7 @@ impl rodio::Source for TrackDecoder {
             Self::Opus(d) => d.channels(),
             Self::Pcm(d) => d.channels(),
             Self::PcmF32(d) => d.channels(),
+            Self::DashFlac(d) => d.channels(),
             Self::Hls(d) => d.channels(),
             Self::Aac(d) => d.channels(),
         }
@@ -1321,6 +1381,7 @@ impl rodio::Source for TrackDecoder {
             Self::Opus(d) => d.sample_rate(),
             Self::Pcm(d) => d.sample_rate(),
             Self::PcmF32(d) => d.sample_rate(),
+            Self::DashFlac(d) => d.sample_rate(),
             Self::Hls(d) => d.sample_rate(),
             Self::Aac(d) => d.sample_rate(),
         }
@@ -1331,6 +1392,7 @@ impl rodio::Source for TrackDecoder {
             Self::Opus(d) => d.total_duration(),
             Self::Pcm(d) => d.total_duration(),
             Self::PcmF32(d) => d.total_duration(),
+            Self::DashFlac(d) => d.total_duration(),
             Self::Hls(d) => d.total_duration(),
             Self::Aac(d) => d.total_duration(),
         }
@@ -1341,6 +1403,7 @@ impl rodio::Source for TrackDecoder {
             Self::Opus(d) => d.try_seek(pos),
             Self::Pcm(d) => d.try_seek(pos),
             Self::PcmF32(d) => d.try_seek(pos),
+            Self::DashFlac(d) => d.try_seek(pos),
             Self::Hls(d) => d.try_seek(pos),
             Self::Aac(d) => d.try_seek(pos),
         }

@@ -33,6 +33,7 @@ pub struct Audio {
     /// Interleaved PCM. FLAC is float32 to retain its decoded 24-bit precision;
     /// Dolby keeps the existing signed 16-bit downmix.
     pub pcm: Vec<u8>,
+    pub progressive: Option<(bytes::Bytes, Vec<String>, Vec<f64>)>,
     pub decoded_float: bool,
     /// Bytes fetched from the encoded rendition, as distinct from decoded PCM size.
     pub source_size: u64,
@@ -60,10 +61,12 @@ pub async fn fetch_with_hints(
     bitrate_kbps: Option<u32>,
 ) -> anyhow::Result<Audio> {
     let started = std::time::Instant::now();
-    let text = http.get(mpd_url).timeout(FETCH_TIMEOUT).header("User-Agent", crate::hires::agent()).send().await.map_err(wire)?.error_for_status().map_err(wire)?.text().await.map_err(wire)?;
+    let response = http.get(mpd_url).timeout(FETCH_TIMEOUT).header("User-Agent", crate::hires::agent()).send().await.map_err(wire)?.error_for_status().map_err(wire)?;
+    let base = response.url().clone();
+    let text = response.text().await.map_err(wire)?;
     let manifest_fetch_ms = started.elapsed().as_millis();
     let parse_started = std::time::Instant::now();
-    let plan = Plan::parse_with_hints(&text, mpd_url, sample_rate, bit_depth, bitrate_kbps)?;
+    let plan = Plan::parse_with_hints(&text, base.as_str(), sample_rate, bit_depth, bitrate_kbps)?;
     log::debug!("DASH manifest ready: segments={} fetch_ms={} parse_ms={}", plan.segments.len(), manifest_fetch_ms, parse_started.elapsed().as_millis());
     // The host the rendition comes from decides the pace. A CDN spreads a file
     // wide enough for parallel lanes; an addon serving its own audio (the MPD
@@ -71,6 +74,16 @@ pub async fn fetch_with_hints(
     // through one small origin and gets the gentle walk.
     let lanes = if serves_own_audio(mpd_url) { ADDON_PARALLEL } else { CDN_PARALLEL };
     let init = get(http, &plan.init).await?;
+    if plan.kind == Kind::Flac && plan.duration_ms > 0 && plan.starts.windows(2).all(|w| w[0] < w[1]) {
+        let origin = plan.starts[0];
+        return Ok(Audio {
+            pcm: Vec::new(), decoded_float: true, source_size: 0,
+            sample_rate: plan.sample_rate, duration_ms: plan.duration_ms,
+            bitrate_kbps: plan.bandwidth / 1000, bit_depth: plan.bit_depth,
+            codec: "FLAC", atmos: false,
+            progressive: Some((init, plan.segments, plan.starts.into_iter().map(|t| t - origin).collect())),
+        });
+    }
     let segments_started = std::time::Instant::now();
     let mut fetched_bytes = init.len();
     let mut stream = futures_util::stream::iter(plan.segments.into_iter().enumerate().map(|(idx, u)| {
@@ -121,6 +134,7 @@ pub async fn fetch_with_hints(
     let duration_ms = pcm.len() as u64 / if decoded_float { 8 } else { 4 } * 1000 / sample_rate as u64;
     Ok(Audio {
         pcm,
+        progressive: None,
         decoded_float,
         source_size,
         sample_rate,
@@ -207,6 +221,8 @@ enum Kind {
 struct Plan {
     init: String,
     segments: Vec<String>,
+    starts: Vec<f64>,
+    duration_ms: u64,
     bandwidth: u32,
     kind: Kind,
     sample_rate: u32,
@@ -294,6 +310,8 @@ impl Plan {
         let init = address(template.attribute("initialization").ok_or_else(|| anyhow::anyhow!("no initialization segment"))?, start, 0)?;
         let media = template.attribute("media").ok_or_else(|| anyhow::anyhow!("no media template"))?;
         let mut segments = Vec::new();
+        let mut starts = Vec::new();
+        anyhow::ensure!(timescale > 0, "invalid DASH timescale");
         if let Some(timeline) = template.children().find(|n| n.has_tag_name("SegmentTimeline")) {
             let (mut time, mut number) = (0u64, start);
             for s in timeline.children().filter(|n| n.has_tag_name("S")) {
@@ -301,6 +319,7 @@ impl Plan {
                     time = t;
                 }
                 let d: u64 = s.attribute("d").and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("a segment has no duration"))?;
+                anyhow::ensure!(d > 0, "invalid DASH segment duration");
                 let r: i64 = s.attribute("r").and_then(|v| v.parse().ok()).unwrap_or(0);
                 let count = if r < 0 {
                     // Repeats until the period ends.
@@ -310,21 +329,24 @@ impl Plan {
                 };
                 for _ in 0..count {
                     anyhow::ensure!(segments.len() < 100_000, "the rendition lists too many segments");
+                    starts.push(time as f64 / timescale as f64);
                     segments.push(address(media, number, time)?);
                     time += d;
                     number += 1;
                 }
             }
         } else if let Some(d) = template.attribute("duration").and_then(|v| v.parse::<u64>().ok()) {
+            anyhow::ensure!(d > 0, "invalid DASH segment duration");
             let total = period_ms as u128 * timescale as u128 / 1000;
             let count = total.div_ceil(d as u128) as u64;
             anyhow::ensure!(count > 0 && count < 100_000, "the rendition's length is unknown");
             for i in 0..count {
+                starts.push(i as f64 * d as f64 / timescale as f64);
                 segments.push(address(media, start + i, i * d)?);
             }
         }
         anyhow::ensure!(!segments.is_empty(), "the rendition lists no segments");
-        Ok(Self { init, segments, bandwidth, kind, sample_rate, bit_depth })
+        Ok(Self { init, segments, starts, duration_ms: period_ms, bandwidth, kind, sample_rate, bit_depth })
     }
 }
 
@@ -630,6 +652,28 @@ mod tests {
     }
 
     #[test]
+    fn flac_fragments_decode_without_the_rest_of_the_track() {
+        // A generated 96 kHz, 24-bit signal below one 16-bit quantization step.
+        let file = bytes::Bytes::from_static(include_bytes!("../tests/fixtures/dash-flac.mp4"));
+        let mut fragments = Vec::new();
+        let mut pos = 0;
+        while pos + 8 <= file.len() {
+            let size = u32::from_be_bytes(file[pos..pos + 4].try_into().unwrap()) as usize;
+            if &file[pos + 4..pos + 8] == b"moof" {
+                fragments.push(pos);
+            }
+            pos += size;
+        }
+        assert!(fragments.len() >= 3);
+        for pair in fragments.windows(2) {
+            let (pcm, rate) = decode_flac(vec![file.slice(..fragments[0]), file.slice(pair[0]..pair[1])]).unwrap();
+            assert_eq!(rate, 96_000);
+            assert!(!pcm.is_empty());
+            assert_eq!(f32::from_le_bytes(pcm[..4].try_into().unwrap()), 2.0 / 8_388_608.0);
+        }
+    }
+
+    #[test]
     fn segmented_mp4_reader_crosses_fragments_and_seeks() {
         use std::io::{Read, Seek, SeekFrom};
         let mut source = SegmentedBytes::new(vec![bytes::Bytes::from_static(b"init"), bytes::Bytes::from_static(b"-frag"), bytes::Bytes::from_static(b"-tail")]);
@@ -692,5 +736,87 @@ mod tests {
             let mut dec = crate::stream::decoder(shared, false).unwrap();
             assert!(dec.by_ref().take(4800).count() == 4800);
         });
+    }
+}
+
+/// Decodes one FLAC fragment at a time. FLAC frames do not depend on samples
+/// from earlier fragments, so a seek can start with the fragment it needs.
+pub struct Source {
+    shared: std::sync::Arc<crate::stream::Shared>,
+    reader: crate::stream::StreamReader,
+    init: bytes::Bytes,
+    starts: std::sync::Arc<[f64]>,
+    rate: u32,
+    next: usize,
+    pcm: Vec<u8>,
+    offset: usize,
+}
+
+impl Source {
+    pub fn new(shared: std::sync::Arc<crate::stream::Shared>, init: bytes::Bytes, starts: std::sync::Arc<[f64]>, rate: u32, seekable: bool) -> anyhow::Result<Self> {
+        let reader = crate::stream::StreamReader::new(shared.clone());
+        let mut source = Self { shared, reader, init, starts, rate, next: 0, pcm: Vec::new(), offset: 0 };
+        if !seekable {
+            source.load()?;
+        }
+        Ok(source)
+    }
+
+    fn load(&mut self) -> anyhow::Result<()> {
+        let part = self.reader.block_at(self.next)?;
+        let (pcm, rate) = decode_flac(vec![self.init.clone(), part])?;
+        anyhow::ensure!(!pcm.is_empty(), "empty DASH audio fragment");
+        self.rate = rate;
+        self.pcm = pcm;
+        self.offset = 0;
+        self.next += 1;
+        Ok(())
+    }
+}
+
+impl Iterator for Source {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.offset >= self.pcm.len() {
+            if self.next >= self.starts.len() {
+                return None;
+            }
+            if self.load().is_err() {
+                self.shared.dash_decode_failed();
+                return None;
+            }
+        }
+        let sample = f32::from_le_bytes(self.pcm[self.offset..self.offset + 4].try_into().ok()?);
+        self.offset += 4;
+        Some(sample)
+    }
+}
+
+impl rodio::Source for Source {
+    fn current_span_len(&self) -> Option<usize> {
+        Some(((self.pcm.len() - self.offset) / 4).max(2))
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        std::num::NonZeroU16::new(2).unwrap()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        std::num::NonZeroU32::new(self.rate).unwrap_or(std::num::NonZeroU32::MIN)
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        Some(Duration::from_millis(self.shared.duration_ms))
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        let seconds = pos.as_secs_f64();
+        let idx = self.starts.partition_point(|&start| start <= seconds).saturating_sub(1);
+        self.next = idx;
+        self.load().map_err(|e| rodio::source::SeekError::Other(std::sync::Arc::new(std::io::Error::other(e))))?;
+        let frames = ((seconds - self.starts[idx]).max(0.0) * self.rate as f64) as usize;
+        self.offset = frames.saturating_mul(8).min(self.pcm.len());
+        Ok(())
     }
 }
