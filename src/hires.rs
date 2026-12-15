@@ -753,18 +753,7 @@ fn base_url_with(base: &str, segments: &[&str]) -> anyhow::Result<url::Url> {
 /// answered as Bitchord addons.
 pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
-    let mut tasks = tokio::task::JoinSet::new();
-    let (send, mut found) = tokio::sync::mpsc::unbounded_channel();
-    for client in sources.iter().cloned() {
-        let (http, track, send) = (http.clone(), track.clone(), send.clone());
-        tasks.spawn(async move {
-            match client.picks(&http, &track, atmos).await {
-                Ok(picks) => open_first(&http, &client, &picks, atmos, lookup, deadline, &send).await,
-                Err(e) => log::info!("hi-res {}: \"{}\": {e:#}", client.host(), track.title),
-            }
-        });
-    }
-    drop(send);
+    let (_tasks, mut found) = lookup_tasks(http, sources, track, atmos, deadline, lookup);
     let mut lossless: Option<Stream> = None;
     let mut held_at: Option<tokio::time::Instant> = None;
     loop {
@@ -792,6 +781,24 @@ pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track:
     lossless
 }
 
+/// Keep lookup tasks alive while the caller consumes playable answers. Dropping
+/// the task set cancels pending requests when playback moves to another track.
+pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<Stream>) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let (send, found) = tokio::sync::mpsc::unbounded_channel();
+    for client in sources.iter().cloned() {
+        let (http, track, send) = (http.clone(), track.clone(), send.clone());
+        tasks.spawn(async move {
+            match client.picks(&http, &track, atmos).await {
+                Ok(picks) => open_first(&http, &client, &picks, atmos, lookup, deadline, &send).await,
+                Err(e) => log::info!("hi-res {}: \"{}\": {e:#}", client.host(), track.title),
+            }
+        });
+    }
+    drop(send);
+    (tasks, found)
+}
+
 /// The best playable row of one source: Atmos rows first when the preference is on (a
 /// miss leaves the first lossless copy held), then the plain rows. Asked one at a
 /// time, the way the Android app walks its rows: each `/stream` mints a session on
@@ -815,7 +822,15 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
             return;
         }
         // Reserve time for later rows while still minting only one at a time.
-        let budget = (remaining / (rows.len() - index) as u32).min(STREAM_TIMEOUT);
+        let rows_left = (rows.len() - index) as u32;
+        let even_share = remaining / rows_left;
+        // A cold stream mint can legitimately take tens of seconds. Keep time
+        // for other rows without cutting the strongest match off after 15 s.
+        let budget = if upgrade {
+            even_share.max(remaining.saturating_sub(Duration::from_secs(5) * (rows_left - 1)))
+        } else {
+            even_share
+        }.min(STREAM_TIMEOUT);
         let attempt = client.open(http, candidate, atmos && candidate.atmos, lookup);
         match tokio::time::timeout(budget, attempt).await {
             Ok(Ok(Some(s))) if usable(&s) => {

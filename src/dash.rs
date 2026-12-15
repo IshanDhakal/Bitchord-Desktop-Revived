@@ -762,6 +762,13 @@ impl Source {
         Ok(source)
     }
 
+    pub(crate) fn warm_next(&mut self) -> std::io::Result<()> {
+        if self.next < self.starts.len() {
+            self.reader.block_at(self.next)?;
+        }
+        Ok(())
+    }
+
     fn load(&mut self) -> anyhow::Result<()> {
         let part = self.reader.block_at(self.next)?;
         let (pcm, rate) = decode_flac(vec![self.init.clone(), part])?;
@@ -813,8 +820,10 @@ impl rodio::Source for Source {
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         let seconds = pos.as_secs_f64();
         let idx = self.starts.partition_point(|&start| start <= seconds).saturating_sub(1);
-        self.next = idx;
-        self.load().map_err(|e| rodio::source::SeekError::Other(std::sync::Arc::new(std::io::Error::other(e))))?;
+        if self.pcm.is_empty() || self.next != idx + 1 {
+            self.next = idx;
+            self.load().map_err(|e| rodio::source::SeekError::Other(std::sync::Arc::new(std::io::Error::other(e))))?;
+        }
         let frames = ((seconds - self.starts[idx]).max(0.0) * self.rate as f64) as usize;
         self.offset = frames.saturating_mul(8).min(self.pcm.len());
         Ok(())
