@@ -58,6 +58,8 @@ pub enum Req {
     Search(String),
     /// A search of only your library or only your uploads.
     SearchIn { query: String, scope: ytm::Scope },
+    /// The next page of a filtered search, by the token of the section it belongs to.
+    SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String },
     /// Suggestions for a query; `round` comes back with them, so stale ones can be dropped.
     Suggest { query: String, round: u64 },
     /// What a pasted link (a `Link::Song` or `Link::Resolve`) stands for.
@@ -191,7 +193,7 @@ impl Req {
             Req::ArtistVideos(_) => "Finding live shows and videos",
             Req::Explore(_) => "Loading new",
             Req::Mood(_) => "Loading the category",
-            Req::Search(_) | Req::SearchIn { .. } => "Search",
+            Req::Search(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => "Search",
             Req::Suggest { .. } => "Suggest",
             Req::ForgetSearch(_) => "Removing the search",
             Req::Album { .. } => "Loading album",
@@ -270,13 +272,28 @@ pub struct Explore {
     pub moods: Vec<ytm::MoodGroup>,
 }
 
+/// A search's song or video list, whose pages turn over independently.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SearchSection {
+    Songs,
+    Videos,
+}
+
 pub struct SearchResults {
     pub query: String,
     /// All of YouTube Music, or just your library or your uploads.
     pub scope: ytm::Scope,
     pub tracks: Vec<Track>,
+    /// The token for the songs after these, while YouTube Music has more.
+    pub tracks_more: Option<String>,
+    /// Whether those songs are on their way.
+    pub tracks_more_loading: bool,
     /// Videos, including uploads that have no song version (remixes, live sets).
     pub videos: Vec<Track>,
+    /// The token for the videos after these, while YouTube Music has more.
+    pub videos_more: Option<String>,
+    /// Whether those videos are on their way.
+    pub videos_more_loading: bool,
     pub albums: Vec<Card>,
     pub artists: Vec<Card>,
     pub playlists: Vec<Card>,
@@ -440,6 +457,8 @@ pub enum Resp {
     Search(SearchResults),
     /// A search of your library or your uploads (`SearchResults::scope`).
     SearchIn(SearchResults),
+    /// The next page of a search's songs or videos; `token` is the page it was asked by.
+    SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String, tracks: Vec<Track>, continuation: Option<String> },
     /// `None`: this video can't be shown; the picture stays.
     VideoStream { video_id: String, max_height: u32, stream: Option<innertube::VideoStream> },
     Suggest { query: String, round: u64, terms: Vec<ytm::Suggestion>, hits: Vec<Card> },
@@ -564,6 +583,7 @@ impl Resp {
                 | Resp::Channels(_)
                 | Resp::ServerQueue(_)
                 | Resp::SearchIn(_)
+                | Resp::SearchMore { .. }
                 | Resp::Liked { .. }
                 | Resp::SongRating { .. }
                 | Resp::LikeProgress { .. }
@@ -1234,6 +1254,11 @@ impl Backend {
             Req::Subscribe { channel_id, on } => Some((channel_id.clone(), *on)),
             _ => None,
         };
+        // A search's next page always answers as `Resp::SearchMore`, so its list stops waiting.
+        let search_more = match &req {
+            Req::SearchMore { query, scope, section, token } => Some((query.clone(), *scope, *section, token.clone())),
+            _ => None,
+        };
         let this = self.clone();
         let t0 = std::time::Instant::now();
         let epoch = self.api.epoch();
@@ -1275,6 +1300,14 @@ impl Backend {
                 }
                 !stale
             });
+            // One that failed (or was dropped as the previous account's) ends that list
+            // where it is, rather than asking again while its end is in view; refreshing the
+            // search starts it over.
+            if let Some((query, scope, section, token)) = search_more
+                && !matches!(resp, Some(Resp::SearchMore { .. }))
+            {
+                let _ = this.tx.send(Resp::SearchMore { query, scope, section, token, tracks: Vec::new(), continuation: None });
+            }
             if let Some(resp) = resp {
                 let resp = match scope {
                     Some(scope) => Resp::ForListening(scope, Box::new(resp)),
@@ -1352,6 +1385,10 @@ impl Backend {
                 Req::Mood(params) => Resp::Mood(ytm::mood(api, &params, me).await?),
                 Req::Search(query) => self.search(query, me).await?,
                 Req::SearchIn { query, scope } => Resp::SearchIn(Self::search_in(ytm::search_in(api, &query, scope).await?, query, scope)),
+                Req::SearchMore { query, scope, section, token } => {
+                    let page = ytm::search_more(api, &token, me).await?;
+                    Resp::SearchMore { query, scope, section, token, tracks: page.tracks, continuation: page.continuation }
+                }
                 Req::Suggest { query, round } => {
                     let (terms, hits) = ytm::suggestions(api, &query, me).await?;
                     Resp::Suggest { query, round, terms: terms.into_iter().take(8).collect(), hits }
@@ -1982,18 +2019,23 @@ impl Backend {
             (shows.unwrap_or_default(), episodes.unwrap_or_default())
         };
         let (t, v, al, ar, pl, cm, (podcasts, episodes)) = tokio::join!(
-            ytm::search_songs(api, &query, me),
-            ytm::search_videos(api, &query, me),
+            ytm::search_songs_page(api, &query, me),
+            ytm::search_videos_page(api, &query, me),
             ytm::search_cards(api, &query, ytm::Filter::Albums, me),
             ytm::search_cards(api, &query, ytm::Filter::Artists, me),
             ytm::search_cards(api, &query, ytm::Filter::Playlists, me),
             ytm::search_cards(api, &query, ytm::Filter::Community, me),
             podcasts,
         );
+        let (t, v) = (t?, v.unwrap_or_default());
         Ok(Resp::Search(SearchResults {
             scope: ytm::Scope::Everywhere,
-            tracks: t?,
-            videos: v.unwrap_or_default(),
+            tracks: t.tracks,
+            tracks_more: t.continuation,
+            tracks_more_loading: false,
+            videos: v.tracks,
+            videos_more: v.continuation,
+            videos_more_loading: false,
             albums: al.unwrap_or_default(),
             artists: ar.unwrap_or_default(),
             playlists: pl.unwrap_or_default(),
@@ -2009,7 +2051,22 @@ impl Backend {
     /// songs apart from videos, and the pages it found by kind.
     fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> SearchResults {
         let (videos, tracks) = found.tracks.into_iter().partition(|t| t.video);
-        let mut r = SearchResults { query, scope, tracks, videos, albums: Vec::new(), artists: Vec::new(), playlists: Vec::new(), community: Vec::new(), podcasts: Vec::new(), episodes: found.episodes };
+        let mut r = SearchResults {
+            query,
+            scope,
+            tracks,
+            tracks_more: None,
+            tracks_more_loading: false,
+            videos,
+            videos_more: None,
+            videos_more_loading: false,
+            albums: Vec::new(),
+            artists: Vec::new(),
+            playlists: Vec::new(),
+            community: Vec::new(),
+            podcasts: Vec::new(),
+            episodes: found.episodes,
+        };
         for c in found.cards {
             match &c.target {
                 Target::Artist(_) => r.artists.push(c),
