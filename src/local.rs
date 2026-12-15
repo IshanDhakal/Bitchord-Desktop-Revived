@@ -338,6 +338,19 @@ pub fn cover_file(id: &str) -> Option<PathBuf> {
     cover_in(&st.covers, name)
 }
 
+/// A local song's cover as bytes and the mime to serve it with, for a paired
+/// phone that streams this computer's files (Mochy Link's `/art`).
+pub fn cover_bytes(id: &str) -> Option<(Vec<u8>, &'static str)> {
+    let path = cover_file(id)?;
+    let bytes = std::fs::read(&path).ok().filter(|b| !b.is_empty())?;
+    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => "image/jpeg",
+    };
+    Some((bytes, mime))
+}
+
 /// The extension as rodio's hint wants it (a file name's worth of format names).
 fn hint(ext: &str) -> &'static str {
     match ext {

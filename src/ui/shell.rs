@@ -1232,7 +1232,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         None => app.current().cloned(),
     };
     let enabled = track.is_some();
-    let playing = app.playing();
+    let steer = app.steered();
+    let playing = steer.as_ref().map(|r| r.playing).unwrap_or_else(|| app.playing());
     let accent = app.accent_color();
     let cy = cap.center().y;
     let narrow = cap.width() < 550.0;
@@ -1245,7 +1246,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let lcd_l = run_l + run_w + 8.0;
     let cover = Rect::from_center_size(pos2(lcd_l + 17.0, cy), Vec2::splat(34.0));
     let text_l = cover.right() + 8.0;
-    let text_r = right_l - 6.0;
+    let steer_here = steer.as_ref().filter(|r| r.song.is_some() || !r.up_next.is_empty());
+    let text_r = if steer_here.is_some() { right_l - 56.0 } else { right_l - 6.0 };
     let text_w = (text_r - text_l).max(20.0);
     let ink = |h: f32| {
         let c = theme::lerp_color(theme::text_dim(), theme::text(), h);
@@ -1273,7 +1275,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     };
     let mid = run_l + (run_w - 8.0) / 2.0;
     if !narrow {
-        let on = app.queue.shuffled();
+        let on = steer.as_ref().map(|r| r.shuffle).unwrap_or_else(|| app.queue.shuffled());
         let r = tbtn(ui, run_l + 14.0, "shuffle", if on { "Restore original order" } else { "Shuffle up next" });
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.12);
         glyphs::draw(ui, r.rect.center(), 28.0, glyphs::SHUFFLE, if on { app.accent_color() } else { ink(h) });
@@ -1326,11 +1328,25 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.12);
         glyphs::draw(ui, r.rect.center(), 28.0, glyph, if on { accent } else { ink(h) });
         if r.clicked() {
-            app.queue.repeat = match app.queue.repeat {
-                Repeat::Off => Repeat::All,
-                Repeat::All => Repeat::One,
-                Repeat::One => Repeat::Off,
-            };
+            app.repeat_toggle();
+        }
+    }
+
+    // The steer pill: a phone is in the loop, its light saying whether it's around.
+    if let Some(remote) = steer_here {
+        let pill = Rect::from_center_size(pos2(right_l - 25.0, cy), vec2(44.0, 30.0));
+        let resp = ui.interact(pill, ui.scope_id().with("bar-steer"), Sense::click());
+        let name = format!("Steering {}", remote.name);
+        let resp = named(resp, &name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let h = theme::anim_bool(&ctx, resp.id.with("h"), resp.hovered(), 0.12);
+        let painter = ui.painter();
+        painter.rect_filled(pill, 15.0, theme::glass(0.10 + 0.10 * h));
+        super::connect::link_icon(ui, pill.center(), "phone", 13.0, theme::text());
+        let dot = if remote.reachable { theme::GREEN } else { Color32::from_rgb(0xff, 0x5c, 0x5c) };
+        painter.circle_filled(pos2(pill.right() - 10.0, pill.center().y), 3.5, dot);
+        if resp.clicked() {
+            app.actions.push(Action::Go(Page::Connect));
+            app.connect.open_device(&remote.id);
         }
     }
 
@@ -1338,6 +1354,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let held = hold.is_some();
     let (total, mix) = match &hold {
         Some((total, mix, _)) => (*total, *mix),
+        None if steer.is_some() => (steer.as_ref().map(|r| r.duration as f32).unwrap_or(0.0), 0.0),
         None => {
             let total = status
                 .duration()
@@ -1356,6 +1373,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     };
     let smooth = match &hold {
         Some((_, _, pos)) => *pos,
+        None if steer.is_some() => steer.as_ref().map(|_| app.steer_position() as f32).unwrap_or(0.0),
         None => status.position_smooth().as_secs_f32(),
     };
     let pos = app.seek_drag.unwrap_or(smooth).min(total.max(0.0));
@@ -1498,7 +1516,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
 
     // Right: favourite, lyrics, up next, output, speed, volume. Hovering the volume
     // slides a slider over the others, as in the reference.
-    let vol = app.audio.volume();
+    // A steered phone that says its volume is the one the bar shows and turns.
+    let vol = volume_now(app);
     let rslot = |i: usize| right_l + 21.0 + i as f32 * 33.0;
     // With the speed button on, it slots in beside the output button and the volume
     // moves a slot along, as in the reference's own order.
@@ -1568,7 +1587,12 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         // plays, they're only what's picked.
         use crate::audio::RemoteState;
         let mut lit = false;
-        let name = match app.destination.kind() {
+        let name = match app.steered() {
+            Some(remote) => {
+                lit = true;
+                format!("Playing on {}", remote.name)
+            }
+            None => match app.destination.kind() {
             None => "Output device".to_owned(),
             Some(_) => {
                 let to = super::pages::destination_label(app);
@@ -1585,10 +1609,12 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
                     RemoteState::Idle => format!("Output device: {to}"),
                 }
             }
+            },
         };
         let r = rbtn(ui, 3, "output", &name);
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
-        let glyph = if app.destination.is_remote() { glyphs::AIRPLAY } else { glyphs::MONITOR_SPEAKER };
+        let steering = app.steered().is_some();
+        let glyph = if steering { glyphs::PHONE } else if app.destination.is_remote() { glyphs::AIRPLAY } else { glyphs::MONITOR_SPEAKER };
         glyphs::draw(ui, r.rect.center(), 18.0, glyph, if lit { accent } else { ink(h) });
         super::pages::play_on_menu(app, &r, 320.0);
     } else {
@@ -1602,7 +1628,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     if r.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     if r.clicked() {
@@ -1725,17 +1751,17 @@ pub fn unmute_id() -> egui::Id {
 
 /// Mute and back, from the player bar, the mini strip or the keyboard. What the volume
 /// was before the mute is remembered, so unmuting returns to it rather than to a guess.
+/// The steered phone mutes with the rest: its volume is what the trip reads and turns.
 pub fn toggle_mute(app: &mut App, ctx: &egui::Context) {
-    let vol = app.audio.volume();
+    let vol = volume_now(app);
     if vol > 0.0 {
         ctx.data_mut(|d| d.insert_temp(unmute_id(), vol));
-        app.audio.set_volume(0.0);
+        set_volume(app, 0.0);
     } else {
-        app.audio.set_volume(ctx.data(|d| d.get_temp::<f32>(unmute_id())).unwrap_or(0.6));
+        set_volume(app, ctx.data(|d| d.get_temp::<f32>(unmute_id())).unwrap_or(0.6));
     }
 }
 
-/// The volume track: click or drag to set, scroll over it to nudge.
 /// What volume normalization does to the song playing, for its setting. None while it's off.
 pub(super) fn normalization_note(app: &App) -> Option<String> {
     if app.normalize == crate::audio::Normalize::Off {
@@ -1748,10 +1774,31 @@ pub(super) fn normalization_note(app: &App) -> Option<String> {
     })
 }
 
+/// The volume the controls show and turn: a steered phone that says its volume,
+/// this computer's own speaker otherwise.
+pub(super) fn volume_now(app: &App) -> f32 {
+    // While a phone is steered, the level this side last asked it for stands
+    // in until the phone could have answered — two turns of the wheel before
+    // the next poll would otherwise send the same level twice.
+    app.steer_volume_now().unwrap_or_else(|| app.audio.volume())
+}
+
+/// One volume change, aimed where it belongs: the steered phone that reports a
+/// volume, or this computer's own speaker.
+pub(super) fn set_volume(app: &mut App, level: f32) {
+    if app.steer_volume_now().is_some() {
+        app.steer_volume_sent(level);
+        app.connect.link.remote_command(serde_json::json!({ "action": "volume", "value": level }));
+    } else {
+        app.audio.set_volume(level);
+    }
+}
+
 /// The volume track: click or drag to set, scroll over it to nudge. Pointed at, the
 /// volume shows above the knob.
 pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str) {
-    let vol = app.audio.volume();
+    // A phone too old to say its volume can't be turned from here, so the bar moves this computer's.
+    let vol = volume_now(app);
     let vresp = ui.interact(slider, ui.scope_id().with(salt), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
     vresp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
     let vh = theme::anim_bool(ui.ctx(), ui.scope_id().with((salt, "h")), vresp.hovered() || vresp.dragged(), 0.15);
@@ -1769,18 +1816,18 @@ pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str
     if let Some(p) = vresp.interact_pointer_pos()
         && (vresp.dragged() || vresp.clicked())
     {
-        app.audio.set_volume(((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
+        set_volume(app, ((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
     }
     if vresp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     if vh > 0.0 {
         // Where the volume is now, after this frame's drag or scroll. Above everything,
         // so the player bar's popup slider doesn't cut it off.
-        let now = app.audio.volume();
+        let now = volume_now(app);
         let at = pos2(track_r.left() + track_r.width() * now, track_r.top() - 12.0);
         let layer = egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with((salt, "pct")));
         ui.ctx().layer_painter(layer).text(at, Align2::CENTER_BOTTOM, format!("{}%", (now * 100.0).round()), theme::semibold(12.0), theme::with_alpha(theme::text(), vh));

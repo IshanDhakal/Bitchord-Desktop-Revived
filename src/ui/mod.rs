@@ -38,6 +38,7 @@ mod row_drag;
 mod seek_wheel;
 mod shell;
 mod sorts;
+mod steer;
 mod storage;
 mod titlebar;
 pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
@@ -1027,8 +1028,11 @@ pub struct App {
     wayland: bool,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
-    /// BitChord LAN Connect host & UI state.
+    /// BitChord LAN Connect host & UI state, and the Mochy Link hub.
     connect: connect::ConnectUi,
+    /// The phone this computer steers, and this computer's own queue set aside
+    /// while the player shows the phone's (mochy_link).
+    steer: Option<steer::Steer>,
     /// Listen together: the relay to use; empty for the app's own.
     jam_server: String,
     /// This device's ids on the relay. They are derived from the data directory the first
@@ -1621,6 +1625,7 @@ impl App {
             wayland: false,
             jam: Default::default(),
             connect,
+            steer: None,
             jam_server: String::new(),
             jam_user: String::new(),
             jam_device: String::new(),

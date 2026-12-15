@@ -655,14 +655,19 @@ impl App {
                         self.store_listening();
                     }
                 }
-                let exhausted = radio_can_continue(self.finished_generation, self.generation,
-                    self.resume_at.is_some() || self.buffering || self.playing(),
-                    self.sleep_blocked_generation, self.sleep, std::time::Instant::now());
-                if self.queue.extend_radio(&seed, tracks, exhausted) {
-                    // The track ended while radio was loading: continue now.
-                    self.next();
-                } else if !self.buffering {
-                    self.prefetch_next();
+                // While a phone shows, the queue here is its mirror: radio picks
+                // would line up behind rows the phone never queued, and its own
+                // autoplay (a setting that follows) keeps it going instead.
+                if self.steered().is_none() {
+                    let exhausted = radio_can_continue(self.finished_generation, self.generation,
+                        self.resume_at.is_some() || self.buffering || self.playing(),
+                        self.sleep_blocked_generation, self.sleep, std::time::Instant::now());
+                    if self.queue.extend_radio(&seed, tracks, exhausted) {
+                        // The track ended while radio was loading: continue now.
+                        self.next();
+                    } else if !self.buffering {
+                        self.prefetch_next();
+                    }
                 }
             }
             Resp::Link { link, to: LinkUse::Preview, found } => {
@@ -702,9 +707,16 @@ impl App {
                     if *shuffled {
                         shuffle(&mut tracks);
                     }
-                    self.played_title = Some((target.clone(), title));
-                    self.queue_source = Some(target);
-                    self.play_list(tracks, 0);
+                    // While a phone shows, the collection goes to it — the title
+                    // card and the source pill belong to the queue that was set
+                    // aside, not to the phone's.
+                    if self.steered().is_some() {
+                        self.play_remote(tracks, 0, None);
+                    } else {
+                        self.played_title = Some((target.clone(), title));
+                        self.queue_source = Some(target);
+                        self.play_list(tracks, 0);
+                    }
                 }
             }
             Resp::Liked { video_id, like } => {

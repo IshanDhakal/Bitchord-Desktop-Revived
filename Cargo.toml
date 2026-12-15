@@ -84,7 +84,7 @@ httpdate = "1.0.3"
 serde_json = "1.0.151"
 souvlaki = "0.8.3"
 tao = "0.37.1"
-tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 wry = "0.57.0"
 rfd = "0.17.2"
 tray-icon = "0.26.1"
@@ -94,6 +94,11 @@ wgpu = { version = "30.0.1", default-features = false, features = ["std", "parki
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "native-tls"] }
 # BitChord LAN Connect: pairing QR code matrix (connect.rs).
 qrcode = { version = "0.14", default-features = false }
+# Mochy Link (mochy_link/): the phone app's pairing is an ECDH key agreement,
+# P-256, the same curve the Android app's LinkAuth uses.
+p256 = { version = "0.13", default-features = false, features = ["ecdh"] }
+# Mochy Link: this computer's own LAN addresses, read off its network interfaces.
+if-addrs = "0.13"
 mp4ameta = "0.13.0"
 md-5 = "0.10"
 unicode-normalization = "0.1.26"

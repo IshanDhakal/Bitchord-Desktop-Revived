@@ -460,19 +460,19 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if reveal <= 0.001 {
         return;
     }
-    let vol = app.audio.volume();
+    let vol = super::shell::volume_now(app);
     let resp = ui
         .interact(track.expand2(vec2(5.0, 0.0)), egui::Id::unique("np-vol"), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
     let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || resp.dragged(), 0.15);
     resp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
     if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
-        app.audio.set_volume(((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
+        super::shell::set_volume(app, ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
     }
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     // The pill the bar sits in, glass over whatever cover the background carries.
@@ -481,7 +481,7 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let tw = 3.0 + 1.5 * vh;
     let tr = Rect::from_center_size(track.center(), vec2(tw, track.height()));
     ui.painter().rect_filled(tr, tw / 2.0, theme::with_alpha(Color32::WHITE, 0.22 * reveal));
-    let now = app.audio.volume();
+    let now = super::shell::volume_now(app);
     let fill = Rect::from_min_size(pos2(tr.left(), tr.bottom() - tr.height() * now), vec2(tw, tr.height() * now));
     let (bar, knob) = if app.accent_controls { let a = app.accent_color(); (a, a) } else { (Color32::WHITE, Color32::WHITE) };
     ui.painter().rect_filled(fill, tw / 2.0, theme::with_alpha(bar, reveal));
@@ -534,7 +534,7 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if reveal <= 0.001 {
         return;
     }
-    let vol = app.audio.volume();
+    let vol = super::shell::volume_now(app);
     let resp = ui
         .interact(dial, egui::Id::unique("np-vol"), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -546,12 +546,12 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
         && (resp.dragged() || resp.clicked())
     {
         let a = (p.y - at.y).atan2(p.x - at.x);
-        app.audio.set_volume(((std::f32::consts::FRAC_PI_2 - a) / std::f32::consts::PI).clamp(0.0, 1.0));
+        super::shell::set_volume(app, ((std::f32::consts::FRAC_PI_2 - a) / std::f32::consts::PI).clamp(0.0, 1.0));
     }
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     // The disc: darker than the old pill, so the gauge reads over whatever the
@@ -602,7 +602,7 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if mresp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     if mresp.clicked() {
@@ -680,11 +680,11 @@ fn video_stage(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::
         }
         None => video_placeholder(ui, picture, track, radius.nw as f32),
     }
-    let cover = named(ui.interact(picture, ui.scope_id().with(("video-playback", &track.id)), Sense::click()), if app.playing() { "Pause" } else { "Play" }).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let cover = named(ui.interact(picture, ui.scope_id().with(("video-playback", &track.id)), Sense::click()), if playing(app) { "Pause" } else { "Play" }).on_hover_cursor(egui::CursorIcon::PointingHand);
     let hover = theme::anim_bool(ui.ctx(), ("video-playback-hover", &track.id), cover.hovered(), 0.16);
     if hover > 0.0 {
         ui.painter().circle_filled(picture.center(), 38.0, theme::shade(0.58 * hover));
-        widgets::icon_at(ui, picture.center(), if app.playing() || app.buffering { icon::PAUSE } else { icon::PLAY }, 37.0, theme::with_alpha(Color32::WHITE, hover));
+        widgets::icon_at(ui, picture.center(), if playing(app) || app.buffering { icon::PAUSE } else { icon::PLAY }, 37.0, theme::with_alpha(Color32::WHITE, hover));
     }
     if cover.double_clicked() {
         // The first of the two clicks paused it, or played it: back as it was.
@@ -787,7 +787,7 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
             now
         }
     };
-    let busy = on_controls || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx) || !app.playing();
+    let busy = on_controls || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx) || !playing(app);
     let quiet = !busy && now - since > 2.5;
     let shown = theme::anim_bool(&ctx, "video-full-controls", !quiet, 0.25);
     if !quiet {
@@ -814,8 +814,9 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
 
     // The seek bar, thickening with a knob while pointed at or dragged.
     let status = app.audio.status.clone();
-    let total = status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|d| d as f32)).unwrap_or(0.0);
-    let pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32()).min(total.max(0.0));
+    let steer = app.steered();
+    let total = steer.as_ref().map(|r| r.duration as f32).or_else(|| status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|d| d as f32))).unwrap_or(0.0);
+    let pos = app.seek_drag.unwrap_or(if steer.is_some() { app.steer_position() as f32 } else { status.position_smooth().as_secs_f32() }).min(total.max(0.0));
     let line_y = rect.bottom() - 66.0;
     let hit = Rect::from_min_max(pos2(rect.left() + 20.0, line_y - 8.0), pos2(rect.right() - 20.0, line_y + 8.0));
     let seek = ui.interact(hit, ui.scope_id().with("video-full-seek"), Sense::click_and_drag());
@@ -860,7 +861,7 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     if widgets::icon_button(&mut left, icon::SKIP_BACK, 20.0, "Previous", false).clicked() {
         app.prev();
     }
-    let playing = app.playing() || app.buffering;
+    let playing = playing(app) || app.buffering;
     if widgets::icon_button(&mut left, if playing { icon::PAUSE } else { icon::PLAY }, 24.0, if playing { "Pause" } else { "Play" }, false).clicked() {
         app.actions.push(Action::TogglePlay);
     }
@@ -1034,7 +1035,7 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
             None => app.video_frame = Some(ctx.load_texture("music-video", frame.image, egui::TextureOptions::LINEAR)),
         }
     }
-    if app.playing() {
+    if playing(app) {
         super::pace::repaint_after(ctx, std::time::Duration::from_millis(16));
     } else if app.video_frame.is_none() {
         // Paused or still loading: the first frame shows when it's here, or after a seek.
@@ -1088,7 +1089,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let tint = Color32::from_gray((cs.brightness.clamp(0.1, 1.0) * 255.0) as u8);
     if round {
         // Reduce motion (Settings › Appearance) stops the spin, not the shape.
-        if cs.shape == Shape::Record && app.playing() && !app.reduce_motion {
+        if cs.shape == Shape::Record && playing(app) && !app.reduce_motion {
             let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
             app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / cs.spin_secs.max(4.0) as f64) % std::f64::consts::TAU;
         }
@@ -1158,7 +1159,13 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     }
     // The star: a 30 px disc that washes under the pointer and fills in the accent
     // once liked. The ⋯ menu sits at the line's end, as on music.youtube.com.
-    let liked = app.song_is_liked(&heard.id);
+    let steer = app.steered();
+    // A phone's song is liked on the phone, so its star reads the state the
+    // phone reported — not this computer's ratings for the same song.
+    let liked = steer
+        .as_ref()
+        .filter(|r| r.song.as_ref().is_some_and(|s| s.id == heard.id))
+        .map_or_else(|| app.song_is_liked(&heard.id), |r| r.liked);
     let star = Rect::from_center_size(pos2(art.right() - 55.0, info_y + 14.0), Vec2::splat(30.0));
     let sr = ui.interact(star, ui.scope_id().with(("np-like", &heard.id)), Sense::click());
     let sr = named(sr, if liked { "Remove from favourites" } else { "Add to favourites" }).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1192,6 +1199,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let held = hold.is_some();
     let (total, mix) = match &hold {
         Some((total, mix, _)) => (*total, *mix),
+        None if steer.is_some() => (steer.as_ref().map(|r| r.duration as f32).unwrap_or(0.0), 0.0),
         None => {
             let total = status
                 .duration()
@@ -1210,6 +1218,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     };
     let smooth = match &hold {
         Some((_, _, pos)) => *pos,
+        None if steer.is_some() => app.steer_position() as f32,
         None => status.position_smooth().as_secs_f32(),
     };
     let pos = app.seek_drag.unwrap_or(smooth).min(total.max(0.0));
@@ -1308,9 +1317,10 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         }
         (resp, h, p)
     };
-    let (r, h, p) = btn(ui, 0, "shuffle", if app.queue.shuffled() { "Restore original order" } else { "Shuffle up next" }, true);
+    let shuffled = app.steered().map(|r| r.shuffle).unwrap_or_else(|| app.queue.shuffled());
+    let (r, h, p) = btn(ui, 0, "shuffle", if shuffled { "Restore original order" } else { "Shuffle up next" }, true);
     // On while shuffled, like the repeat button's, so the toggle has a visible state.
-    super::glyphs::draw(ui, r.rect.center(), icons[0] * (1.0 - 0.1 * p), super::glyphs::SHUFFLE, if app.queue.shuffled() { app.accent_color() } else { ink(h, 0.55, 1.0) });
+    super::glyphs::draw(ui, r.rect.center(), icons[0] * (1.0 - 0.1 * p), super::glyphs::SHUFFLE, if shuffled { app.accent_color() } else { ink(h, 0.55, 1.0) });
     if r.clicked() {
         app.shuffle_toggle();
     }
@@ -1319,11 +1329,15 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if r.clicked() && enabled {
         app.prev();
     }
-    let (r, h, p) = btn(ui, 2, "play", if app.playing() || app.buffering { "Pause" } else { "Play" }, enabled);
+    // The play state is the steered phone's own, as the video controls read it:
+    // local audio is paused under a phone, so app.playing() would show Play on
+    // a phone that's playing and pause it on the first press.
+    let steered_playing = playing(app) || app.buffering;
+    let (r, h, p) = btn(ui, 2, "play", if steered_playing { "Pause" } else { "Play" }, enabled);
     let c = r.rect.center();
     let size = icons[2] * (1.0 - 0.1 * p);
     let mark = ink(h, 1.0, dim);
-    let morph = theme::anim_bool(ui.ctx(), "np-play-morph", app.playing() || app.buffering, 0.18);
+    let morph = theme::anim_bool(ui.ctx(), "np-play-morph", steered_playing, 0.18);
     if app.buffering {
         let a = now as f32 * 6.0;
         let pts: Vec<egui::Pos2> = (0..16).map(|i| c + vec2((a + i as f32 * 0.24).cos(), (a + i as f32 * 0.24).sin()) * 11.0).collect();
@@ -1355,11 +1369,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let (r, h, p) = btn(ui, 4, "repeat", "Repeat", true);
     super::glyphs::draw(ui, r.rect.center(), icons[4] * (1.0 - 0.1 * p), glyph, if on { app.accent_color() } else { ink(h, 0.55, 1.0) });
     if r.clicked() {
-        app.queue.repeat = match app.queue.repeat {
-            Repeat::Off => Repeat::All,
-            Repeat::All => Repeat::One,
-            Repeat::One => Repeat::Off,
-        };
+        app.repeat_toggle();
     }
 
     if no_lyrics && app.np_tab == NpTab::Lyrics {
@@ -1374,6 +1384,13 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(if wait > 0.0 { wait } else { 0.033 }));
         }
     }
+}
+
+
+/// The play state Now playing shows: the steered phone's when the player shows
+/// one, this computer's own otherwise.
+fn playing(app: &App) -> bool {
+    app.steered().map(|r| r.playing).unwrap_or_else(|| app.playing())
 }
 
 // ------------------------------------------------------------------ lyrics
@@ -1470,18 +1487,27 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     };
     let accent = app.accent_color();
     let centered = narrow || style.align == crate::preset::Align::Center;
-    let playing = if app.mix_hold().is_some() { app.audio.status.outgoing_playing() } else { app.playing() };
-    // Audible position: the device plays what the player hands it a buffer later. A
-    // handoff's first half is still the outgoing song's tail, which lines up with it.
-    let pos = match app.mix_hold() {
-        Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.latency().as_secs_f64(),
-        None => {
-            let pos = app.audio.status.position_smooth().as_secs_f64();
-            // A paused position already reflects the last heard audio or a seek target.
-            if playing { pos - app.audio.status.latency().as_secs_f64() } else { pos }
-        }
+    // The steered phone runs the clock on its own timeline: its position and
+    // play state, and the plain rate it plays at. Locally the audible position
+    // and the speed come from the audio thread, with an Automix handoff's own say.
+    let (pos, playing, speed) = if let Some(remote) = app.steered() {
+        let playing = remote.playing;
+        (app.steer_position(), playing, 1.0)
+    } else {
+        let playing = if app.mix_hold().is_some() { app.audio.status.outgoing_playing() } else { app.playing() };
+        // Audible position: the device plays what the player hands it a buffer later. A
+        // handoff's first half is still the outgoing song's tail, which lines up with it.
+        let pos = match app.mix_hold() {
+            Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.latency().as_secs_f64(),
+            None => {
+                let pos = app.audio.status.position_smooth().as_secs_f64();
+                // A paused position already reflects the last heard audio or a seek target.
+                if playing { pos - app.audio.status.latency().as_secs_f64() } else { pos }
+            }
+        };
+        (pos, playing, app.audio.status.speed() as f64)
     };
-    let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
+    let pos = app.lyric_clock.tick(pos, playing, now, speed);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
     let (roman, trans) = decorations(
         app.show_roman,

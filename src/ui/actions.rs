@@ -7,6 +7,7 @@ use crate::backend::{LinkUse, Req};
 use crate::link::Link;
 use crate::model::{Target, Track};
 
+use super::steer::steer_spot;
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
@@ -52,10 +53,25 @@ impl App {
                 self.toggle()
             }
             Action::PlayFound(tracks) => {
+                if self.steered().is_some() {
+                    self.play_remote(tracks, 0, None);
+                    return;
+                }
                 self.queue_source = None;
                 self.play_list(tracks, 0);
             }
             Action::Play(tracks, i) => {
+                // All of a playlist that's still coming in, in order or shuffled:
+                // the rest follows — here, or onto the phone as it lands.
+                let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
+                    let o = self.opened(id)?;
+                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
+                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
+                });
+                if self.steered().is_some() {
+                    self.play_remote(tracks, i, fill);
+                    return;
+                }
                 // Play buttons and rows live on the page they play from.
                 self.queue_source = match &self.page {
                     Page::Album(id) => Some(Target::Album(id.clone())),
@@ -65,12 +81,6 @@ impl App {
                     Page::Artist(id) => Some(Target::Artist(id.clone())),
                     _ => None,
                 };
-                // All of a playlist that's still coming in, in order or shuffled: the rest follows.
-                let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
-                    let o = self.opened(id)?;
-                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
-                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
-                });
                 self.play_list_filling(tracks, i, fill);
             }
             Action::TogglePlay => self.toggle(),
@@ -87,6 +97,11 @@ impl App {
                 }
             }
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.explicit_hidden(&t) => {}
+            // The player shows a phone: a picked song or a radio seed plays there,
+            // and its own autoplay — a setting that follows — lines up behind it.
+            Action::Open(Target::Song(t)) | Action::Radio(t) if self.steered().is_some() => {
+                self.play_remote(vec![t], 0, None);
+            }
             // A suggestion is independent of the page behind it.
             Action::Open(Target::Song(t)) if t.episode => {
                 self.queue_source = None;
@@ -116,6 +131,10 @@ impl App {
             Action::OpenLink(link, queue) => self.open_link(link, queue),
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
+                if self.steered().is_some() {
+                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "next");
+                    return;
+                }
                 let start = self.queue.play_next(t);
                 self.toast("Playing next");
                 if start {
@@ -125,6 +144,10 @@ impl App {
                 }
             }
             Action::Enqueue(t) => {
+                if self.steered().is_some() {
+                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "queue");
+                    return;
+                }
                 let start = self.queue.enqueue(t);
                 self.toast("Added to queue");
                 if start {
@@ -133,6 +156,10 @@ impl App {
             }
             Action::Go(p) => self.go(p),
             Action::QueueJump(i) => {
+                if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
+                    self.connect.link.remote_queue("jump", spot);
+                    return;
+                }
                 self.drop_pending_play();
                 self.queue.index = Some(i);
                 self.queue.drop_explicit();
@@ -140,6 +167,10 @@ impl App {
                 self.play_current();
             }
             Action::QueueRemove(i) => {
+                if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
+                    self.connect.link.remote_queue("remove", spot);
+                    return;
+                }
                 if let Some(saved) = self.queue.remove(i) {
                     self.toast_undo("Removed from queue", Undo::Queue(saved));
                     self.prefetch_next();
@@ -193,6 +224,10 @@ impl App {
                 self.lyric_view.resume();
             }
             Action::Like(t, like) => {
+                if self.steered().is_some() && self.current_id() == Some(t.id.as_str()) {
+                    self.connect.link.remote_command(serde_json::json!({ "action": "like", "value": like }));
+                    return;
+                }
                 if !self.logged_in {
                     self.toast("Sign in to like songs");
                     return;

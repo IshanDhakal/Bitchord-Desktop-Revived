@@ -22,6 +22,9 @@ pub const LYRICS_OFF: &[u8] = include_bytes!("../../assets/icon/glyphs/lyrics_of
 pub const QUEUE: &[u8] = include_bytes!("../../assets/icon/glyphs/queue.png");
 /// Where the music plays: an output-device button, lit on an AirPlay speaker.
 pub const MONITOR_SPEAKER: &[u8] = include_bytes!("../../assets/icon/glyphs/monitor_speaker.png");
+/// A paired phone (Mochy Link): the output button's mark while one is steered, and
+/// the steer pill's. Mochy's own icon, kept a white mask like the rest.
+pub const PHONE: &[u8] = include_bytes!("../../assets/linkicons/phone.png");
 /// Playing on network speakers: the bar's button takes the speakers' kind's mark, lit.
 pub const AIRPLAY: &[u8] = include_bytes!("../../assets/icon/glyphs/airplay.png");
 pub const MAXIMIZE_2: &[u8] = include_bytes!("../../assets/icon/glyphs/maximize2.png");
