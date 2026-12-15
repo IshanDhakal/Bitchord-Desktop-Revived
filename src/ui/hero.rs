@@ -364,9 +364,13 @@ struct Swipe {
     spent: bool,
     last: f64,
     fired: f64,
-    /// The quietest delta the momentum has fallen to since the flick: the tail only
-    /// decays, so a delta regrowing well past this floor is the finger again.
+    /// The quietest steady delta the momentum has fallen to since the cooldown ended:
+    /// the tail only decays, so sustained deltas regrowing well past this floor mean
+    /// the finger is driving again.
     floor: f32,
+    /// Previous horizontal frame magnitude, used to keep single-frame pacing jitter
+    /// from collapsing `floor` or falsely re-arming during momentum.
+    prev_dx: f32,
 }
 
 impl Swipe {
@@ -379,20 +383,36 @@ impl Swipe {
             if now - self.last > SWIPE_QUIET {
                 self.travel = 0.0;
                 self.spent = false;
+                self.prev_dx = 0.0;
             }
             return None;
         }
+        let mag = dx.abs();
         if self.spent {
-            // momentum only decays: a delta regrowing well past the tail's quietest
-            // frame is the finger driving again, and so is a reversal once the
-            // cooldown has kept a tail's jitter from reading as one — either re-arms
-            let push = dx.abs() > self.floor * 2.0 + 6.0;
-            let reversed = dx.signum() != self.dir && dx.abs() >= 6.0 && now - self.fired >= SWIPE_COOLDOWN;
+            if now - self.fired < SWIPE_COOLDOWN {
+                // Still inside the gesture's cooldown (the finger may still be
+                // accelerating or releasing): stay latched and track the latest
+                // magnitude so `floor` starts from the actual tail, not the initial
+                // ramp-up.
+                self.floor = mag;
+                self.prev_dx = mag;
+                self.last = now;
+                return None;
+            }
+            // momentum only decays: two consecutive frames regrowing well past the
+            // tail's quietest steady frame mean the finger is driving again, and so
+            // does a reversal once the cooldown has passed — either re-arms
+            let push = mag > self.floor * 2.0 + 6.0 && self.prev_dx > self.floor * 1.5 + 4.0;
+            let reversed = dx.signum() != self.dir && mag >= 6.0;
             if push || reversed {
                 self.travel = 0.0;
                 self.spent = false;
             } else {
-                self.floor = self.floor.min(dx.abs());
+                // Use the larger of the last two frames when lowering `floor` so a
+                // single short frame from uneven pacing can't drop the floor under a
+                // coalesced momentum frame.
+                self.floor = self.floor.min(self.prev_dx.max(mag));
+                self.prev_dx = mag;
                 self.last = now;
                 return None;
             }
@@ -401,6 +421,7 @@ impl Swipe {
             self.travel = 0.0;
         }
         self.last = now;
+        self.prev_dx = mag;
         // the latch holds one flick to one card, however long its momentum runs; the
         // cooldown keeps a push just after one from turning two
         if self.spent || now - self.fired < SWIPE_COOLDOWN {
@@ -419,7 +440,8 @@ impl Swipe {
             self.dir = dx.signum();
             self.spent = true;
             self.travel = 0.0;
-            self.floor = dx.abs();
+            self.floor = mag;
+            self.prev_dx = mag;
             self.fired = now;
             return Some(step);
         }
@@ -2008,6 +2030,55 @@ mod tests {
             }
         }
         assert!(turned_back, "a gentle reversal must be able to turn back");
+    }
+
+    #[test]
+    fn accelerating_swipe_during_cooldown_does_not_turn_twice() {
+        let mut swipe = Swipe::default();
+        let mut turned = 0;
+        // finger starts slow, crosses SWIPE_DIST before reaching peak speed,
+        // accelerates during cooldown, then coasts through a long momentum tail
+        let ramp = [12.0_f32, 14.0, 15.0, 16.0, 26.0, 38.0, 42.0, 36.0, 28.0];
+        let mut t = 1.0;
+        for &dx in &ramp {
+            if swipe.feed(true, dx, 0.0, t).is_some() {
+                turned += 1;
+            }
+            t += 0.016;
+        }
+        for step in 0..75 {
+            let dx = (24.0 * (-step as f32 * 0.04).exp()).max(0.5);
+            if swipe.feed(true, dx, 0.0, t).is_some() {
+                turned += 1;
+            }
+            t += 0.016;
+        }
+        assert_eq!(turned, 1, "finger acceleration inside cooldown must not re-arm the momentum tail");
+    }
+
+    #[test]
+    fn uneven_frame_pacing_in_momentum_tail_does_not_turn_twice() {
+        let mut swipe = Swipe::default();
+        let mut turned = 0;
+        let mut t = 1.0;
+        // initial flick
+        for step in 0..32 {
+            let dx = 28.0 * (-step as f32 * 0.045).exp();
+            if swipe.feed(true, dx, 0.0, t).is_some() {
+                turned += 1;
+            }
+            t += 0.016;
+        }
+        // past cooldown: a short frame (1.5) followed by a coalesced frame (12.0)
+        // in the same momentum tail, then continued decay
+        let jitter_tail = [6.5_f32, 1.5, 12.0, 6.0, 5.5, 5.0, 4.5, 4.0, 3.5, 3.0, 2.5, 2.0, 1.5, 1.0];
+        for &dx in &jitter_tail {
+            if swipe.feed(true, dx, 0.0, t).is_some() {
+                turned += 1;
+            }
+            t += 0.016;
+        }
+        assert_eq!(turned, 1, "single-frame pacing jitter in momentum must not turn a second card");
     }
 
     #[test]
