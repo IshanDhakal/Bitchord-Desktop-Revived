@@ -92,21 +92,9 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-const SECTIONS: [(&str, SettingsTab); 37] = {
+const SECTIONS: [(&str, SettingsTab); 38] = {
     use SettingsTab::*;
     [
-        ("Account", Account),
-        ("Connections", Connections),
-        ("Import", Account),
-        ("Discord", Discord),
-        ("Discord connection", Discord),
-        ("Discord status", Discord),
-        ("Discord card", Discord),
-        ("Discord large image", Discord),
-        ("Discord small image", Discord),
-        ("Discord timestamps", Discord),
-        ("Discord buttons", Discord),
-        ("Discord advanced", Discord),
         ("Playback", Playback),
         ("Playback speed", Playback),
         ("Equalizer", Playback),
@@ -122,16 +110,29 @@ const SECTIONS: [(&str, SettingsTab); 37] = {
         ("Lyrics", Lyrics),
         ("Appearance", Appearance),
         ("Artist pages", Appearance),
+        ("Mini player", Mini),
+        ("Account", Account),
+        ("Connections", Connections),
+        ("Import", Account),
+        ("Discord", Discord),
+        ("Discord connection", Discord),
+        ("Discord status", Discord),
+        ("Discord card", Discord),
+        ("Discord large image", Discord),
+        ("Discord small image", Discord),
+        ("Discord timestamps", Discord),
+        ("Discord buttons", Discord),
+        ("Discord advanced", Discord),
         ("General", General),
         ("Community", General),
         ("Window", General),
-        ("Mini player", General),
-        ("Downloads", General),
-        ("Network", General),
-        ("Storage", General),
-        ("Updates", General),
-        ("About", General),
+        ("Downloads", Downloads),
         ("Keyboard shortcuts", Shortcuts),
+        ("Advanced", Advanced),
+        ("Network", Advanced),
+        ("Storage", Advanced),
+        ("Updates", About),
+        ("About", About),
     ]
 };
 
@@ -469,6 +470,7 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
             // Going there clears Settings' search, so this comes after.
             app.go(Page::Settings);
             app.settings_tab = tab;
+            app.settings_page = true;
             if name != tab.label() {
                 app.settings_search = name.to_owned();
             }

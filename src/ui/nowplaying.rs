@@ -79,6 +79,11 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
                 }
             } else if let Some(bg) = app.bg.as_ref().filter(|_| art && !app.disable_blur) {
                 let blend = theme::ease_in_out(((now - app.art_changed) / 1.4) as f32);
+                // Paused playback and a Solid page preset schedule no other frame for this
+                // fade, so it would stall at its first value until other input arrives.
+                if blend < 1.0 {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                }
                 let level = if app.reactive_bg && app.playing() { app.audio.status.level() * b.reactive } else { 0.0 };
                 bg.paint(
                     &painter,

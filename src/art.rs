@@ -279,21 +279,27 @@ fn lift(c: [f32; 3], gain_cap: f32) -> Color32 {
 /// A constant, so the accent's every-frame reads don't build the backdrop for it.
 pub const IDLE_ACCENT: Color32 = crate::theme::RED;
 
+/// The idle backdrop, built once: `worn_source` hands it out every frame while
+/// nothing adapts, and rebuilding its 16 KiB image per read was the frame's own work.
+static IDLE: std::sync::OnceLock<Art> = std::sync::OnceLock::new();
+
 /// A neutral backdrop for when nothing is playing, with the accent the app starts with
 /// (a song without a cover takes it too).
-pub fn idle() -> Art {
-    let n = SIZE as usize;
-    let mut rgba = Vec::with_capacity(n * n * 4);
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
-            let r = 40.0 + 70.0 * (1.0 - fy) * fx;
-            let g = 18.0 + 10.0 * fy;
-            let b = 46.0 + 60.0 * fy * (1.0 - fx);
-            rgba.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
+pub fn idle() -> &'static Art {
+    IDLE.get_or_init(|| {
+        let n = SIZE as usize;
+        let mut rgba = Vec::with_capacity(n * n * 4);
+        for y in 0..n {
+            for x in 0..n {
+                let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
+                let r = 40.0 + 70.0 * (1.0 - fy) * fx;
+                let g = 18.0 + 10.0 * fy;
+                let b = 46.0 + 60.0 * fy * (1.0 - fx);
+                rgba.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
+            }
         }
-    }
-    Art { rgba, accent: IDLE_ACCENT }
+        Art { rgba, accent: IDLE_ACCENT }
+    })
 }
 
 #[cfg(test)]

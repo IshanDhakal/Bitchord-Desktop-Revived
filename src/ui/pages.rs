@@ -71,12 +71,6 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     if let Some(y) = super::dev_var("YTM_SCROLL").and_then(|v| v.parse::<f32>().ok()) {
         area = area.vertical_scroll_offset(y);
     }
-    // Settings manages its own scrolling, so its list of categories stays put while one
-    // of them scrolls.
-    if page == Page::Settings {
-        settings(app, ui);
-        return;
-    }
     let out = area.show(ui, |ui| {
         ui.set_max_width((ui.available_width() - 20.0).max(0.0));
         ui.add_space(18.0 * (1.0 - t));
@@ -449,7 +443,10 @@ fn selectable<'a>(app: &'a App, page: &Page) -> Option<(&'a [Track], bool)> {
 
 /// While selecting: a bar floating over the bottom of the page with what to do with the picks.
 fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
-    if !app.selection.on(page) {
+    // This bar sits in Foreground, above the settings sheet's Middle, so no layer of the
+    // sheet covers it: while the sheet is up the bar steps aside instead, selection kept
+    // for when the sheet is gone.
+    if theme::anim_bool_linear(ctx, "settings-sheet", app.settings_open, 0.16) > 0.001 || !app.selection.on(page) {
         return;
     }
     let Some((tracks, own)) = selectable(app, page) else { return };
@@ -2142,35 +2139,112 @@ fn downloads(app: &mut App, ui: &mut Ui, now: f64) {
 
 // ── Settings ─────────────────────────────────────────────────────────────
 
-/// The categories Settings splits into: most used first, which is how they're listed.
+/// Settings' categories, listed in groups down the side of its sheet.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum SettingsTab {
-    #[default]
-    Account,
-    Connections,
-    Discord,
     Playback,
     Sources,
     Lyrics,
     Appearance,
+    Mini,
+    #[default]
+    Account,
+    Connections,
+    Discord,
     General,
+    Downloads,
     Shortcuts,
+    Advanced,
+    About,
+}
+
+/// What a category's row shows beside its name: one of the icon font's glyphs, or a Lucide
+/// outline the font hasn't got.
+enum TabIcon {
+    Glyph(char),
+    Path(&'static str),
+}
+
+/// Lucide 0.460's outlines (ISC, as the icon font), as path data in its 24-unit box.
+mod tab_icons {
+    pub const PAINTBRUSH: &str = "M14.622 17.897l-10.68-2.913M18.376 2.622a1 1 0 1 1 3.002 3.002L17.36 9.643a.5.5 0 0 0 0 .707l.944.944a2.41 2.41 0 0 1 0 3.408l-.944.944a.5.5 0 0 1-.707 0L8.354 7.348a.5.5 0 0 1 0-.707l.944-.944a2.41 2.41 0 0 1 3.408 0l.944.944a.5.5 0 0 0 .707 0zM9 8c-1.804 2.71-3.97 3.46-6.583 3.948a.507.507 0 0 0-.302.819l7.32 8.883a1 1 0 0 0 1.185.204C12.735 20.405 16 16.792 16 15";
+    pub const GAMEPAD: &str = "M6 11h4M8 9v4M15 12h.01M18 10h.01M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z";
+    pub const KEYBOARD: &str = "M10 8h.01M12 12h.01M14 8h.01M16 12h.01M18 8h.01M6 8h.01M7 16h10M8 12h.01M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z";
+    pub const WRENCH: &str = "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z";
+    pub const INFO: &str = "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M12 16v-4M12 8h.01";
 }
 
 impl SettingsTab {
-    pub(super) const ALL: [Self; 9] = [Self::Account, Self::Connections, Self::Discord, Self::Playback, Self::Sources, Self::Lyrics, Self::Appearance, Self::General, Self::Shortcuts];
+    /// In the order they're listed.
+    pub(super) const ALL: [Self; 13] = [
+        Self::Playback,
+        Self::Sources,
+        Self::Lyrics,
+        Self::Appearance,
+        Self::Mini,
+        Self::Account,
+        Self::Connections,
+        Self::Discord,
+        Self::General,
+        Self::Downloads,
+        Self::Shortcuts,
+        Self::Advanced,
+        Self::About,
+    ];
+
+    /// The categories under their group's heading.
+    fn groups() -> [(&'static str, &'static [Self]); 4] {
+        use SettingsTab::*;
+        [
+            ("Listening", &[Playback, Sources, Lyrics]),
+            ("Look", &[Appearance, Mini]),
+            ("Accounts", &[Account, Connections, Discord]),
+            ("App", &[General, Downloads, Shortcuts, Advanced, About]),
+        ]
+    }
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Account => "Account",
-            Self::Connections => "Connections",
-            Self::Discord => "Discord",
             Self::Playback => "Playback",
             Self::Sources => "Music sources",
             Self::Lyrics => "Lyrics",
             Self::Appearance => "Appearance",
+            Self::Mini => "Mini player",
+            Self::Account => "Account",
+            Self::Connections => "Connections",
+            // A name, as its own section has it.
+            Self::Discord => "Discord",
             Self::General => "General",
+            Self::Downloads => "Downloads",
             Self::Shortcuts => "Keyboard shortcuts",
+            Self::Advanced => "Advanced",
+            Self::About => "About",
+        }
+    }
+
+    fn icon(self) -> TabIcon {
+        use TabIcon::{Glyph, Path};
+        match self {
+            Self::Playback => Glyph(icon::PLAY),
+            Self::Sources => Glyph(icon::LIST_MUSIC),
+            Self::Lyrics => Glyph(icon::MIC_VOCAL),
+            Self::Appearance => Path(tab_icons::PAINTBRUSH),
+            Self::Mini => Glyph(icon::PICTURE_IN_PICTURE),
+            Self::Account => Glyph(icon::CIRCLE_USER),
+            Self::Connections => Glyph(icon::LINK),
+            Self::Discord => Path(tab_icons::GAMEPAD),
+            Self::General => Glyph(icon::SETTINGS),
+            Self::Downloads => Glyph(icon::DOWNLOAD),
+            Self::Shortcuts => Path(tab_icons::KEYBOARD),
+            Self::Advanced => Path(tab_icons::WRENCH),
+            Self::About => Path(tab_icons::INFO),
+        }
+    }
+
+    fn paint_icon(self, ui: &Ui, center: egui::Pos2, size: f32, color: Color32) {
+        match self.icon() {
+            TabIcon::Glyph(g) => widgets::icon_at(ui, center, g, size, color),
+            TabIcon::Path(d) => super::vector::lucide(ui, d, center, size, color),
         }
     }
 }
@@ -2227,83 +2301,260 @@ pub(super) fn filter_show(ui: &mut Ui, text: &str) -> bool {
     true
 }
 
-/// A wide window has room for the categories beside what's in them; this is the page's
-/// width below which they go above it.
-const SETTINGS_SIDE_BY_SIDE: f32 = 680.0;
-const SETTINGS_RAIL: f32 = 200.0;
-const SETTINGS_GAP: f32 = 32.0;
-const SETTINGS_COLUMN: f32 = 800.0;
-const SETTINGS_SEARCH_H: f32 = 38.0;
+/// A window narrower than this has Settings fill it, its categories a page of their own.
+pub(super) const SETTINGS_NARROW: f32 = 860.0;
+/// The sheet's largest size, for a big monitor.
+const SETTINGS_MAX: Vec2 = vec2(1180.0, 860.0);
+const SETTINGS_NAV: f32 = 236.0;
+const SETTINGS_HEAD: f32 = 56.0;
+const SETTINGS_COLUMN: f32 = 760.0;
+const SETTINGS_SEARCH_H: f32 = 34.0;
 
-fn settings(app: &mut App, ui: &mut Ui) {
+/// Settings, as a sheet over the app: its categories down the side and the one picked
+/// beside them. `region`: the window above the player bar, which stays usable under it.
+pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
+    // Faded linearly: eased, it would hang on screen most of the way out.
+    let e = theme::anim_bool_linear(ctx, "settings-sheet", app.settings_open, 0.16);
+    if e <= 0.001 {
+        // Shut, a narrow window starts at the list of categories again — but a request
+        // still pending keeps the category it came with: clearing here would take it
+        // before the sheet ever showed it.
+        if !app.settings_open {
+            app.settings_page = false;
+        }
+        return;
+    }
     let words: Vec<String> = app.settings_search.to_lowercase().split_whitespace().map(str::to_owned).collect();
     FILTER.set(SettingsFilter { words, ..Default::default() });
-    let full = ui.available_rect_before_wrap();
-    // Its rail and heading don't scroll: clear of the window buttons above and the
-    // floating player below, which pages otherwise run under.
-    let bar_top = super::titlebar::buttons_rect(ui.ctx()).map_or(0.0, |b| b.height());
-    let full = full.with_min_y(full.top() + bar_top).with_max_y(full.bottom() - app.bar_height());
-    let side_by_side = full.width() >= SETTINGS_SIDE_BY_SIDE;
-    let used = SETTINGS_RAIL + SETTINGS_GAP + SETTINGS_COLUMN;
-    let left = full.left() + ((full.width() - used) / 2.0).max(0.0);
-    let top_down = egui::Layout::top_down(egui::Align::Min);
-    let body = if side_by_side {
-        let rail = Rect::from_min_max(pos2(left, full.top()), pos2(left + SETTINGS_RAIL, full.bottom()));
-        settings_rail(app, &mut ui.new_child(egui::UiBuilder::new().max_rect(rail).layout(top_down)));
-        Rect::from_min_max(pos2(rail.right() + SETTINGS_GAP, full.top()), full.max)
+    let narrow = region.width() < SETTINGS_NARROW;
+    // Clear of the window's own buttons, which stay over it.
+    let top = if super::titlebar::custom() || cfg!(target_os = "macos") { 44.0 } else { 16.0 };
+    let sheet = if narrow {
+        region.with_min_y(region.top() + top)
     } else {
-        let mut head = ui.new_child(egui::UiBuilder::new().max_rect(full.shrink2(vec2(16.0, 0.0))).layout(top_down));
-        settings_head(app, &mut head);
-        head.horizontal_wrapped(|ui| {
-            let mut pick = None;
-            for t in SettingsTab::ALL {
-                if widgets::chip(ui, t.label(), !filtering() && t == app.settings_tab).clicked() {
-                    pick = Some(t);
+        let room = Rect::from_min_max(pos2(region.left() + 32.0, region.top() + top), pos2(region.right() - 32.0, region.bottom() - 20.0));
+        Rect::from_center_size(room.center(), room.size().min(SETTINGS_MAX))
+    };
+    let sheet = sheet.translate(vec2(0.0, (1.0 - theme::ease_out(e)) * 14.0));
+    // Over the queue, when it floats over the page too.
+    ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("settings-sheet")));
+    egui::Area::new(egui::Id::unique("settings-sheet")).order(egui::Order::Middle).fixed_pos(region.min).constrain(false).show(ctx, |ui| {
+        ui.set_clip_rect(region);
+        // The app shows through, dimmed, and a click on it closes Settings.
+        let scrim = ui.allocate_rect(region, Sense::click());
+        ui.painter().rect_filled(region, 0.0, theme::shade(0.45 * e));
+        super::titlebar::drag_area(ui, Rect::from_min_size(region.min, vec2(region.width(), top)), "settings-scrim");
+        ui.multiply_opacity(e);
+        // Frosted glass, the dialogs' and palette's material: the dimmed app behind the
+        // sheet reads through it as coloured light, and the fade rides ui.opacity() into
+        // both the GPU composite and the fallback film.
+        let radius = (crate::theme::panel_radius() as f32 + 2.0).min(20.0);
+        glass::paint(ui, sheet, &glass::Material::dialog(glass::ambient(ctx)));
+        // Clicks on the sheet are its own.
+        ui.interact(sheet, ui.scope_id().with("sheet"), Sense::click());
+        let line = egui::Stroke::new(1.0, theme::glass(0.07));
+        if narrow {
+            settings_header(app, ui, Rect::from_min_size(sheet.min, vec2(sheet.width(), SETTINGS_HEAD)), true);
+            ui.painter().hline(sheet.x_range(), sheet.top() + SETTINGS_HEAD, line);
+            let below = sheet.with_min_y(sheet.top() + SETTINGS_HEAD + 1.0);
+            if app.settings_page && !filtering() {
+                settings_body(app, ui, below);
+            } else {
+                let mut search = ui.new_child(egui::UiBuilder::new().max_rect(below.shrink2(vec2(16.0, 12.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+                settings_search(app, &mut search);
+                let rest = below.with_min_y(search.min_rect().bottom() + 6.0);
+                if filtering() {
+                    settings_body(app, ui, rest);
+                } else {
+                    settings_nav(app, &mut ui.new_child(egui::UiBuilder::new().max_rect(rest.shrink2(vec2(10.0, 0.0)))), true);
                 }
             }
-            if let Some(t) = pick {
-                settings_open(app, t);
+        } else {
+            let nav = sheet.with_max_x(sheet.left() + SETTINGS_NAV);
+            let rr = egui::CornerRadius { nw: radius as u8, sw: radius as u8, ne: 0, se: 0 };
+            ui.painter().rect_filled(nav, rr, theme::glass(0.03));
+            ui.painter().vline(nav.right(), nav.y_range(), line);
+            let mut side = ui.new_child(egui::UiBuilder::new().max_rect(nav.shrink2(vec2(12.0, 14.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+            settings_search(app, &mut side);
+            side.add_space(6.0);
+            settings_nav(app, &mut side, false);
+            let main = sheet.with_min_x(nav.right() + 1.0);
+            settings_header(app, ui, Rect::from_min_size(main.min, vec2(main.width(), SETTINGS_HEAD)), false);
+            ui.painter().hline(main.x_range(), main.top() + SETTINGS_HEAD, line);
+            settings_body(app, ui, main.with_min_y(main.top() + SETTINGS_HEAD + 1.0));
+        }
+        if scrim.clicked() {
+            app.settings_open = false;
+        }
+    });
+    FILTER.take();
+}
+
+/// Above what's on show: where it is, and what closes it. A restart that settings changed
+/// here are waiting on is a button in it, so nothing on the page moves for it.
+fn settings_header(app: &mut App, ui: &mut Ui, rect: Rect, narrow: bool) {
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(if narrow { 10.0 } else { 24.0 }, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let page = if filtering() { "Search results" } else { app.settings_tab.label() };
+    if !narrow {
+        row.label(RichText::new("Settings").font(theme::regular(14.5)).color(theme::text_dim()));
+        widgets::icon_at(&row, pos2(row.cursor().left() + 11.0, rect.center().y), icon::CHEVRON_RIGHT, 14.0, theme::text_faint());
+        row.add_space(22.0);
+        row.label(RichText::new(page).font(theme::semibold(14.5)).color(theme::text()));
+    } else if app.settings_page && !filtering() {
+        if widgets::icon_button(&mut row, icon::CHEVRON_LEFT, 18.0, "Back", false).clicked() {
+            app.settings_page = false;
+        }
+        row.label(RichText::new(page).font(theme::bold(17.0)).color(theme::text()));
+    } else {
+        row.add_space(6.0);
+        row.label(RichText::new("Settings").font(theme::bold(19.0)).color(theme::text()));
+    }
+    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if widgets::icon_button(ui, icon::X, 16.0, "Close", false).clicked() {
+            app.settings_open = false;
+        }
+        let why = restart_reasons(app);
+        if !why.is_empty() {
+            ui.add_space(6.0);
+            if pill(ui, "Restart to apply", None, true).on_hover_text(why.join("\n\n")).clicked() {
+                app.restart(ui.ctx());
             }
-        });
-        Rect::from_min_max(pos2(full.left() + 16.0, head.min_rect().bottom()), full.max)
-    };
+        }
+    });
+}
+
+/// What's been changed that only takes effect from the next start, as each one says it.
+fn restart_reasons(app: &App) -> Vec<&'static str> {
+    use super::mini;
+    use crate::renderer::{self, Renderer};
+    let dir = app.backend.data_dir();
+    let opengl = renderer::active() == Renderer::OpenGl;
+    let mut why = Vec::new();
+    // A Wayland window can only be minimized, and can't bring itself back: from the next
+    // start the app opens an X11 window instead while this is on.
+    if app.close_to_tray && crate::wayland_window() {
+        why.push("On Wayland the window can only hide in the tray and come back after a restart. Until then × minimizes it.");
+    }
+    if cfg!(target_os = "linux") && super::titlebar::Choice::load(dir).own_here() != super::titlebar::custom() && std::env::var_os("YTM_NATIVE_TITLEBAR").is_none() {
+        why.push("The title bar changes from the next start.");
+    }
+    if app.wgpu_renderer != (renderer::active() == Renderer::Wgpu) {
+        why.push("The app draws with the new renderer from the next start.");
+    }
+    // The window type follows from the next start (Close to tray's covers it on).
+    if crate::wayland_session() && app.mini_x11 == crate::wayland_window() && !app.close_to_tray {
+        why.push("The window changes from the next start.");
+    }
+    if opengl && mini::pill_saved(dir) != mini::pill_active() {
+        why.push("The mini player changes style from the next start.");
+    }
+    if app.proxy_saved != *crate::proxy::active() {
+        why.push("The new proxy setting is used from the next start.");
+    }
+    why
+}
+
+/// The settings on show, in a column down the middle of `rect`; in a search, every one
+/// that matches.
+fn settings_body(app: &mut App, ui: &mut Ui, rect: Rect) {
     let mut area = egui::ScrollArea::vertical().id_salt(("settings", if filtering() { None } else { Some(app.settings_tab.label()) })).auto_shrink(false);
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
     if let Some(y) = super::dev_var("YTM_SCROLL").and_then(|v| v.parse::<f32>().ok()) {
         area = area.vertical_scroll_offset(y);
     }
-    let mut column = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(top_down));
-    area.show(&mut column, |ui| {
-        ui.set_max_width((ui.available_width() - 20.0).clamp(0.0, SETTINGS_COLUMN));
-        if filtering() {
-            // A search looks in every category, and what each one finds is drawn
-            // without the rows that don't match.
-            for tab in SettingsTab::ALL {
-                FILTER.with_borrow_mut(|f| f.tab = tab.label());
-                settings_tab(app, ui, tab);
+    let mut column = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    column.set_clip_rect(rect.intersect(ui.clip_rect()));
+    area.show_viewport(&mut column, |ui, viewport| {
+        let w = ui.available_width();
+        let col = (w - 48.0).clamp(0.0, SETTINGS_COLUMN);
+        let side = ((w - col) / 2.0).min(127.0) as i8;
+        egui::Frame::new().inner_margin(egui::Margin { left: side, right: side, top: 0, bottom: 0 }).show(ui, |ui| {
+            ui.set_width(col);
+            if filtering() {
+                // A search looks in every category, and what each one finds is drawn
+                // without the rows that don't match.
+                for tab in SettingsTab::ALL {
+                    FILTER.with_borrow_mut(|f| f.tab = tab.label());
+                    settings_tab(app, ui, tab);
+                }
+                if FILTER.with_borrow(|f| f.total == 0) {
+                    ui.add_space(40.0);
+                    ui.label(RichText::new(format!("No settings match \u{201c}{}\u{201d}.", app.settings_search.trim())).font(theme::regular(14.0)).color(theme::text_dim()));
+                }
+            } else {
+                FILTER.with_borrow_mut(|f| f.tab = app.settings_tab.label());
+                settings_tab(app, ui, app.settings_tab);
             }
-            if FILTER.with_borrow(|f| f.total == 0) {
-                ui.add_space(40.0);
-                ui.label(RichText::new(format!("No settings match \u{201c}{}\u{201d}.", app.settings_search.trim())).font(theme::regular(14.0)).color(theme::text_dim()));
+            ui.add_space(32.0);
+        });
+        // A search's results follow what's typed.
+        if !filtering() {
+            // The space the room's own spacing takes counts too: a short page doesn't scroll.
+            let h = ui.min_rect().height() + ui.spacing().item_spacing.y;
+            let room = settle_room(ui.ctx(), viewport.bottom() - h, (viewport.height() - h).max(0.0), h);
+            if room > 0.0 {
+                ui.add_space(room);
             }
-        } else {
-            settings_tab(app, ui, app.settings_tab);
         }
-        // Room to scroll the last rows clear of the player's frosted strip.
-        ui.add_space(40.0);
     });
-    ui.advance_cursor_after_rect(full);
-    FILTER.take();
+}
+
+/// Empty room under the settings, `h` tall now, when a section folds away (Discord's,
+/// switched off) while scrolled down: while the page shrinks, all the room it takes to
+/// stay where it's scrolled to (`needed`), so the section folds up under the pointer
+/// rather than pull the page down; then less and less, so the page glides to its end.
+/// `fill`: what only fills out a page shorter than the window, which moves nothing, so
+/// it isn't part of the glide.
+fn settle_room(ctx: &egui::Context, needed: f32, fill: f32, h: f32) -> f32 {
+    #[derive(Clone, Copy, Default)]
+    struct Settle {
+        h: f32,
+        /// The room that keeps the page where it was, past `fill`.
+        scroll: f32,
+        since: f64,
+    }
+    const SECS: f64 = 0.45;
+    let id = egui::Id::unique("settings-settle");
+    let now = ctx.input(|i| i.time);
+    let mut s = ctx.data(|d| d.get_temp::<Settle>(id)).unwrap_or_default();
+    let needed = needed.max(0.0);
+    if h < s.h - 0.5 {
+        s.scroll = (needed - fill).max(0.0);
+        s.since = now;
+    }
+    s.h = h;
+    ctx.data_mut(|d| d.insert_temp(id, s));
+    // Reduce motion lands every transition at once (theme's `speed` runs to zero), and
+    // this glide runs on its own clock, so it does the same by hand: the settled padding.
+    if theme::motion() <= 0.0 {
+        return fill.min(needed);
+    }
+    let t = ((now - s.since) / SECS) as f32;
+    // Scrolling back up meanwhile gives it back sooner.
+    let room = (fill + s.scroll * (1.0 - theme::ease_in_out(t.clamp(0.0, 1.0)))).min(needed);
+    if t < 1.0 && s.scroll > 0.0 {
+        ctx.request_repaint();
+    }
+    room
 }
 
 /// Picking a category ends a search: it's where you were looking to go.
 fn settings_open(app: &mut App, tab: SettingsTab) {
     app.settings_tab = tab;
     app.settings_search.clear();
+    app.settings_page = true;
 }
 
 fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
     match tab {
+        SettingsTab::Playback => settings_playback(app, ui),
+        SettingsTab::Sources => settings_sources(app, ui),
+        SettingsTab::Lyrics => settings_lyrics(app, ui),
+        SettingsTab::Appearance => {
+            settings_appearance(app, ui);
+            settings_artists(app, ui);
+        }
+        SettingsTab::Mini => settings_mini(app, ui),
         SettingsTab::Account => {
             settings_account(app, ui);
             settings_connections(app, ui);
@@ -2317,104 +2568,109 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::Connections if !filtering() => settings_connections(app, ui),
         SettingsTab::Connections => {},
         SettingsTab::Discord => super::presence::settings(app, ui),
-        SettingsTab::Playback => settings_playback(app, ui),
-        SettingsTab::Sources => {
-            settings_sources(app, ui);
-        }
-        SettingsTab::Lyrics => {
-            settings_lyrics(app, ui);
-        }
-        SettingsTab::Appearance => {
-            settings_appearance(app, ui);
-            settings_artists(app, ui);
-        }
         SettingsTab::General => {
             settings_community(ui);
             settings_window(app, ui);
-            settings_mini(app, ui);
-            settings_downloads(ui);
-            settings_updates(app, ui);
-            settings_section(ui, "Network", None, None, |ui| network(app, ui));
-            super::storage::settings_section(app, ui);
-            // Last, as most apps keep it.
-            settings_about(ui);
         }
+        SettingsTab::Downloads => settings_downloads(ui),
         SettingsTab::Shortcuts => {
             if filter_show(ui, "Keyboard shortcuts keys hotkeys shortcuts combo") {
                 super::keybinds::settings_section(app, ui);
             }
         }
-    }
-}
-
-/// The page's title and its search box.
-fn settings_head(app: &mut App, ui: &mut Ui) {
-    page_title(ui, "Settings");
-    ui.add_space(12.0);
-    settings_search(app, ui);
-    ui.add_space(14.0);
-}
-
-/// The title, the search box and the categories, on a wide window.
-fn settings_rail(app: &mut App, ui: &mut Ui) {
-    settings_head(app, ui);
-    let mut pick = None;
-    for t in SettingsTab::ALL {
-        if settings_rail_row(ui, t.label(), !filtering() && t == app.settings_tab).clicked() {
-            pick = Some(t);
+        SettingsTab::Advanced => {
+            settings_advanced(app, ui);
+            settings_section(ui, "Network", None, None, |ui| network(app, ui));
+            super::storage::settings_section(app, ui);
+        }
+        SettingsTab::About => {
+            settings_updates(app, ui);
+            // Last, as most apps keep it.
+            settings_about(ui);
         }
     }
+}
+
+/// The categories under their groups' headings. `chevrons`: a narrow window's list, where
+/// each one opens as a page of its own.
+fn settings_nav(app: &mut App, ui: &mut Ui, chevrons: bool) {
+    let accent = app.accent_color();
+    let mut pick = None;
+    egui::ScrollArea::vertical().id_salt("settings-nav").auto_shrink(false).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (i, (group, tabs)) in SettingsTab::groups().into_iter().enumerate() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if i == 0 { 24.0 } else { 34.0 }), Sense::hover());
+            ui.painter().text(pos2(rect.left() + 10.0, rect.bottom() - 7.0), Align2::LEFT_BOTTOM, group, theme::semibold(12.0), theme::text_faint());
+            for &tab in tabs {
+                let selected = !chevrons && !filtering() && tab == app.settings_tab;
+                if settings_nav_row(ui, tab, selected, chevrons, accent).clicked() {
+                    pick = Some(tab);
+                }
+            }
+        }
+        ui.add_space(10.0);
+    });
     if let Some(t) = pick {
         settings_open(app, t);
     }
 }
 
-fn settings_rail_row(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-    let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+fn settings_nav_row(ui: &mut Ui, tab: SettingsTab, selected: bool, chevron: bool, accent: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if chevron { 44.0 } else { 32.0 }), Sense::click());
+    let resp = widgets::named(resp, tab.label()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.15);
     if h + s > 0.0 {
-        ui.painter().rect_filled(rect, 10.0, theme::glass(0.05 * h + 0.10 * s));
+        ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h + 0.09 * s));
     }
     let color = theme::lerp_color(theme::text_dim(), theme::text(), h.max(s));
-    ui.painter().text(pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, label, theme::semibold(14.0), color);
+    tab.paint_icon(ui, pos2(rect.left() + 20.0, rect.center().y), 16.0, theme::lerp_color(color, accent, s));
+    let label = ui.painter().with_clip_rect(rect.shrink(2.0).intersect(ui.clip_rect()));
+    label.text(pos2(rect.left() + 40.0, rect.center().y), Align2::LEFT_CENTER, tab.label(), theme::semibold(13.5), color);
+    if chevron {
+        widgets::icon_at(ui, pos2(rect.right() - 16.0, rect.center().y), icon::CHEVRON_RIGHT, 15.0, theme::text_faint());
+    }
     resp
 }
 
-/// The search box under the page title: while it has words, only the rows they match
-/// stay up.
+/// The search box: while it has words, only the rows they match stay up.
 fn settings_search(app: &mut App, ui: &mut Ui) {
     let (rect, field) = ui.allocate_exact_size(vec2(ui.available_width(), SETTINGS_SEARCH_H), Sense::click());
     let field = field.on_hover_cursor(egui::CursorIcon::Text);
-    ui.painter().rect_filled(rect, SETTINGS_SEARCH_H / 2.0, theme::glass(0.09));
-    widgets::icon_at(ui, pos2(rect.left() + 18.0, rect.center().y), icon::SEARCH, 15.0, theme::text_dim());
+    ui.painter().rect_filled(rect, 9.0, theme::glass(0.07));
+    widgets::icon_at(ui, pos2(rect.left() + 16.0, rect.center().y), icon::SEARCH, 14.0, theme::text_dim());
     let clearable = !app.settings_search.is_empty();
-    let end = rect.right() - if clearable { 34.0 } else { 12.0 };
-    let inner = Rect::from_min_max(pos2(rect.left() + 34.0, rect.top() + 3.0), pos2(end, rect.bottom() - 3.0));
+    let end = rect.right() - if clearable { 32.0 } else { 34.0 };
+    let inner = Rect::from_min_max(pos2(rect.left() + 31.0, rect.top() + 3.0), pos2(end, rect.bottom() - 3.0));
     let edit = ui.put(
         inner,
         egui::TextEdit::singleline(&mut app.settings_search)
+            .id(egui::Id::unique("settings-search"))
             .hint_text(RichText::new("Search settings").color(theme::text_faint()))
-            .font(theme::regular(14.0))
+            .font(theme::regular(13.5))
             .frame(egui::Frame::NONE)
             .align(Align2::LEFT_CENTER)
             .desired_width(inner.width()),
     );
     if clearable {
-        let x = Rect::from_center_size(pos2(rect.right() - 19.0, rect.center().y), Vec2::splat(26.0));
+        let x = Rect::from_center_size(pos2(rect.right() - 17.0, rect.center().y), Vec2::splat(24.0));
         let resp = widgets::named(ui.interact(x, ui.scope_id().with("settings-clear"), Sense::click()), "Clear").on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
         if h > 0.0 {
-            ui.painter().circle_filled(x.center(), 13.0, theme::glass(0.10 * h));
+            ui.painter().circle_filled(x.center(), 12.0, theme::glass(0.10 * h));
         }
-        widgets::icon_at(ui, x.center(), icon::X, 14.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
+        widgets::icon_at(ui, x.center(), icon::X, 13.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
         if resp.clicked() {
             app.settings_search.clear();
             edit.request_focus();
         }
+    } else if !edit.has_focus() {
+        // `/` goes to the search box, as on the web.
+        let key = Rect::from_center_size(pos2(rect.right() - 17.0, rect.center().y), vec2(18.0, 18.0));
+        ui.painter().rect_stroke(key, 4.0, egui::Stroke::new(1.0, theme::glass(0.16)), egui::StrokeKind::Inside);
+        ui.painter().text(key.center(), Align2::CENTER_CENTER, "/", theme::semibold(11.0), theme::text_faint());
     }
-    if field.clicked() {
+    if field.clicked() || (!ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Slash))) {
         edit.request_focus();
     }
     // Esc takes the focus from a text box: it clears this one too.
@@ -3515,16 +3771,6 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
                 app.mini.set_pinned(ui.ctx(), on);
             }
         });
-        if opengl && mini::pill_saved(&dir) != mini::pill_active() {
-            divider(ui);
-            let mut restart = false;
-            setting_row(ui, "Restart to apply", Some("The mini player changes style from the next start."), |ui| {
-                restart = pill(ui, "Restart now", None, true).clicked();
-            });
-            if restart {
-                app.restart(ui.ctx());
-            }
-        }
     });
 }
 
@@ -3981,34 +4227,14 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.close_to_tray, "Close to tray");
         });
         // A Wayland window can only be minimized, and can't bring itself back: from the
-        // next start the app opens an X11 window instead while this is on.
-        if app.close_to_tray && crate::wayland_window() {
-            divider(ui);
-            let mut restart = false;
-            setting_row(ui, "Restart to apply", Some("On Wayland the window can only hide in the tray and come back after a restart. Until then × minimizes it."), |ui| {
-                restart = pill(ui, "Restart now", None, true).clicked();
-            });
-            if restart {
-                app.restart(ui.ctx());
-            }
-        }
+        // next start the app opens an X11 window instead while this is on. The restart
+        // it waits on is the sheet's header button.
         // winit can't keep a Wayland window above others; an X11 one (XWayland) can.
         if crate::wayland_session() {
             divider(ui);
             setting_row(ui, "Keep on top on Wayland", Some("Wayland doesn't let apps keep their window above others, so the app opens through XWayland instead. Touchpad scrolling doesn't coast there, and text can look softer with fractional scaling."), |ui| {
                 toggle(ui, &mut app.mini_x11, "Keep on top on Wayland");
             });
-            // The window type follows from the next start (Close to tray's row covers it on).
-            if app.mini_x11 == crate::wayland_window() && !app.close_to_tray {
-                divider(ui);
-                let mut restart = false;
-                setting_row(ui, "Restart to apply", Some("The window changes from the next start."), |ui| {
-                    restart = pill(ui, "Restart now", None, true).clicked();
-                });
-                if restart {
-                    app.restart(ui.ctx());
-                }
-            }
         }
         if let Some(e) = &app.tray_error {
             ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
@@ -4035,6 +4261,15 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, "Collapse sidebar", Some("Show only icons in the sidebar, for narrow windows. The menu button at its top does the same."), |ui| {
+            toggle(ui, &mut app.sidebar_collapsed, "Collapse sidebar");
+        });
+    });
+}
+
+/// Settings › Advanced: how the window's drawn, which takes a restart.
+fn settings_advanced(app: &mut App, ui: &mut Ui) {
+    settings_section(ui, "Advanced", None, None, |ui| {
         if cfg!(target_os = "linux") {
             use super::titlebar::Choice;
             let dir = app.backend.data_dir().to_owned();
@@ -4057,21 +4292,7 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 });
             });
             divider(ui);
-            if saved.own_here() != super::titlebar::custom() && std::env::var_os("YTM_NATIVE_TITLEBAR").is_none() {
-                let mut restart = false;
-                setting_row(ui, "Restart to apply", Some("The title bar changes from the next start."), |ui| {
-                    restart = pill(ui, "Restart now", None, true).clicked();
-                });
-                if restart {
-                    app.restart(ui.ctx());
-                }
-                divider(ui);
-            }
         }
-        setting_row(ui, "Collapse sidebar", Some("Show only icons in the sidebar, for narrow windows. The menu button at its top does the same."), |ui| {
-            toggle(ui, &mut app.sidebar_collapsed, "Collapse sidebar");
-        });
-        divider(ui);
         let api = crate::renderer::api_name();
         let title = format!("Draw with {api}");
         let desc = format!(
@@ -4086,16 +4307,6 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
-        if app.wgpu_renderer != (crate::renderer::active() == crate::renderer::Renderer::Wgpu) {
-            divider(ui);
-            let mut restart = false;
-            setting_row(ui, "Restart to apply", Some("The app draws with the new renderer from the next start."), |ui| {
-                restart = pill(ui, "Restart now", None, true).clicked();
-            });
-            if restart {
-                app.restart(ui.ctx());
-            }
-        }
     });
 }
 
@@ -4264,16 +4475,6 @@ fn network(app: &mut App, ui: &mut Ui) {
             });
         }
     });
-    if app.proxy_saved != *proxy::active() {
-        divider(ui);
-        let mut restart = false;
-        setting_row(ui, "Restart to apply", Some("The new proxy setting is used from the next start."), |ui| {
-            restart = pill(ui, "Restart now", None, true).clicked();
-        });
-        if restart {
-            app.restart(ui.ctx());
-        }
-    }
 }
 
 /// The font setting: the theme's own, a bundled face, or one installed on this PC.

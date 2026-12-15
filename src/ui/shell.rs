@@ -571,7 +571,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     }
     let mut restart = false;
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        nav(ui, glyphs::SETTINGS, LUCIDE, "Settings", Page::Settings, p == Page::Settings, &mut go_to);
+        nav(ui, glyphs::SETTINGS, LUCIDE, "Settings", Page::Settings, app.settings_open, &mut go_to);
         if transferring {
             super::transfer::sidebar_card(app, ui, collapsed, a, icon_x);
         }
@@ -717,7 +717,11 @@ fn account_button(app: &mut App, ui: &mut Ui, r: Rect, resp: egui::Response, rad
         icon_at(ui, r.center(), icon::USER, 18.0 * scale.max(0.75), theme::text_dim());
     }
     if resp.clicked() {
-        app.actions.push(Action::Go(Page::Settings));
+        // The category rides with the open request: set apart and left to the queued
+        // navigation, the sheet's closed frame clears it before that navigation runs,
+        // and a narrow window opens on the list instead of the category.
+        app.settings_page = true;
+        app.go(Page::Settings);
     }
 }
 
@@ -872,9 +876,15 @@ pub fn suggestions_showing(app: &App) -> bool {
 /// Search suggestions dropdown under the search box.
 pub fn suggestions(app: &mut App, ctx: &egui::Context) {
     let Some(rect) = app.search_rect else { return };
-    let show = suggestions_showing(app);
+    // The dropdown sits in Foreground, above the settings sheet's Middle, so while the
+    // sheet is up it would paint over the sheet's own controls — during its close
+    // animation included, from the frame the sheet starts opening. It stands down
+    // entirely until the sheet is gone, driving its fade out meanwhile so it isn't
+    // caught half-open when the sheet closes.
+    let sheet = theme::anim_bool_linear(ctx, "settings-sheet", app.settings_open, 0.16);
+    let show = suggestions_showing(app) && sheet <= 0.001;
     let t = theme::anim_bool(ctx, "suggest-open", show, 0.15);
-    if t <= 0.0 {
+    if t <= 0.0 || sheet > 0.001 {
         return;
     }
     let area_id = egui::Id::unique("suggestions");

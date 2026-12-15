@@ -1357,24 +1357,24 @@ impl View {
                 if !text.is_empty() {
                     let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), ink, wrap));
                     let h = g.size().y;
-                    // The lyric text's own triple shadow: on a transparent floating card
-                    // the credits stay readable over a bright desktop too.
+                    // The transparent card's credits go white over a white desktop window:
+                    // with shadow mode on, the same drop the lines' words get keeps them
+                    // readable, painted before the foreground pass.
                     if cfg.shadow {
-                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(0.0, 1.4), &xf, theme::with_alpha(Color32::BLACK, 0.65 * a), atlas);
-                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(-0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
-                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(0.0, 1.5), &xf, theme::with_alpha(Color32::BLACK, 0.65 * a), atlas);
+                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(-0.9, 0.8), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(0.9, 0.8), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
                     }
                     paint_galley(&painter, &g, pos2(0.0, y), &xf, color, atlas);
                     y += h + credit_gap(text, font);
                 }
                 if let Some(c) = &b.unison {
                     let parts = ctx.fonts_mut(|fv| unison_credit(fv, c, font, wrap, b.align)).0;
-                    let shadow = cfg.shadow;
                     unison_links(ui, f.key, ink, a, &parts, |p| p + vec2(0.0, y), |p, s| xf.rect(Rect::from_min_size(p, s)).intersect(rect), |g, at, col| {
-                        if shadow {
-                            paint_galley(&painter, g, at + vec2(0.0, 1.4), &xf, theme::with_alpha(Color32::BLACK, 0.65 * a), atlas);
-                            paint_galley(&painter, g, at + vec2(-0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
-                            paint_galley(&painter, g, at + vec2(0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                        if cfg.shadow {
+                            paint_galley(&painter, g, at + vec2(0.0, 1.5), &xf, theme::with_alpha(Color32::BLACK, 0.65 * a), atlas);
+                            paint_galley(&painter, g, at + vec2(-0.9, 0.8), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                            paint_galley(&painter, g, at + vec2(0.9, 0.8), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
                         }
                         paint_galley(&painter, g, at, &xf, col, atlas);
                     });
@@ -3239,6 +3239,13 @@ fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t:
         // only one of them can be happening at a time.
         let k = ((t - b.start - i as f64 * step) / step).clamp(0.0, 1.0) as f32;
         let lit = k * k * (3.0 - 2.0 * k);
+        // The transparent card's beads go white over a white window: the same drop the
+        // lines' words get, under the resting bead before the lit one paints over it.
+        if cfg.shadow {
+            painter.circle_filled(c + vec2(0.0, 1.5), r, theme::with_alpha(Color32::BLACK, 0.65 * alpha));
+            painter.circle_filled(c + vec2(-0.9, 0.8), r, theme::with_alpha(Color32::BLACK, 0.30 * alpha));
+            painter.circle_filled(c + vec2(0.9, 0.8), r, theme::with_alpha(Color32::BLACK, 0.30 * alpha));
+        }
         painter.circle_filled(c, r, theme::with_alpha(Color32::WHITE, GAP_DOT_REST * alpha));
         if lit > 0.0 {
             painter.circle_filled(c, r, theme::with_alpha(cfg.active, lit * alpha));

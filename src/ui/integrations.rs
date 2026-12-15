@@ -618,6 +618,7 @@ impl App {
                 nav_page(app, super::Page::Settings);
                 app.settings_search.clear();
                 app.settings_tab = tab;
+                app.settings_page = true;
             };
             match cmd {
                 Cmd::Settings => {
@@ -638,7 +639,7 @@ impl App {
                 Cmd::SettingsGeneral => nav_settings(self, super::pages::SettingsTab::General),
                 Cmd::SettingsShortcuts => nav_settings(self, super::pages::SettingsTab::Shortcuts),
                 Cmd::CheckUpdates => {
-                    nav_settings(self, super::pages::SettingsTab::General);
+                    nav_settings(self, super::pages::SettingsTab::About);
                     self.settings_search = "Updates".to_owned();
                 }
                 Cmd::OpenGitHub => ctx.open_url(egui::OpenUrl::new_tab("https://github.com/LoserDenji/Bitchord-Desktop-Revived")),

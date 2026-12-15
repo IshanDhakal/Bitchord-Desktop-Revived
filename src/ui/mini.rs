@@ -1512,7 +1512,7 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
         pill_row(app, &mut inside, small, reveal, toast, now, false, active);
     } else {
         inside.multiply_opacity(grow * 2.0 - 1.0);
-        card_body(app, &mut inside, card, now);
+        card_body(app, &mut inside, card, now, bg_alpha);
     }
 }
 
@@ -1934,7 +1934,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
 
 /// The pill's card: where it's playing from, the cover, song details and the like,
 /// a seek bar with the times, shuffle / previous / play / next / repeat, and volume.
-fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
+fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
     let ctx = ui.ctx().clone();
     let (l, rt, top) = (cr.left() + 18.0, cr.right() - 18.0, cr.top());
     let track = shown_track(app);
@@ -1976,6 +1976,21 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
 
     let mut header_ids = Vec::new();
     if chrome > 0.001 {
+        // A transparent card leaves the header without its backdrop: on a dark
+        // desktop its dark-mode labels and buttons lose what contrast they had
+        // (a light theme over a dark window is the worst case). While the card
+        // is clearing, give the header the same local surface the bottom bar's
+        // capsule wears on a transparent card — the island's material without
+        // the framebuffer blur, handed over from the card's fill as it goes —
+        // riding the header's own fade, with the lyrics area left transparent.
+        if bg_alpha < 0.999 {
+            let band = Rect::from_min_max(cr.min, pos2(cr.right(), cr.top() + HEADER_H * chrome));
+            let mat = glass::Material::island(app.accent_color(), CARD_RADIUS).without_blur();
+            let share = 1.0 - bg_alpha;
+            let mut band_ui = ui.new_child(egui::UiBuilder::new().max_rect(band));
+            band_ui.multiply_opacity(share * chrome);
+            glass::paint(&band_ui, band, &mat);
+        }
         let mut header_ui = ui.new_child(egui::UiBuilder::new().max_rect(cr));
         header_ui.set_clip_rect(cr.intersect(ui.clip_rect()));
         header_ui.multiply_opacity(chrome);
