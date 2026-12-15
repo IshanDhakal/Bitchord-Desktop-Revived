@@ -48,7 +48,7 @@ impl App {
         self.remember_search_click(&a);
         match a {
             // Clicking the song that's already playing pauses/resumes it, not restart it.
-            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.current_id() == Some(t.id.as_str())) && self.resume_at.is_none() => {
+            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.playing_song().is(&t.id)) && self.resume_at.is_none() => {
                 self.toggle()
             }
             Action::PlayFound(tracks) => {
@@ -411,7 +411,7 @@ impl App {
             || (self.left_from.as_deref().is_some_and(|id| self.current_id() == Some(id)) && self.finished_generation != Some(self.generation));
         self.drop_pending_play();
         if !hidden && held && !self.buffering && !self.playing() && !self.jam.follows()
-            && [self.current_id(), self.playing_id()].contains(&Some(t.id.as_str()))
+            && self.playing_song().is(&t.id)
         {
             self.toggle();
             return;

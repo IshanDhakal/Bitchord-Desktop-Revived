@@ -511,7 +511,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
                 if a > 0.0 {
                     let w = full_w - 58.0;
-                    text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(theme::text(), a), w);
+                    // The one the queue was started from, while it plays from it: in the
+                    // accent, as the playing song's row is.
+                    let title_col = if widgets::active_state(ui, &c.target).is_some() { accent } else { theme::text() };
+                    text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(title_col, a), w);
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 26.0), &c.subtitle, theme::regular(12.0), theme::with_alpha(theme::text_dim(), a), w);
                 }
                 glass::popup(egui::Popup::context_menu(&resp), |ui| {
@@ -874,9 +877,14 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
     if t <= 0.0 {
         return;
     }
-    egui::Area::new(egui::Id::unique("suggestions"))
+    let area_id = egui::Id::unique("suggestions");
+    // The panel's gap from the box as it opens, at its full 6 pt once it has.
+    let gap = 6.0 - 6.0 * (1.0 - t);
+    egui::Area::new(area_id)
         .order(egui::Order::Foreground)
-        .fixed_pos(rect.left_bottom() + vec2(0.0, 6.0 - 6.0 * (1.0 - t)))
+        .fixed_pos(rect.left_bottom() + vec2(0.0, gap))
+        // Never pushed up over the box to stay in the window: its height is capped below.
+        .constrain(false)
         .show(ctx, |ui| {
             ui.set_opacity(t);
             // Plain menu fill, not the glass: a frosted card here read as one more
@@ -895,86 +903,114 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                     if app.forget_held {
                         app.search_refocus = true;
                     }
-                    if let Some(link) = link::parse(&app.search_text) {
-                        link_row(ui, app, link);
-                        return;
-                    }
-                    let now = ui.input(|i| i.time);
-                    let mut picked = false;
-                    for (i, s) in app.suggestions.1.clone().into_iter().enumerate() {
-                        let term = s.text;
-                        // The removed one folds away, and the rows below slide up into its place.
-                        if let Some((_, at)) = app.forgetting.as_ref().filter(|(t, _)| s.forget.as_deref() == Some(t.as_str())) {
-                            let p = ((now - at) / 0.18).clamp(0.0, 1.0) as f32;
-                            let e = 1.0 - (1.0 - p).powi(3);
-                            let gap = ui.spacing().item_spacing.y;
-                            // Its spacing folds away with it, so nothing jumps at the end.
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), (40.0 + gap) * (1.0 - e)), Sense::hover());
-                            ui.spacing_mut().item_spacing.y = gap;
-                            ui.scope(|ui| {
-                                ui.set_clip_rect(r.intersect(ui.clip_rect()));
-                                ui.set_opacity(1.0 - e);
-                                let cy = r.top() + 20.0;
-                                icon_at(ui, pos2(r.left() + 20.0, cy), icon::HISTORY, 15.0, theme::text_dim());
-                                suggestion_text(ui, pos2(r.left() + 42.0, cy - 9.0), &term, &app.suggestions.0, r.width() - 88.0);
-                            });
-                            ui.ctx().request_repaint();
-                            continue;
+                    // No taller than the room under the box: kept inside the window, a taller
+                    // list would be pushed up over the box, hiding what's typed. The rest scrolls.
+                    let room = (ctx.content_rect().bottom() - rect.bottom() - gap - 20.0).max(80.0);
+                    // The area is only as tall as last frame (at first egui's default 400): let it grow.
+                    ui.set_max_height(room);
+                    // The row picked with the arrow keys scrolls into view, once each time it
+                    // moves or the room for the list changes.
+                    let shown = egui::Id::unique("suggest-sel-shown");
+                    let sel = app.suggest_sel.map(|s| (s, room.round() as i32));
+                    let follow = sel.filter(|&s| ctx.data(|d| d.get_temp::<(usize, i32)>(shown)) != Some(s)).map(|(s, _)| s);
+                    ctx.data_mut(|d| match sel {
+                        Some(s) => _ = d.insert_temp(shown, s),
+                        None => _ = d.remove_temp::<(usize, i32)>(shown),
+                    });
+                    // Each query's list starts at its top.
+                    egui::ScrollArea::vertical().id_salt(("suggestions", app.search_text.trim())).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                        if let Some(link) = link::parse(&app.search_text) {
+                            link_row(ui, app, link);
+                            return;
                         }
-                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-                        let resp = named(resp, &term).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.contains_pointer() || app.suggest_sel == Some(i), 0.1);
-                        ui.painter().rect_filled(r, 8.0, theme::glass(0.08 * h));
-                        let glyph = if s.forget.is_some() { icon::HISTORY } else { icon::SEARCH };
-                        icon_at(ui, pos2(r.left() + 20.0, r.center().y), glyph, 15.0, theme::text_dim());
-                        let room = if s.forget.is_some() { 88.0 } else { 52.0 };
-                        suggestion_text(ui, pos2(r.left() + 42.0, r.center().y - 9.0), &term, &app.suggestions.0, r.width() - room);
-                        // A past search can be removed from the account's history.
-                        if let Some(token) = s.forget {
-                            let x = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), Vec2::splat(30.0));
-                            let xr = named(ui.interact(x, resp.id.with("forget"), Sense::click()), "Remove from recent searches")
-                                .on_hover_text("Remove")
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let xh = theme::anim_bool(ui.ctx(), xr.id.with("h"), xr.hovered(), 0.1);
-                            if xh > 0.0 {
-                                ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.12 * xh));
+                        let now = ui.input(|i| i.time);
+                        let mut picked = false;
+                        for (i, s) in app.suggestions.1.clone().into_iter().enumerate() {
+                            let term = s.text;
+                            // The removed one folds away, and the rows below slide up into its place.
+                            if let Some((_, at)) = app.forgetting.as_ref().filter(|(t, _)| s.forget.as_deref() == Some(t.as_str())) {
+                                let p = ((now - at) / 0.18).clamp(0.0, 1.0) as f32;
+                                let e = 1.0 - (1.0 - p).powi(3);
+                                let gap = ui.spacing().item_spacing.y;
+                                // Its spacing folds away with it, so nothing jumps at the end.
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), (40.0 + gap) * (1.0 - e)), Sense::hover());
+                                ui.spacing_mut().item_spacing.y = gap;
+                                ui.scope(|ui| {
+                                    ui.set_clip_rect(r.intersect(ui.clip_rect()));
+                                    ui.set_opacity(1.0 - e);
+                                    let cy = r.top() + 20.0;
+                                    icon_at(ui, pos2(r.left() + 20.0, cy), icon::HISTORY, 15.0, theme::text_dim());
+                                    suggestion_text(ui, pos2(r.left() + 42.0, cy - 9.0), &term, &app.suggestions.0, r.width() - 88.0);
+                                });
+                                ui.ctx().request_repaint();
+                                continue;
                             }
-                            icon_at(ui, x.center(), icon::TRASH_2, 15.0, theme::lerp_color(theme::text_dim(), theme::text(), xh));
-                            // On the press, and one per press: the next row's button slides
-                            // under the held pointer.
-                            if (xr.is_pointer_button_down_on() || xr.clicked()) && !app.forget_held {
-                                app.forget_held = true;
-                                // One still folding away is done.
-                                if let Some((t, _)) = app.forgetting.take() {
-                                    app.suggestions.1.retain(|s| s.forget.as_deref() != Some(t.as_str()));
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                            let resp = named(resp, &term).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.contains_pointer() || app.suggest_sel == Some(i), 0.1);
+                            if follow == Some(i) {
+                                resp.scroll_to_me(None);
+                            }
+                            ui.painter().rect_filled(r, 8.0, theme::glass(0.08 * h));
+                            let glyph = if s.forget.is_some() { icon::HISTORY } else { icon::SEARCH };
+                            icon_at(ui, pos2(r.left() + 20.0, r.center().y), glyph, 15.0, theme::text_dim());
+                            let room = if s.forget.is_some() { 88.0 } else { 52.0 };
+                            suggestion_text(ui, pos2(r.left() + 42.0, r.center().y - 9.0), &term, &app.suggestions.0, r.width() - room);
+                            // A past search can be removed from the account's history.
+                            if let Some(token) = s.forget {
+                                let x = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), Vec2::splat(30.0));
+                                let xr = named(ui.interact(x, resp.id.with("forget"), Sense::click()), "Remove from recent searches")
+                                    .on_hover_text("Remove")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let xh = theme::anim_bool(ui.ctx(), xr.id.with("h"), xr.hovered(), 0.1);
+                                if xh > 0.0 {
+                                    ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.12 * xh));
                                 }
-                                app.forgetting = Some((token.clone(), now));
-                                app.suggest_sel = None;
-                                app.suggest_round += 1;
-                                app.suggest_cache.clear();
-                                app.forgets_pending += 1;
-                                app.search_refocus = true;
-                                app.backend.request(crate::backend::Req::ForgetSearch(token));
+                                icon_at(ui, x.center(), icon::TRASH_2, 15.0, theme::lerp_color(theme::text_dim(), theme::text(), xh));
+                                // On the press, and one per press: the next row's button slides
+                                // under the held pointer.
+                                if (xr.is_pointer_button_down_on() || xr.clicked()) && !app.forget_held {
+                                    app.forget_held = true;
+                                    // One still folding away is done.
+                                    if let Some((t, _)) = app.forgetting.take() {
+                                        app.suggestions.1.retain(|s| s.forget.as_deref() != Some(t.as_str()));
+                                    }
+                                    app.forgetting = Some((token.clone(), now));
+                                    app.suggest_sel = None;
+                                    app.suggest_round += 1;
+                                    app.suggest_cache.clear();
+                                    app.forgets_pending += 1;
+                                    app.search_refocus = true;
+                                    app.backend.request(crate::backend::Req::ForgetSearch(token));
+                                }
+                            }
+                            // Pointer-down, not click: the text box loses focus (hiding this) first.
+                            if resp.is_pointer_button_down_on() || resp.clicked() {
+                                app.suggestions = Default::default();
+                                app.search_focused = false;
+                                app.actions.push(Action::Go(Page::Search(term)));
+                                picked = true;
+                                break;
                             }
                         }
-                        // Pointer-down, not click: the text box loses focus (hiding this) first.
-                        if resp.is_pointer_button_down_on() || resp.clicked() {
-                            app.suggestions = Default::default();
-                            app.search_focused = false;
-                            app.actions.push(Action::Go(Page::Search(term)));
-                            picked = true;
-                            break;
+                        if !picked {
+                            suggested_hits(ui, app, follow);
                         }
-                    }
-                    if !picked {
-                        suggested_hits(ui, app);
-                    }
-                    if let Some((t, _)) = app.forgetting.take_if(|(_, at)| now - *at >= 0.18) {
-                        app.suggestions.1.retain(|s| s.forget.as_deref() != Some(t.as_str()));
-                        // The rows below moved up: a pick made while it folded away would
-                        // now be another one, maybe a song where it was a search.
-                        app.suggest_sel = None;
+                        if let Some((t, _)) = app.forgetting.take_if(|(_, at)| now - *at >= 0.18) {
+                            app.suggestions.1.retain(|s| s.forget.as_deref() != Some(t.as_str()));
+                            // The rows below moved up: a pick made while it folded away would
+                            // now be another one, maybe a song where it was a search.
+                            app.suggest_sel = None;
+                        }
+                    });
+                    // A press on the list that picked nothing (its scroll bar, say) isn't one
+                    // outside the box either: focus only leaves the box at the click's
+                    // release, so it is still held here, on the press's frame.
+                    let last = ctx.memory(|m| m.area_rect(area_id));
+                    if app.search_focused && ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().zip(last).is_some_and(|(p, r)| r.contains(p))) {
+                        app.forget_held = true;
+                        app.search_refocus = true;
                     }
                 });
         });
@@ -1042,7 +1078,7 @@ fn hit_row(ui: &mut Ui, c: &crate::model::Card, line: &str, lit: bool) -> egui::
 
 /// Under the search terms, the songs, videos, artists and albums the typed words most
 /// likely mean, with their art: a song or video plays, an artist or album opens.
-fn suggested_hits(ui: &mut Ui, app: &mut App) {
+fn suggested_hits(ui: &mut Ui, app: &mut App, follow: Option<usize>) {
     let hits = app.suggestions.2.clone();
     if hits.is_empty() {
         return;
@@ -1054,6 +1090,9 @@ fn suggested_hits(ui: &mut Ui, app: &mut App) {
     }
     for (j, c) in hits.into_iter().enumerate() {
         let resp = hit_row(ui, &c, &hit_line(&c), app.suggest_sel == Some(first + j));
+        if follow == Some(first + j) {
+            resp.scroll_to_me(None);
+        }
         // Pointer-down, as for the terms: the text box loses focus (hiding this) first.
         if resp.is_pointer_button_down_on() || resp.clicked() {
             app.suggestions = Default::default();
@@ -1120,6 +1159,8 @@ fn held_centre(ctx: &egui::Context, page: Rect, width: f32, held: bool) -> f32 {
 pub const BAR_H: f32 = 56.0;
 pub const BAR_FOOT: f32 = 16.0;
 const BAR_GUTTER: f32 = 12.0;
+/// The least of an album name the player bar's byline shows after the artists.
+const ALBUM_MIN_W: f32 = 48.0;
 /// How tall the room the island stands in is, as a multiple of the pill's zone (sonora's
 /// `ISLAND_FADE`): the page's last rows scroll through it, under the pill and its swipes.
 const ISLAND_FADE: f32 = 2.0;
@@ -1382,10 +1423,12 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let mut ax = text_l;
     if afade > 0.01 && let Some(t) = &track {
         let full_artists = t.artist_line();
+        let mut cut = false;
         for (i, a) in t.artists.iter().enumerate() {
             let s = if i + 1 < t.artists.len() { format!("{}, ", a.name) } else { a.name.clone() };
             let (r, elided) = widgets::text_at_elided(ui, pos2(ax, cy + 2.0), &s, theme::regular(11.5), theme::with_alpha(theme::text_dim(), afade), (text_l + text_w - ax).max(10.0));
             let clipped = elided || (i + 1 < t.artists.len() && r.right() > text_l + text_w);
+            cut |= clipped;
             if let Some(id) = &a.id {
                 let resp = ui.interact(r, ui.scope_id().with(("bar-artist", i)), Sense::click());
                 let resp = named(resp, &a.name).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1402,6 +1445,32 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
             ax = r.right();
             if ax > text_l + text_w {
                 break;
+            }
+        }
+        // Then the album, as on the website, when the artists leave room for some of it; it
+        // opens the album. Most videos and episodes have none.
+        if let Some(album) = t.album.as_ref().filter(|a| !cut && !a.name.trim().is_empty()) {
+            let sep = if t.artists.is_empty() { "" } else { " • " };
+            let byline_font = theme::regular(11.5);
+            let byline_color = theme::with_alpha(theme::text_dim(), afade);
+            let sep_w = ui.painter().layout_no_wrap(sep.to_owned(), byline_font.clone(), byline_color).size().x;
+            let room = text_l + text_w - ax - sep_w;
+            if room >= ALBUM_MIN_W {
+                ui.painter().text(pos2(ax, cy + 2.0), Align2::LEFT_TOP, sep, byline_font.clone(), byline_color);
+                let (r, elided) = widgets::text_at_elided(ui, pos2(ax + sep_w, cy + 2.0), &album.name, byline_font.clone(), byline_color, room);
+                if let Some(id) = &album.id {
+                    let resp = ui.interact(r, ui.scope_id().with("bar-album"), Sense::click());
+                    let resp = named(resp, &album.name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let resp = if elided { resp.on_hover_text(&album.name) } else { resp };
+                    if resp.hovered() {
+                        ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, theme::text_dim()));
+                    }
+                    if resp.clicked() {
+                        app.actions.push(Action::Open(Target::Album(id.clone())));
+                    }
+                } else if elided {
+                    ui.interact(r, ui.scope_id().with("bar-album-tip"), Sense::hover()).on_hover_text(&album.name);
+                }
             }
         }
     }

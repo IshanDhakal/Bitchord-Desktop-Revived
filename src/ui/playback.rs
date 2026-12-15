@@ -12,7 +12,7 @@ use crate::lyrics::Lyrics;
 use crate::model::Track;
 
 use super::queue::QueueFill;
-use super::{App, MixFrom, PlayingAs, Repeat, Session, Sleep, StagedNext, Watched, lyric_prefs};
+use super::{App, MixFrom, PlayingAs, Repeat, Session, Sleep, StagedNext, Watched, lyric_prefs, widgets};
 
 /// Where in the blend the two songs trade places: the outgoing one holds its level for
 /// the first 30% (see `audio::mix_handoff`) and the curves are mirrors, so the next song
@@ -104,6 +104,13 @@ impl App {
 
     pub(super) fn playing_id(&self) -> Option<&str> {
         self.playing_track().map(|t| t.id.as_str())
+    }
+
+    /// The ids a song's row or card lights up for, and a click on it pauses rather than
+    /// restarts: the track as listed and the one standing in for it.
+    pub(super) fn playing_song(&self) -> widgets::PlayingSong {
+        let id = |t: Option<&Track>| t.map(|t| t.id.clone());
+        widgets::PlayingSong([id(self.current()), id(self.playing_as())])
     }
 
     /// The outgoing song of an Automix handoff, while it is still the louder of the

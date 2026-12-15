@@ -609,6 +609,9 @@ pub struct App {
     search: Option<SearchResults>,
     /// Where a search looks: all of YouTube Music, or just your library or your uploads.
     search_scope: crate::ytm::Scope,
+    /// A search's Show all, and the search it was opened on: its full song or video list,
+    /// loading more as it's scrolled. Back closes it; another search starts without it.
+    search_all: Option<(String, crate::ytm::Scope, crate::backend::SearchSection)>,
     /// Albums and playlists opened lately, so going back to one shows it at once (and
     /// refreshes it quietly), and their loads under way.
     lists: Lists,
@@ -1352,6 +1355,7 @@ impl App {
             mood: None,
             search: None,
             search_scope: Default::default(),
+            search_all: None,
             lists: Lists::default(),
             sorts: sorts::ListSorts::default(),
             sorting: HashMap::new(),
@@ -1763,6 +1767,9 @@ impl App {
             p => p,
         };
         self.np_open = false;
+        if matches!(page, Page::Search(_)) {
+            self.search_all = None;
+        }
         if page == self.page {
             // Clicking the page you're on refreshes it.
             self.refresh();
@@ -1786,6 +1793,8 @@ impl App {
             self.set_fullscreen(ctx, false);
         } else if self.np_open {
             self.np_open = false;
+        } else if self.search_all_shown().is_some() {
+            self.show_search_all(None);
         } else if let Some(p) = self.back.pop() {
             self.motion_views.clear();
             self.forward.push(std::mem::replace(&mut self.page, p));
@@ -1799,6 +1808,32 @@ impl App {
             self.back.push(std::mem::replace(&mut self.page, p));
             self.page_loaded();
         }
+    }
+
+    /// The Show all open on the search page shown.
+    fn search_all_shown(&self) -> Option<crate::backend::SearchSection> {
+        match (&self.page, &self.search_all) {
+            // Not once the tab it was opened on is gone (signed out), or its videos are hidden.
+            (Page::Search(q), Some((on, scope, section)))
+                if on == q && *scope == self.search_scope && !(*section == crate::backend::SearchSection::Videos && self.hide_search_videos) =>
+            {
+                Some(*section)
+            }
+            _ => None,
+        }
+    }
+
+    /// Open a Show all on the search page shown, or close it, as a page of its own arrives.
+    fn show_search_all(&mut self, section: Option<crate::backend::SearchSection>) {
+        self.search_all = match (&self.page, section) {
+            (Page::Search(q), Some(section)) => {
+                // Like going to a page: what was ahead of it isn't any more.
+                self.forward.clear();
+                Some((q.clone(), self.search_scope, section))
+            }
+            _ => None,
+        };
+        self.page_changed = -1.0;
     }
 
     /// Reload the current page's data in place: no page transition, the page stays as
@@ -2580,8 +2615,9 @@ impl eframe::App for App {
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
         let np = widgets::NowPlaying {
-            song: self.current_id().map(str::to_owned),
-            source: self.queue_source.clone(),
+            song: self.playing_song(),
+            // Autoplay moved on from it, say: its play button starts it again.
+            source: self.queue_source.clone().filter(|_| !self.queue.plays_elsewhere()),
             playing: self.playing() || self.buffering,
         };
         ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), np));

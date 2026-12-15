@@ -9,7 +9,7 @@ use super::arrive;
 use super::row_drag;
 use super::widgets::{self, RowOpts, card, chip, h_scroll, named, paint_cover, pill, shelf_header, shelf_header_ext, track_row, video_card};
 use super::{Action, App, Dialog, HomeRows, LibTab, Page, ProviderVerdicts, Selection, glass};
-use crate::backend::{PlaylistSort, compact};
+use crate::backend::{PlaylistSort, SearchSection, compact};
 use crate::model::{Card, ShelfKind, Target, Track};
 use crate::theme::{self, icon};
 
@@ -59,7 +59,8 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     ui.set_opacity(0.15 + 0.85 * t);
     let page = app.page.clone();
     // Each page (each album, each search) keeps its own scroll position.
-    let mut area = egui::ScrollArea::vertical().id_salt(("page", &page)).auto_shrink(false);
+    // A search's Show all too, so closing it goes back to where the results were.
+    let mut area = egui::ScrollArea::vertical().id_salt(("page", &page, app.search_all_shown())).auto_shrink(false);
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
     // And below the window buttons at the top right, which its strip would cross.
@@ -118,7 +119,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
 
 /// What every song row needs from the app, gathered once per frame.
 pub(super) struct Rows {
-    current: Option<String>,
+    current: widgets::PlayingSong,
     playing: bool,
     accent: Color32,
     now: f64,
@@ -128,7 +129,7 @@ pub(super) struct Rows {
 impl Rows {
     pub(super) fn new(app: &App, now: f64) -> Self {
         Self {
-            current: app.current_id().map(str::to_owned),
+            current: app.playing_song(),
             playing: app.audio.status.playing.load(Ordering::Relaxed),
             accent: app.accent_color(),
             now,
@@ -146,7 +147,7 @@ impl Rows {
             number,
             rank: false,
             show_album,
-            current: self.current.as_deref() == Some(t.id.as_str()),
+            current: self.current.is(&t.id),
             playing: self.playing,
             accent: self.accent,
             time: self.now,
@@ -823,6 +824,10 @@ pub(super) fn page_title(ui: &mut Ui, title: &str) {
 
 fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let pick = super::transfer::pick_banner(app, ui);
+    if let Some(section) = app.search_all_shown() {
+        search_all(app, ui, q, section, pick, now);
+        return;
+    }
     page_title(ui, "Search");
     ui.add_space(10.0);
     // Coming from a suggestion, the sidebar or a link, the field says what's shown.
@@ -860,17 +865,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let rows = Rows::new(app, now);
     // A song played from here starts its radio, as in YouTube Music, rather than the other
     // results queued after it; the one playing pauses or resumes.
-    let current = app.current_id().map(str::to_owned);
-    let play = |t: &Track| {
-        if pick {
-            Action::TransferPick(t.clone())
-        } else if current.as_deref() == Some(t.id.as_str()) {
-            Action::TogglePlay
-        } else {
-            Action::Radio(t.clone())
-        }
-    };
+    let current = app.playing_song();
+    let play = |t: &Track| search_play(t, pick, &current);
     let Some(r) = &app.search else { return };
+    // Songs and Videos open in full from their Show all.
+    let mut show_all: Option<SearchSection> = None;
     let acts = &mut app.actions;
     let liked = &app.liked;
     // Songs here can be dragged onto a playlist in the sidebar, but not into another order.
@@ -883,7 +882,9 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows.shows(t)).collect();
     let videos: Vec<&Track> = r.videos.iter().filter(|t| rows.shows(t)).collect();
     let episodes: Vec<&Track> = r.episodes.iter().filter(|t| rows.shows(t)).collect();
-    if tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
+    // A list whose rows are all hidden (explicit ones, say) can still have more to show.
+    let more = r.tracks_more.is_some() || r.videos_more.is_some();
+    if !more && tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
         ui.add_space(18.0);
         ui.label(RichText::new("No results").font(theme::bold(20.0)).color(theme::text()));
         return;
@@ -918,6 +919,10 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 if !pick && !tracks.is_empty() && widgets::pill(ui, "Play", Some(icon::PLAY), true).clicked() {
                     acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect()));
                 }
+                // Here when there's no More songs to put it on.
+                if tracks.len() <= 4 && r.tracks_more.is_some() && show_all_pill(ui) {
+                    show_all = Some(SearchSection::Songs);
+                }
             });
             ui.add_space(8.0);
             let g = arrive::group(ui, "search-songs");
@@ -937,12 +942,14 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     });
     card_row(ui, &shelf("artists"), "Artists", &r.artists, acts);
     card_row(ui, &shelf("albums"), "Albums", &r.albums, acts);
-    if !videos.is_empty() && !app.hide_search_videos {
+    if (!videos.is_empty() || r.videos_more.is_some()) && !app.hide_search_videos {
         ui.add_space(26.0);
-        ui.label(RichText::new("Videos").font(theme::bold(24.0)));
+        if search_heading(ui, "Videos", videos.len() > VIDEOS_SHOWN || r.videos_more.is_some()) {
+            show_all = Some(SearchSection::Videos);
+        }
         ui.add_space(10.0);
         let g = arrive::group(ui, "search-videos");
-        for (i, t) in videos.iter().copied().take(6).enumerate() {
+        for (i, t) in videos.iter().copied().take(VIDEOS_SHOWN).enumerate() {
             ui.push_id(("videos", i), |ui| {
                 row_drag::grip(ui, drag, ids("videos"), i, t);
                 let o = RowOpts { pick, ..rows.opts(liked, t, None, false) };
@@ -955,7 +962,9 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     }
     if tracks.len() > 4 {
         ui.add_space(26.0);
-        ui.label(RichText::new("More songs").font(theme::bold(24.0)));
+        if search_heading(ui, "More songs", r.tracks_more.is_some()) {
+            show_all = Some(SearchSection::Songs);
+        }
         ui.add_space(10.0);
         let g = arrive::group(ui, "search-more");
         for (i, t) in tracks.iter().copied().skip(4).enumerate() {
@@ -991,6 +1000,115 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             });
         }
         row_drag::carry(ui, drag, ids("episodes"));
+    }
+    if show_all.is_some() {
+        app.show_search_all(show_all);
+    }
+}
+
+/// The videos the search page shows: Show all has the rest.
+const VIDEOS_SHOWN: usize = 10;
+
+/// What clicking a found song does: picking a transfer match picks it, the one playing
+/// pauses or resumes, any other starts its radio.
+fn search_play(t: &Track, pick: bool, current: &widgets::PlayingSong) -> Action {
+    if pick {
+        Action::TransferPick(t.clone())
+    } else if current.is(&t.id) {
+        Action::TogglePlay
+    } else {
+        Action::Radio(t.clone())
+    }
+}
+
+fn show_all_pill(ui: &mut Ui) -> bool {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| pill(ui, "Show all", None, false).clicked()).inner
+}
+
+/// A search section's heading, with Show all at its end when there's more than it shows.
+fn search_heading(ui: &mut Ui, title: &str, show_all: bool) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).font(theme::bold(24.0)));
+        show_all && show_all_pill(ui)
+    })
+    .inner
+}
+
+/// A search's Show all: every song or video found, the next page loading as the end of
+/// the list comes near, until YouTube Music has no more.
+fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick: bool, now: f64) {
+    let scope = app.search_scope;
+    if app.search.as_ref().is_none_or(|r| r.query != q) {
+        placeholder(app, ui, now, 2, CARD);
+        return;
+    }
+    let rows = Rows::new(app, now);
+    let current = app.playing_song();
+    let Some(r) = &app.search else { return };
+    let (title, found, more, loading) = match section {
+        SearchSection::Songs => ("Songs", &r.tracks, r.tracks_more.is_some(), r.tracks_more_loading),
+        SearchSection::Videos => ("Videos", &r.videos, r.videos_more.is_some(), r.videos_more_loading),
+    };
+    let found: Vec<&Track> = found.iter().filter(|t| rows.shows(t)).collect();
+    let acts = &mut app.actions;
+    let liked = &app.liked;
+    let drag = &mut app.row_drag;
+    let mut close = false;
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.set_min_height(38.0);
+        if widgets::icon_button(ui, icon::CHEVRON_LEFT, 20.0, "Back", false).clicked() {
+            close = true;
+        }
+        ui.label(RichText::new(title).font(theme::bold(24.0)));
+        if !pick && section == SearchSection::Songs && !found.is_empty() && pill(ui, "Play", Some(icon::PLAY), true).clicked() {
+            acts.push(Action::PlayFound(found.iter().map(|&t| t.clone()).collect()));
+        }
+    });
+    ui.add_space(10.0);
+    let list = egui::Id::unique(("search-all", section));
+    let g = arrive::group(ui, ("search-all", section));
+    for (i, t) in found.iter().copied().enumerate() {
+        ui.push_id(i, |ui| {
+            row_drag::grip(ui, drag, list, i, t);
+            let o = RowOpts { pick, ..rows.opts(liked, t, None, section == SearchSection::Songs) };
+            if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                acts.push(search_play(t, pick, &current));
+            }
+        });
+    }
+    row_drag::carry(ui, drag, list);
+    // While there's another page, rows still to come end the list; the next page is
+    // asked for once they're less than a screen away, one page at a time.
+    let mut load = false;
+    if more {
+        let top = ui.cursor().top();
+        widgets::skeleton_rows(ui, now, 2);
+        let near = Rect::from_x_y_ranges(ui.max_rect().x_range(), top - 600.0..=ui.cursor().top());
+        load = !loading && ui.is_rect_visible(near);
+    }
+    if close {
+        app.show_search_all(None);
+    } else if load {
+        search_more(app, q, scope, section);
+    }
+}
+
+/// Ask for the next page of a search's songs or videos, while there is one and none is
+/// on its way.
+fn search_more(app: &mut App, q: &str, scope: crate::ytm::Scope, section: SearchSection) {
+    // Only YouTube Music's own results come in pages.
+    if scope != crate::ytm::Scope::Everywhere {
+        return;
+    }
+    let Some(r) = app.search.as_mut().filter(|r| r.query == q) else { return };
+    let (more, loading) = match section {
+        SearchSection::Songs => (&r.tracks_more, &mut r.tracks_more_loading),
+        SearchSection::Videos => (&r.videos_more, &mut r.videos_more_loading),
+    };
+    if let Some(token) = more.clone().filter(|_| !*loading) {
+        *loading = true;
+        app.backend.request(crate::backend::Req::SearchMore { query: q.to_owned(), scope, section, token });
     }
 }
 
