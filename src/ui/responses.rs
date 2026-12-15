@@ -1232,6 +1232,9 @@ impl App {
         self.lists.edits = Default::default();
         self.liked.clear();
         self.queue.fill = None;
+        // What the queue was started from was the last account's: its Liked Music isn't
+        // this one's, which has the same id.
+        self.queue_source = None;
         self.play_pending = None;
         (self.link_pending, self.link_preview) = (None, None);
         if self.page_list().is_some() || matches!(self.page, Page::Artist(_)) {

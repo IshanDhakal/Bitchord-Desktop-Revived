@@ -511,7 +511,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
                 if a > 0.0 {
                     let w = full_w - 58.0;
-                    text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(theme::text(), a), w);
+                    // The one the queue was started from, while it plays from it: in the
+                    // accent, as the playing song's row is.
+                    let title_col = if widgets::active_state(ui, &c.target).is_some() { accent } else { theme::text() };
+                    text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(title_col, a), w);
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 26.0), &c.subtitle, theme::regular(12.0), theme::with_alpha(theme::text_dim(), a), w);
                 }
                 glass::popup(egui::Popup::context_menu(&resp), |ui| {
