@@ -1159,6 +1159,8 @@ fn held_centre(ctx: &egui::Context, page: Rect, width: f32, held: bool) -> f32 {
 pub const BAR_H: f32 = 56.0;
 pub const BAR_FOOT: f32 = 16.0;
 const BAR_GUTTER: f32 = 12.0;
+/// The least of an album name the player bar's byline shows after the artists.
+const ALBUM_MIN_W: f32 = 48.0;
 /// How tall the room the island stands in is, as a multiple of the pill's zone (sonora's
 /// `ISLAND_FADE`): the page's last rows scroll through it, under the pill and its swipes.
 const ISLAND_FADE: f32 = 2.0;
@@ -1421,10 +1423,12 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let mut ax = text_l;
     if afade > 0.01 && let Some(t) = &track {
         let full_artists = t.artist_line();
+        let mut cut = false;
         for (i, a) in t.artists.iter().enumerate() {
             let s = if i + 1 < t.artists.len() { format!("{}, ", a.name) } else { a.name.clone() };
             let (r, elided) = widgets::text_at_elided(ui, pos2(ax, cy + 2.0), &s, theme::regular(11.5), theme::with_alpha(theme::text_dim(), afade), (text_l + text_w - ax).max(10.0));
             let clipped = elided || (i + 1 < t.artists.len() && r.right() > text_l + text_w);
+            cut |= clipped;
             if let Some(id) = &a.id {
                 let resp = ui.interact(r, ui.scope_id().with(("bar-artist", i)), Sense::click());
                 let resp = named(resp, &a.name).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1441,6 +1445,32 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
             ax = r.right();
             if ax > text_l + text_w {
                 break;
+            }
+        }
+        // Then the album, as on the website, when the artists leave room for some of it; it
+        // opens the album. Most videos and episodes have none.
+        if let Some(album) = t.album.as_ref().filter(|a| !cut && !a.name.trim().is_empty()) {
+            let sep = if t.artists.is_empty() { "" } else { " • " };
+            let byline_font = theme::regular(11.5);
+            let byline_color = theme::with_alpha(theme::text_dim(), afade);
+            let sep_w = ui.painter().layout_no_wrap(sep.to_owned(), byline_font.clone(), byline_color).size().x;
+            let room = text_l + text_w - ax - sep_w;
+            if room >= ALBUM_MIN_W {
+                ui.painter().text(pos2(ax, cy + 2.0), Align2::LEFT_TOP, sep, byline_font.clone(), byline_color);
+                let (r, elided) = widgets::text_at_elided(ui, pos2(ax + sep_w, cy + 2.0), &album.name, byline_font.clone(), byline_color, room);
+                if let Some(id) = &album.id {
+                    let resp = ui.interact(r, ui.scope_id().with("bar-album"), Sense::click());
+                    let resp = named(resp, &album.name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let resp = if elided { resp.on_hover_text(&album.name) } else { resp };
+                    if resp.hovered() {
+                        ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, theme::text_dim()));
+                    }
+                    if resp.clicked() {
+                        app.actions.push(Action::Open(Target::Album(id.clone())));
+                    }
+                } else if elided {
+                    ui.interact(r, ui.scope_id().with("bar-album-tip"), Sense::hover()).on_hover_text(&album.name);
+                }
             }
         }
     }
