@@ -751,6 +751,15 @@ pub struct App {
     destination: crate::destination::Destination,
     destination_name: String,
     output_devices: Vec<crate::audio::OutputDevice>,
+    output_mode: crate::audio::OutputMode,
+    asio_device: Option<String>,
+    asio_device_name: String,
+    asio_devices: Vec<crate::audio::OutputDevice>,
+    /// Whether the ASIO driver list has been enumerated, empty result included: an
+    /// empty registry would otherwise re-enumerate on every filtered frame.
+    asio_enumerated: bool,
+    bit_perfect: bool,
+    lock_volume: bool,
     radio_pending: bool,
     /// Radio seeds this session's autoplay has already grown from, so the queue
     /// drifts forward rather than orbiting one station (not kept: a fresh session
@@ -1438,6 +1447,13 @@ impl App {
             destination: crate::destination::Destination::parse(&get("output_device").unwrap_or_default()),
             destination_name: get("output_device_name").unwrap_or_default(),
             output_devices: Vec::new(),
+            output_mode: crate::audio::OutputMode::from_key(&get("output_mode").unwrap_or_default()),
+            asio_device: get("asio_device").filter(|v| !v.is_empty()),
+            asio_device_name: get("asio_device_name").unwrap_or_default(),
+            asio_devices: Vec::new(),
+            asio_enumerated: false,
+            bit_perfect: get("bit_perfect").is_none_or(|v| v == "1"),
+            lock_volume: get("lock_volume").is_some_and(|v| v == "1"),
             updater: None,
             storage: Default::default(),
             close_to_tray: !no_tray && get("close_to_tray").is_none_or(|v| v == "1"),
@@ -3066,6 +3082,11 @@ impl eframe::App for App {
         storage.set_string("download_dir", if folder == crate::downloads::default_folder() { String::new() } else { folder.display().to_string() });
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
+        storage.set_string("output_mode", self.output_mode.key().to_owned());
+        storage.set_string("asio_device", self.asio_device.clone().unwrap_or_default());
+        storage.set_string("asio_device_name", self.asio_device_name.clone());
+        storage.set_string("bit_perfect", b(self.bit_perfect));
+        storage.set_string("lock_volume", b(self.lock_volume));
         // eframe has just saved the window's geometry. Minimized or in the tray that's
         // 0×0 at -32000, which would reopen as a speck: keep the last real one instead.
         if self.window_hidden {

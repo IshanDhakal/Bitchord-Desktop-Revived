@@ -427,6 +427,9 @@ impl App {
         self.audio.status.position_ms.store(0, Ordering::Relaxed);
         self.resume_at = Some(Duration::ZERO);
         self.resume_counts = true;
+        // The held song loads its own stream on Play; the previous song's stats belong
+        // to it, not to this one, and adoption doesn't change the generation to hide them.
+        self.stream_stats = None;
         self.request_art();
         self.show_in_media(track);
         self.refresh_lyrics(track.clone());
@@ -653,7 +656,7 @@ impl App {
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades, and so does a skip when blend skips is
         // on (the Transition section); going back or picking a song cuts over.
-        let blend = (self.handoff.is_some() || self.transition.blend_skips) && at.is_zero();
+        let blend = !self.bit_perfect_active() && (self.handoff.is_some() || self.transition.blend_skips) && at.is_zero();
         self.audio.send(if blend { AudioCmd::Handoff { natural: self.handoff } } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
@@ -777,8 +780,8 @@ impl App {
     pub(crate) fn set_transition(&mut self) {
         let mode = self.transition.mode;
         // Any blend overlaps songs rather than chaining them, so a staged next track
-        // would be overtaken by it.
-        if mode != crate::transition::Mode::Off {
+        // would be overtaken by it (unless Bit-perfect bypasses transitions).
+        if mode != crate::transition::Mode::Off && !self.bit_perfect_active() {
             self.clear_staged();
         }
         self.audio.set_automix(mode == crate::transition::Mode::CrossMix);
@@ -796,13 +799,14 @@ impl App {
     pub(super) fn sync_transition(&self) {
         let chains = self.chains_next();
         self.audio.set_chain_next(chains);
-        self.audio.set_crossfade(if chains { 0 } else { self.transition.blend_secs() });
+        self.audio.set_crossfade(if chains || self.bit_perfect_active() { 0 } else { self.transition.blend_secs() });
     }
 
     /// Whether the next song chains sample-accurately into this one: the transition is
-    /// off, or it's the same album's next song and gapless albums are kept intact.
+    /// off (or bypassed in Bit-perfect mode), or it's the same album's next song and
+    /// gapless albums are kept intact.
     fn chains_next(&self) -> bool {
-        if self.transition.mode == crate::transition::Mode::Off {
+        if self.transition.mode == crate::transition::Mode::Off || self.bit_perfect_active() {
             return self.transition.keep_gapless;
         }
         self.transition.keep_gapless
@@ -907,7 +911,7 @@ impl App {
         let Some(staged) = &self.staged else { return };
         let repeat_one = self.repeats_one();
         let expected = self.gapless_next(repeat_one);
-        let matches = self.chains_next()
+        let matches = (self.chains_next() || self.audio.status.started(staged.generation))
             && !self.jam.active()
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
@@ -994,6 +998,30 @@ impl App {
 
     pub(crate) fn set_eq(&self) {
         self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip);
+    }
+
+    pub(super) fn bit_perfect_active(&self) -> bool {
+        self.audio.status.bit_perfect()
+    }
+
+    pub(super) fn volume_locked(&self) -> bool {
+        self.audio.status.volume_locked()
+    }
+
+    pub(super) fn apply_output_mode(&mut self) {
+        self.audio.set_output_mode(self.output_mode, self.asio_device.clone());
+    }
+
+    pub(super) fn apply_output(&mut self) {
+        self.audio.set_output(self.destination.clone(), self.output_mode, self.asio_device.clone());
+    }
+
+    pub(super) fn set_bit_perfect(&mut self) {
+        self.audio.set_bit_perfect(self.bit_perfect);
+    }
+
+    pub(super) fn set_lock_volume(&mut self) {
+        self.audio.set_lock_volume(self.lock_volume);
     }
 
     /// `t` is explicit while those are hidden: it won't play, and the toast says why.

@@ -277,15 +277,39 @@ fn main() -> eframe::Result {
             let log_setting = cc.storage.and_then(|s| s.get_string("log_volume"));
             let log_volume = log_setting.as_deref().is_none_or(|v| v == "1");
             let volume = if log_setting.is_none() { volume.cbrt() } else { volume };
+            let ytm_mute = std::env::var_os("YTM_MUTE").is_some();
             // Dev hook: YTM_MUTE starts silent and never persists the volume.
-            let volume = if std::env::var_os("YTM_MUTE").is_some() { 0.0 } else { volume };
+            let volume = if ytm_mute { 0.0 } else { volume };
 
             let device = destination::Destination::parse(&cc.storage.and_then(|s| s.get_string("output_device")).unwrap_or_default());
+            let output_mode = cc
+                .storage
+                .and_then(|s| s.get_string("output_mode"))
+                .map(|v| audio::OutputMode::from_key(&v))
+                .unwrap_or_default();
+            let asio_device = cc
+                .storage
+                .and_then(|s| s.get_string("asio_device"))
+                .filter(|v| !v.is_empty());
+            let bit_perfect = cc.storage.and_then(|s| s.get_string("bit_perfect")).is_none_or(|v| v == "1");
+            let lock_volume = cc.storage.and_then(|s| s.get_string("lock_volume")).is_some_and(|v| v == "1");
             // Before the audio engine, which looks for picked network speakers if it may.
             destination::set_allowed(cc.storage.and_then(|s| s.get_string("local_network")).is_some_and(|v| v == "1"));
 
             let (audio_tx, audio_rx) = unbounded();
-            let audio = audio::spawn(volume, log_volume, device, audio_tx, wake);
+            let audio = audio::spawn_with_config(
+                volume,
+                log_volume,
+                audio::OutputConfig {
+                    destination: device,
+                    mode: output_mode,
+                    asio_device,
+                    bit_perfect,
+                    lock_volume: lock_volume && !ytm_mute,
+                },
+                audio_tx,
+                wake,
+            );
 
             let data_dir = data_dir();
             let (resp_tx, resp_rx) = unbounded();
@@ -306,6 +330,7 @@ fn main() -> eframe::Result {
 
             let (media_tx, media_rx) = unbounded();
             if let Some(h) = hwnd(cc) {
+                audio::set_hwnd(h as isize);
                 appicon::set_hwnd(h);
                 fullscreen::set_hwnd(h);
                 ui::set_titlebar_hwnd(h, gl_vendor.as_deref());

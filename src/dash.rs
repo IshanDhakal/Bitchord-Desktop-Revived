@@ -42,6 +42,10 @@ pub struct Audio {
     pub bitrate_kbps: u32,
     /// Bits per sample as the manifest states them (24 for hi-res FLAC).
     pub bit_depth: u32,
+    /// Bits per sample the encoded FLAC STREAMINFO declares, which bit-perfect
+    /// eligibility trusts; `None` when the header didn't say.
+    pub verified_bit_depth: Option<u32>,
+    pub channels: u16,
     pub codec: &'static str,
     pub atmos: bool,
 }
@@ -76,10 +80,13 @@ pub async fn fetch_with_hints(
     let init = get(http, &plan.init).await?;
     if plan.kind == Kind::Flac && plan.duration_ms > 0 && plan.starts.windows(2).all(|w| w[0] < w[1]) {
         let origin = plan.starts[0];
+        let (channels, verified_bit_depth) = probe_flac_init(&init).unwrap_or((0, None));
         return Ok(Audio {
             pcm: Vec::new(), decoded_float: true, source_size: 0,
             sample_rate: plan.sample_rate, duration_ms: plan.duration_ms,
             bitrate_kbps: plan.bandwidth / 1000, bit_depth: plan.bit_depth,
+            verified_bit_depth,
+            channels,
             codec: "FLAC", atmos: false,
             progressive: Some((init, plan.segments, plan.starts.into_iter().map(|t| t - origin).collect())),
         });
@@ -116,11 +123,11 @@ pub async fn fetch_with_hints(
     // sample vector is never held alongside a byte copy of itself.
     let source_size = fetched_bytes as u64;
     let decode_started = std::time::Instant::now();
-    let (pcm, sample_rate) = tokio::task::spawn_blocking(move || match kind {
+    let (pcm, sample_rate, src_channels, verified_bit_depth) = tokio::task::spawn_blocking(move || match kind {
         Kind::Dolby => {
             let mut bytes = Vec::with_capacity(source_size as usize);
             for part in encoded { bytes.extend_from_slice(&part); }
-            decode(&bytes)
+            decode(&bytes).map(|(pcm, rate)| (pcm, rate, 2, None))
         }
         Kind::Flac => decode_flac(encoded),
     }).await??;
@@ -141,6 +148,8 @@ pub async fn fetch_with_hints(
         duration_ms,
         bitrate_kbps: bandwidth / 1000,
         bit_depth,
+        verified_bit_depth,
+        channels: src_channels,
         codec: match kind {
             Kind::Dolby => "E-AC-3",
             Kind::Flac => "FLAC",
@@ -467,10 +476,26 @@ impl MediaSource for SegmentedBytes {
     fn byte_len(&self) -> Option<u64> { Some(self.len) }
 }
 
+/// Reads native channel count and the STREAMINFO bits-per-sample from a fragmented
+/// MP4 init segment when available.
+fn probe_flac_init(init: &bytes::Bytes) -> Option<(u16, Option<u32>)> {
+    let mss = MediaSourceStream::new(Box::new(SegmentedBytes::new(vec![init.clone()])), Default::default());
+    let mut hint = Hint::new();
+    hint.mime_type("audio/mp4");
+    let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).ok()?;
+    let params = &probed.format.default_track()?.codec_params;
+    let channels = params.channels.map(|c| c.count() as u16);
+    // isomp4 fills in whichever field the FLAC-in-MP4 init exposed; 0 would mean
+    // "not stated", not a depth, so it reads as unknown.
+    let bits = params.bits_per_sample.or(params.bits_per_coded_sample).filter(|&b| b > 0);
+    Some((channels?, bits))
+}
+
 /// The FLAC track inside the (fragmented) MP4, decoded to interleaved stereo float32
 /// PCM. The encoded fragments stay separate and aren't copied into a second
-/// whole-track buffer.
-fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32)> {
+/// whole-track buffer. Also returns the source's native channel count (0 if mixed)
+/// and the STREAMINFO bits-per-sample when the init declared one.
+fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32, u16, Option<u32>)> {
     let mss = MediaSourceStream::new(Box::new(SegmentedBytes::new(parts)), Default::default());
     let mut hint = Hint::new();
     hint.mime_type("audio/mp4");
@@ -478,11 +503,16 @@ fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32)> {
     let mut format = probed.format;
     let track = format.default_track().ok_or_else(|| anyhow::anyhow!("the FLAC rendition has no track"))?;
     let track_id = track.id;
+    // The encoded depth the FLAC STREAMINFO states it (the manifest's declared
+    // number stays advisory, so a wrong one can't pass 16-bit samples as 24-bit).
+    let encoded_bits = track.codec_params.bits_per_sample.or(track.codec_params.bits_per_coded_sample).filter(|&b| b > 0);
     // Don't seed the rate from `codec_params.sample_rate`: a fragmented MP4's init often
     // states the container timescale there (48 kHz), not the FLAC's true rate, and the
     // player would then pull 44.1 kHz samples at 48 kHz — a song that plays sped up.
     // The decoded frames' spec is authoritative, so read the rate from them.
     let mut rate = 0u32;
+    let mut src_channels: Option<u16> = None;
+    let mut mixed_channels = false;
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
     let mut pcm: Vec<u8> = Vec::new();
     // Reused across frames, re-made only when a later frame needs more room.
@@ -508,6 +538,11 @@ fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32)> {
         // container's declared value so the PCM's length and its rate always agree.
         rate = spec.rate;
         let channels = spec.channels.count();
+        match src_channels {
+            None => src_channels = Some(channels as u16),
+            Some(prev) if prev != channels as u16 => mixed_channels = true,
+            _ => {}
+        }
         let sb = match &mut buf {
             Some(sb) if sb.capacity() >= decoded.capacity() as usize * channels => sb,
             slot => slot.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
@@ -528,7 +563,8 @@ fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32)> {
         }
     }
     anyhow::ensure!(rate > 0, "the FLAC rendition states no sample rate");
-    Ok((pcm, rate))
+    let ch = if mixed_channels { 0 } else { src_channels.unwrap_or(0) };
+    Ok((pcm, rate, ch, encoded_bits))
 }
 
 /// Top-level mdat payloads of an (fragmented) MP4.
@@ -666,8 +702,11 @@ mod tests {
         }
         assert!(fragments.len() >= 3);
         for pair in fragments.windows(2) {
-            let (pcm, rate) = decode_flac(vec![file.slice(..fragments[0]), file.slice(pair[0]..pair[1])]).unwrap();
+            let (pcm, rate, ch, bits) = decode_flac(vec![file.slice(..fragments[0]), file.slice(pair[0]..pair[1])]).unwrap();
             assert_eq!(rate, 96_000);
+            assert!(ch > 0);
+            // The fixture is 24-bit FLAC: the STREAMINFO depth the decoder reports.
+            assert_eq!(bits, Some(24));
             assert!(!pcm.is_empty());
             assert_eq!(f32::from_le_bytes(pcm[..4].try_into().unwrap()), 2.0 / 8_388_608.0);
         }
@@ -747,6 +786,10 @@ pub struct Source {
     init: bytes::Bytes,
     starts: std::sync::Arc<[f64]>,
     rate: u32,
+    source_channels: u16,
+    /// The STREAMINFO depth of the init segment: the encoded truth eligibility
+    /// checks against, as distinct from the manifest's declared number.
+    bit_depth: Option<u32>,
     next: usize,
     pcm: Vec<u8>,
     offset: usize,
@@ -755,11 +798,20 @@ pub struct Source {
 impl Source {
     pub fn new(shared: std::sync::Arc<crate::stream::Shared>, init: bytes::Bytes, starts: std::sync::Arc<[f64]>, rate: u32, seekable: bool) -> anyhow::Result<Self> {
         let reader = crate::stream::StreamReader::new(shared.clone());
-        let mut source = Self { shared, reader, init, starts, rate, next: 0, pcm: Vec::new(), offset: 0 };
+        let (source_channels, bit_depth) = probe_flac_init(&init).unwrap_or((2, None));
+        let mut source = Self { shared, reader, init, starts, rate, source_channels, bit_depth, next: 0, pcm: Vec::new(), offset: 0 };
         if !seekable {
             source.load()?;
         }
         Ok(source)
+    }
+
+    pub fn downmixed(&self) -> bool {
+        self.source_channels != 2
+    }
+
+    pub fn encoded_bit_depth(&self) -> Option<u32> {
+        self.bit_depth
     }
 
     pub(crate) fn warm_next(&mut self) -> std::io::Result<()> {
@@ -771,9 +823,10 @@ impl Source {
 
     fn load(&mut self) -> anyhow::Result<()> {
         let part = self.reader.block_at(self.next)?;
-        let (pcm, rate) = decode_flac(vec![self.init.clone(), part])?;
+        let (pcm, rate, src_channels, _) = decode_flac(vec![self.init.clone(), part])?;
         anyhow::ensure!(!pcm.is_empty(), "empty DASH audio fragment");
         self.rate = rate;
+        self.source_channels = src_channels;
         self.pcm = pcm;
         self.offset = 0;
         self.next += 1;

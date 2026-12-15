@@ -1276,12 +1276,19 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         let track_r = Rect::from_center_size(slider.center(), vec2(slider.width(), 4.0));
         ui.painter().rect_filled(track_r, 2.0, theme::glass(0.16));
         let fill = Rect::from_min_size(track_r.min, vec2(track_r.width() * vol, 4.0));
-        ui.painter().rect_filled(fill, 2.0, theme::text());
-        ui.painter().circle_filled(pos2(fill.right(), track_r.center().y), 6.0, theme::text());
-        let sresp = ui.interact(slider.expand2(vec2(0.0, 8.0)), ui.scope_id().with("mini-vol-slider"), Sense::click_and_drag());
-        let sresp = sresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        sresp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
-        if let Some(p) = sresp.interact_pointer_pos()
+        let locked = app.volume_locked();
+        let bar_ink = if locked { theme::text_faint() } else { theme::text() };
+        ui.painter().rect_filled(fill, 2.0, bar_ink);
+        ui.painter().circle_filled(pos2(fill.right(), track_r.center().y), if locked { 4.5 } else { 6.0 }, bar_ink);
+        let mut sresp = ui.interact(slider.expand2(vec2(0.0, 8.0)), ui.scope_id().with("mini-vol-slider"), if locked { Sense::hover() } else { Sense::click_and_drag() });
+        if !locked {
+            sresp = sresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        } else {
+            sresp = sresp.on_hover_text("100% (Locked)");
+        }
+        sresp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, "Volume"));
+        if !locked
+            && let Some(p) = sresp.interact_pointer_pos()
             && (sresp.clicked() || sresp.dragged())
         {
             app.audio.set_volume(((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
@@ -1289,27 +1296,30 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     // Volume: hover slides the track out, click mutes, scroll to change.
+    let locked = app.volume_locked();
     let vol = app.audio.volume();
-    let vresp = ui.interact(vhit, ui.scope_id().with("mini-vol"), Sense::click());
-    let pct = format!("Volume {}%", (vol * 100.0).round());
-    let vresp = named(vresp, "Mute").on_hover_text(pct).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let vh = theme::anim_bool(&ctx, vresp.id.with("h"), vresp.hovered(), 0.15);
-    ui.painter().circle_filled(vpos, 16.0, theme::glass(0.1 * vh));
-    let vglyph = glyphs::VOLUME[glyphs::volume_step(vol)];
-    glyphs::draw(ui, vpos, 18.0, vglyph, theme::lerp_color(theme::text_dim(), theme::text(), vh));
-    if vresp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
-        }
+    let vresp = ui.interact(vhit, ui.scope_id().with("mini-vol"), if locked { Sense::hover() } else { Sense::click() });
+    let pct = if locked { "Volume locked at 100%".to_owned() } else { format!("Volume {}%", (vol * 100.0).round()) };
+    let mut vresp = named(vresp, if locked { "Volume locked" } else { "Mute" }).on_hover_text(pct);
+    if !locked {
+        vresp = vresp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
-    if vresp.clicked() {
-        let stash = super::shell::unmute_id();
-        if vol > 0.0 {
-            ui.data_mut(|d| d.insert_temp(stash, vol));
-            app.audio.set_volume(0.0);
-        } else {
-            app.audio.set_volume(ui.data(|d| d.get_temp::<f32>(stash)).unwrap_or(0.6));
+    let vh = theme::anim_bool(&ctx, vresp.id.with("h"), vresp.hovered(), 0.15);
+    if !locked {
+        ui.painter().circle_filled(vpos, 16.0, theme::glass(0.1 * vh));
+    }
+    let vglyph = glyphs::VOLUME[glyphs::volume_step(vol)];
+    let glyph_ink = if locked { theme::text_faint() } else { theme::lerp_color(theme::text_dim(), theme::text(), vh) };
+    glyphs::draw(ui, vpos, 18.0, vglyph, glyph_ink);
+    if !locked {
+        if vresp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            }
+        }
+        if vresp.clicked() {
+            toggle_mute(app, ui);
         }
     }
 
@@ -2101,20 +2111,21 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
             pill_row(app, &mut bar_ui, bar, 1.0, None, now, true, true);
         }
         // The right edge sets the volume: no slider in the card's lyrics.
+        let locked = app.volume_locked();
         let zone = Rect::from_min_max(pos2(cr.right() - 36.0, area_top), pos2(cr.right() - 6.0, area_bottom));
         let zresp = ui.interact(zone, ui.scope_id().with("card-vol"), Sense::hover());
-        let scroll = if zresp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let scroll = if !locked && zresp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
         if scroll != 0.0 {
             let vol = (app.audio.volume() + scroll / 600.0).clamp(0.0, 1.0);
             app.audio.set_volume(vol);
             app.mini.volume_at = now + 1.2;
         }
-        let show = zresp.hovered() || now < app.mini.volume_at;
+        let show = zresp.hovered() || (!locked && now < app.mini.volume_at);
         if show {
             let vol = app.audio.volume();
             let alpha = if zresp.hovered() { 1.0 } else { ((app.mini.volume_at - now) / 1.2).clamp(0.0, 1.0) as f32 };
             // A small percentage at the top of the strip, then the level itself.
-            let pct = format!("{}%", (vol * 100.0).round() as u32);
+            let pct = if locked { "LOCK".to_owned() } else { format!("{}%", (vol * 100.0).round() as u32) };
             let g = widgets::galley(ui, &pct, theme::regular(10.0), theme::text().gamma_multiply(alpha), zone.width());
             let tag = Rect::from_center_size(pos2(zone.center().x, zone.top() + g.size().y / 2.0 + 3.0), g.size() + vec2(6.0, 3.0));
             ui.painter().rect_filled(tag, 3.0, theme::shade(0.75).gamma_multiply(alpha));
@@ -2241,10 +2252,12 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
     }
 
     // Volume: the speaker mutes, the slider sets it.
+    let locked = app.volume_locked();
     let vy = top + 232.0;
     let vol = app.audio.volume();
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-    if button(ui, pos2(l + 6.0, vy), vglyph, 16.0, if vol == 0.0 { "Unmute" } else { "Mute" }, false).clicked() {
+    let vbtn = ui.add_enabled_ui(!locked, |ui| button(ui, pos2(l + 6.0, vy), vglyph, 16.0, if locked { "Volume locked at 100%" } else if vol == 0.0 { "Unmute" } else { "Mute" }, false)).inner;
+    if !locked && vbtn.clicked() {
         toggle_mute(app, ui);
     }
     super::shell::volume_slider(app, ui, Rect::from_min_max(pos2(l + 30.0, vy - 10.0), pos2(rt, vy + 10.0)), "card-vol");
@@ -2252,6 +2265,9 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
 
 /// Mute, keeping the volume to go back to, or go back to it.
 pub(super) fn toggle_mute(app: &mut App, ui: &Ui) {
+    if app.volume_locked() {
+        return;
+    }
     let vol = app.audio.volume();
     let stash = super::shell::unmute_id();
     if vol > 0.0 {

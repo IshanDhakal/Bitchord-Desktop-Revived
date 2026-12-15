@@ -2794,22 +2794,25 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.autoplay, "Autoplay");
         });
         divider(ui);
-        let desc = normalization_desc(app);
-        setting_row(ui, "Volume normalization", Some(&desc), |ui| {
-            use crate::audio::Normalize;
-            let btn = dropdown_button(ui, app.normalize.label(), 120.0, "Volume normalization");
-            glass::popup(egui::Popup::menu(&btn), |ui| {
-                ui.set_width(120.0);
-                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                ui.add_space(4.0);
-                for level in Normalize::ALL {
-                    if option_row(ui, level.label(), level == app.normalize).clicked() {
-                        app.normalize = level;
-                        app.audio.set_normalize(level);
-                        ui.close();
+        let bp = app.bit_perfect_active();
+        let desc = if bp { BIT_PERFECT_BYPASS.to_owned() } else { normalization_desc(app) };
+        ui.add_enabled_ui(!bp, |ui| {
+            setting_row(ui, "Volume normalization", Some(&desc), |ui| {
+                use crate::audio::Normalize;
+                let btn = dropdown_button(ui, app.normalize.label(), 120.0, "Volume normalization");
+                glass::popup(egui::Popup::menu(&btn), |ui| {
+                    ui.set_width(120.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(4.0);
+                    for level in Normalize::ALL {
+                        if option_row(ui, level.label(), level == app.normalize).clicked() {
+                            app.normalize = level;
+                            app.audio.set_normalize(level);
+                            ui.close();
+                        }
                     }
-                }
-                ui.add_space(4.0);
+                    ui.add_space(4.0);
+                });
             });
         });
         divider(ui);
@@ -2902,26 +2905,184 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             });
         });
     });
+    settings_audio_output(app, ui);
     settings_equalizer(app, ui);
     settings_tempo(app, ui);
     settings_ratings(app, ui);
 }
 
-fn settings_tempo(app: &mut App, ui: &mut Ui) {
-    let jam = app.jam.active();
-    settings_section(ui, "Playback speed", None, jam.then_some(TEMPO_IN_JAM), |ui| {
-        setting_row(ui, "Playback speed", Some("Play songs faster or slower, also from a button in the player bar. Lyrics stay in time. Back to 1× each time BitChord starts."), |ui| {
-            toggle(ui, &mut app.tempo_on, "Playback speed");
+pub(super) const BIT_PERFECT_BYPASS: &str = "Bypassed while Bit-perfect mode is active.";
+
+pub(super) fn format_rate_khz(hz: u32) -> String {
+    if hz.is_multiple_of(1000) {
+        format!("{} kHz", hz / 1000)
+    } else {
+        format!("{:.1} kHz", hz as f32 / 1000.0)
+    }
+}
+
+fn settings_audio_output(app: &mut App, ui: &mut Ui) {
+    if !cfg!(windows) {
+        return;
+    }
+    use crate::audio::OutputMode;
+    let live = app.audio.active_output();
+    let header_value = if live.sample_rate > 0 {
+        let mut parts = vec![live.mode.short_label().to_owned(), format_rate_khz(live.sample_rate)];
+        if !live.format_label.is_empty() {
+            parts.push(live.format_label.clone());
+        }
+        parts.join(" · ")
+    } else {
+        app.output_mode.short_label().to_owned()
+    };
+    let note = live.fallback_reason.as_deref();
+    settings_section(ui, "Audio output", Some(&header_value), note, |ui| {
+        setting_row(ui, "Output mode", Some("Shared goes through Windows' mixer so other apps mix with it. WASAPI Exclusive and ASIO take direct control of the DAC and switch sample rates to match each track."), |ui| {
+            let btn = dropdown_button(ui, app.output_mode.label(), 210.0, "Output mode");
+            if btn.clicked() && app.asio_devices.is_empty() {
+                app.asio_devices = crate::audio::asio_devices();
+            }
+            glass::popup(egui::Popup::menu(&btn), |ui| {
+                ui.set_width(220.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(4.0);
+                for mode in OutputMode::ALL {
+                    if option_row(ui, mode.label(), mode == app.output_mode).clicked() {
+                        app.output_mode = mode;
+                        if mode == OutputMode::Asio {
+                            app.asio_devices = crate::audio::asio_devices();
+                            if app.asio_device.is_none() && let Some(first) = app.asio_devices.first() {
+                                app.asio_device = Some(first.id.clone());
+                                app.asio_device_name = first.name.clone();
+                            }
+                        }
+                        if mode.is_exclusive() && app.destination.is_remote() {
+                            app.destination = crate::destination::Destination::Local(None);
+                            app.destination_name.clear();
+                            app.apply_output();
+                        } else {
+                            app.apply_output_mode();
+                        }
+                        ui.close();
+                    }
+                }
+                ui.add_space(4.0);
+            });
         });
-        ui.add_enabled_ui(app.tempo_on && !jam, |ui| {
-            use crate::audio::tempo::{MAX_SPEED, MIN_SPEED};
+        if app.output_mode == OutputMode::Asio {
+            if !app.asio_enumerated && filter_show(ui, "ASIO driver") {
+                app.asio_devices = crate::audio::asio_devices();
+                app.asio_enumerated = true;
+            }
             divider(ui);
-            setting_row(ui, "Speed", None, |ui| {
-                step_slider(ui, &mut app.speed, (MIN_SPEED, MAX_SPEED, 0.05), Some(1.0), times, "Speed");
+            let current_asio = app
+                .asio_device
+                .as_deref()
+                .and_then(|id| app.asio_devices.iter().find(|d| d.id == id).map(|d| d.name.clone()))
+                .filter(|n| !n.is_empty())
+                .or_else(|| (!app.asio_device_name.is_empty()).then(|| app.asio_device_name.clone()))
+                .or_else(|| app.asio_devices.first().map(|d| d.name.clone()))
+                .unwrap_or_else(|| "No ASIO driver".to_owned());
+            setting_row_wide(ui, "ASIO driver", Some("Registered 64-bit ASIO driver used for direct low-latency output."), 320.0, |ui| {
+                if pill(ui, "Panel", None, false).clicked() {
+                    app.audio.open_asio_panel();
+                }
+                ui.add_space(6.0);
+                let btn = dropdown_button(ui, &current_asio, 210.0, "ASIO driver");
+                if btn.clicked() {
+                    app.asio_devices = crate::audio::asio_devices();
+                }
+                glass::popup(egui::Popup::menu(&btn), |ui| {
+                    ui.set_width(240.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(4.0);
+                    if app.asio_devices.is_empty() {
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                        widgets::text_at(ui, pos2(r.left() + 12.0, r.center().y - 8.0), "No ASIO drivers registered", theme::regular(13.0), theme::text_faint(), r.width() - 24.0);
+                    } else {
+                        let drivers = app.asio_devices.clone();
+                        for d in drivers {
+                            let selected = app.asio_device.as_ref() == Some(&d.id);
+                            if option_row(ui, &d.name, selected).clicked() {
+                                app.asio_device = Some(d.id);
+                                app.asio_device_name = d.name;
+                                app.apply_output_mode();
+                                ui.close();
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+        }
+        divider(ui);
+        ui.add_enabled_ui(app.output_mode.is_exclusive(), |ui| {
+            let mut bp = app.output_mode.is_exclusive() && app.bit_perfect;
+            setting_row(ui, "Bit-perfect mode", Some("Bypass equalizer, volume normalization, limiter, crossfade, Automix, and playback speed. Use Lock volume at 100% for unity gain; unaltered output also requires a hardware format compatible with the track."), |ui| {
+                if toggle(ui, &mut bp, "Bit-perfect mode").changed() {
+                    app.bit_perfect = bp;
+                    app.set_bit_perfect();
+                }
             });
             divider(ui);
-            setting_row(ui, "Keep the pitch", Some("Faster or slower without sounding higher or lower. Off, the pitch changes with the speed, like a record."), |ui| {
-                toggle(ui, &mut app.keep_pitch, "Keep the pitch");
+            let mut locked = app.output_mode.is_exclusive() && app.lock_volume;
+            setting_row(ui, "Lock volume at 100%", Some("Fix digital output at 0 dB unity gain and control listening volume on your external DAC or amplifier."), |ui| {
+                if toggle(ui, &mut locked, "Lock volume at 100%").changed() {
+                    app.lock_volume = locked;
+                    app.set_lock_volume();
+                }
+            });
+        });
+        divider(ui);
+        let dsp_bypassed = app.audio.status.bit_perfect();
+        let status_text = if live.sample_rate > 0 {
+            format!("{} · {}", live.device_name, output_format_summary(&live, dsp_bypassed))
+        } else {
+            format!("{} (opens on playback)", live.device_name)
+        };
+        setting_row(ui, "Active output", Some(&status_text), |_ui| {});
+    });
+}
+
+fn output_format_summary(live: &crate::audio::ActiveOutput, dsp_bypassed: bool) -> String {
+    let mut parts = vec![format_rate_khz(live.sample_rate)];
+    if !live.format_label.is_empty() {
+        parts.push(live.format_label.clone());
+    }
+    if live.channels > 0 {
+        parts.push(super::nowplaying::channels_text(live.channels));
+    }
+    if live.bit_perfect {
+        parts.push("Bit-perfect".to_owned());
+    } else if live.mode.is_exclusive() && dsp_bypassed {
+        parts.push(match &live.bit_perfect_block {
+            Some(why) => format!("DSP bypassed ({why})"),
+            None => "DSP bypassed".to_owned(),
+        });
+    }
+    parts.join(" · ")
+}
+
+fn settings_tempo(app: &mut App, ui: &mut Ui) {
+    let jam = app.jam.active();
+    let bp = app.bit_perfect_active();
+    let note = if jam { Some(TEMPO_IN_JAM) } else if bp { Some(BIT_PERFECT_BYPASS) } else { None };
+    settings_section(ui, "Playback speed", None, note, |ui| {
+        ui.add_enabled_ui(!bp, |ui| {
+            setting_row(ui, "Playback speed", Some("Play songs faster or slower, also from a button in the player bar. Lyrics stay in time. Back to 1× each time BitChord starts."), |ui| {
+                toggle(ui, &mut app.tempo_on, "Playback speed");
+            });
+            ui.add_enabled_ui(app.tempo_on && !jam, |ui| {
+                use crate::audio::tempo::{MAX_SPEED, MIN_SPEED};
+                divider(ui);
+                setting_row(ui, "Speed", None, |ui| {
+                    step_slider(ui, &mut app.speed, (MIN_SPEED, MAX_SPEED, 0.05), Some(1.0), times, "Speed");
+                });
+                divider(ui);
+                setting_row(ui, "Keep the pitch", Some("Faster or slower without sounding higher or lower. Off, the pitch changes with the speed, like a record."), |ui| {
+                    toggle(ui, &mut app.keep_pitch, "Keep the pitch");
+                });
             });
         });
     });
@@ -2969,44 +3130,47 @@ pub(super) fn times(v: f32) -> String {
 /// hear.
 fn settings_equalizer(app: &mut App, ui: &mut Ui) {
     use crate::audio::eq;
-    settings_section(ui, "Equalizer", None, None, |ui| {
-        setting_row(ui, "Equalizer", Some("Shape the sound from deep bass to treble, on everything BitChord plays. Only what you hear changes: not downloads, or what others in a jam hear."), |ui| {
-            if toggle(ui, &mut app.eq_on, "Equalizer").changed() {
-                app.set_eq();
-            }
-        });
-        ui.add_enabled_ui(app.eq_on, |ui| {
-            divider(ui);
-            setting_row(ui, "Preset", None, |ui| {
-                let btn = dropdown_button(ui, eq::preset_name(&app.eq_gains).unwrap_or("Custom"), 180.0, "Equalizer preset");
-                let mut pick = None;
-                glass::popup(egui::Popup::menu(&btn), |ui| {
-                    ui.set_width(200.0);
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    ui.add_space(4.0);
-                    for (name, gains) in &eq::PRESETS {
-                        if option_row(ui, name, app.eq_gains == *gains).clicked() {
-                            pick = Some(*gains);
-                            ui.close();
-                        }
-                    }
-                });
-                if let Some(g) = pick {
-                    app.eq_gains = g;
+    let bp = app.bit_perfect_active();
+    settings_section(ui, "Equalizer", None, bp.then_some(BIT_PERFECT_BYPASS), |ui| {
+        ui.add_enabled_ui(!bp, |ui| {
+            setting_row(ui, "Equalizer", Some("Shape the sound from deep bass to treble, on everything BitChord plays. Only what you hear changes: not downloads, or what others in a jam hear."), |ui| {
+                if toggle(ui, &mut app.eq_on, "Equalizer").changed() {
                     app.set_eq();
                 }
             });
-            if filter_show(ui, "Equalizer bands bass mids treble frequency slider") {
+            ui.add_enabled_ui(app.eq_on, |ui| {
                 divider(ui);
-                if eq_bands(ui, &mut app.eq_gains) {
-                    app.set_eq();
+                setting_row(ui, "Preset", None, |ui| {
+                    let btn = dropdown_button(ui, eq::preset_name(&app.eq_gains).unwrap_or("Custom"), 180.0, "Equalizer preset");
+                    let mut pick = None;
+                    glass::popup(egui::Popup::menu(&btn), |ui| {
+                        ui.set_width(200.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.add_space(4.0);
+                        for (name, gains) in &eq::PRESETS {
+                            if option_row(ui, name, app.eq_gains == *gains).clicked() {
+                                pick = Some(*gains);
+                                ui.close();
+                            }
+                        }
+                    });
+                    if let Some(g) = pick {
+                        app.eq_gains = g;
+                        app.set_eq();
+                    }
+                });
+                if filter_show(ui, "Equalizer bands bass mids treble frequency slider") {
+                    divider(ui);
+                    if eq_bands(ui, &mut app.eq_gains) {
+                        app.set_eq();
+                    }
                 }
-            }
-            divider(ui);
-            setting_row(ui, "Prevent clipping", Some("Turn everything down by as much as the bands boost, so loud songs are less likely to crackle."), |ui| {
-                if toggle(ui, &mut app.eq_no_clip, "Prevent clipping").changed() {
-                    app.set_eq();
-                }
+                divider(ui);
+                setting_row(ui, "Prevent clipping", Some("Turn everything down by as much as the bands boost, so loud songs are less likely to crackle."), |ui| {
+                    if toggle(ui, &mut app.eq_no_clip, "Prevent clipping").changed() {
+                        app.set_eq();
+                    }
+                });
             });
         });
     });
@@ -4534,9 +4698,17 @@ fn font_picker(ui: &mut Ui) -> Option<String> {
 /// Where the music plays, by name: the sound card's or the speakers', saying so if
 /// they're not there. Speakers are found in the background, so this is read afresh.
 pub(super) fn destination_label(app: &App) -> String {
+    use crate::audio::OutputMode;
     use crate::destination::{self, Destination};
     let missing = |name: &str| format!("{name} (not connected)");
     match &app.destination {
+        Destination::Local(_) if cfg!(windows) && app.output_mode == OutputMode::Asio => app
+            .asio_device
+            .as_deref()
+            .and_then(|id| app.asio_devices.iter().find(|d| d.id == id).map(|d| d.name.clone()))
+            .filter(|n| !n.is_empty())
+            .or_else(|| (!app.asio_device_name.is_empty()).then(|| app.asio_device_name.clone()))
+            .unwrap_or_else(|| "ASIO driver".to_owned()),
         Destination::Local(None) => super::system_device_label().to_owned(),
         Destination::Local(Some(id)) => match app.output_devices.iter().find(|d| &d.id == id) {
             Some(d) => d.name.clone(),
@@ -4551,13 +4723,68 @@ pub(super) fn destination_label(app: &App) -> String {
 }
 
 fn play_on_picker(app: &mut App, ui: &mut Ui) {
-    let btn = dropdown_button(ui, &destination_label(app), 210.0, "Output device");
+    let live = app.audio.active_output();
+    let label = if live.fallback_reason.is_some() {
+        let name = if live.device_name.is_empty() { destination_label(app) } else { live.device_name };
+        format!("{name} (Shared)")
+    } else if cfg!(windows) && app.output_mode == crate::audio::OutputMode::WasapiExclusive && !app.destination.is_remote() {
+        format!("{} (Exclusive)", destination_label(app))
+    } else {
+        destination_label(app)
+    };
+    let btn = dropdown_button(ui, &label, 210.0, "Output device");
     play_on_menu(app, &btn, 340.0);
+}
+
+fn output_mode_bar(app: &mut App, ui: &mut Ui) {
+    use crate::audio::OutputMode;
+    let total_w = (ui.available_width() - 16.0).max(180.0);
+    let each_w = total_w / OutputMode::ALL.len() as f32;
+    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        let (bar_rect, _) = ui.allocate_exact_size(vec2(total_w, 30.0), Sense::hover());
+        ui.painter().rect_filled(bar_rect, 8.0, theme::glass(0.06));
+        for (i, mode) in OutputMode::ALL.into_iter().enumerate() {
+            let cell = Rect::from_min_size(pos2(bar_rect.left() + i as f32 * each_w, bar_rect.top()), vec2(each_w, 30.0)).shrink(2.0);
+            let resp = ui.interact(cell, ui.scope_id().with(("output-mode", mode.key())), Sense::click());
+            let resp = widgets::named(resp, mode.label()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let active = app.output_mode == mode;
+            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+            if active {
+                ui.painter().rect_filled(cell, 6.0, theme::with_alpha(accent, 0.28));
+            } else if h > 0.0 {
+                ui.painter().rect_filled(cell, 6.0, theme::glass(0.08 * h));
+            }
+            let fg = if active { theme::text() } else { theme::text_dim() };
+            let font = if active { theme::semibold(12.5) } else { theme::regular(12.5) };
+            ui.painter().text(cell.center(), Align2::CENTER_CENTER, mode.short_label(), font, fg);
+            if resp.clicked() {
+                app.output_mode = mode;
+                if mode == OutputMode::Asio {
+                    app.asio_devices = crate::audio::asio_devices();
+                    if app.asio_device.is_none() && let Some(first) = app.asio_devices.first() {
+                        app.asio_device = Some(first.id.clone());
+                        app.asio_device_name = first.name.clone();
+                    }
+                }
+                if app.destination.is_remote() {
+                    app.destination = crate::destination::Destination::Local(None);
+                    app.destination_name.clear();
+                    app.apply_output();
+                } else {
+                    app.apply_output_mode();
+                }
+            }
+        }
+    });
+    ui.add_space(4.0);
 }
 
 /// "Play on", from `btn`: this computer's sound cards, then speakers on the network.
 /// For Settings › Play on and the player bar's button.
 pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
+    use crate::audio::OutputMode;
     use crate::destination::{self, Destination};
     // Listed when opened, so a device that just connected shows up. Only then: the player
     // bar draws this every frame, and listing asks the system each time.
@@ -4573,6 +4800,7 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                 Destination::Remote { .. } => None,
             };
             app.output_devices = crate::audio::output_devices(card);
+            app.asio_devices = crate::audio::asio_devices();
             destination::discover();
             // The time first: reading it inside `data_mut` would wait on the lock it holds.
             let now = ui.ctx().input(|i| i.time);
@@ -4582,21 +4810,72 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
             ui.add_space(4.0);
-            super::nowplaying::menu_caption(ui, "On this computer");
-            // The speaker mark: not the bar's PNG glyph (the icon font has no monitor
-            // speaker), its speaker-with-waves instead.
-            let speaker = Some(theme::icon::VOLUME_2);
-            // A sound card plays at once: nothing to watch, so the menu closes as it did.
-            if option_row_marked(ui, super::system_device_label(), speaker, app.destination == Destination::Local(None)).clicked() {
-                pick = Some((Destination::Local(None), String::new()));
-                ui.close();
+            if cfg!(windows) {
+                super::nowplaying::menu_caption(ui, "Output mode");
+                output_mode_bar(app, ui);
             }
-            for d in &app.output_devices {
-                if option_row_marked(ui, &d.name, speaker, app.destination == Destination::Local(Some(d.id.clone()))).clicked() {
-                    pick = Some((Destination::Local(Some(d.id.clone())), d.name.clone()));
+            let speaker = Some(theme::icon::VOLUME_2);
+            if cfg!(windows) && app.output_mode == OutputMode::Asio {
+                super::nowplaying::menu_caption(ui, "ASIO drivers");
+                let drivers = app.asio_devices.clone();
+                if drivers.is_empty() {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                    widgets::text_at(ui, pos2(r.left() + 14.0, r.center().y - 8.0), "No ASIO drivers registered", theme::regular(13.0), theme::text_faint(), r.width() - 28.0);
+                } else {
+                    for d in drivers {
+                        let selected = !app.destination.is_remote() && app.asio_device.as_ref() == Some(&d.id);
+                        if option_row_marked(ui, &d.name, Some(theme::icon::DISC_3), selected).clicked() {
+                            app.asio_device = Some(d.id);
+                            app.asio_device_name = d.name;
+                            if app.destination.is_remote() {
+                                app.destination = Destination::Local(None);
+                                app.destination_name.clear();
+                                app.apply_output();
+                            } else {
+                                app.apply_output_mode();
+                            }
+                            ui.close();
+                        }
+                    }
+                    if option_row_marked(ui, "Open ASIO control panel", Some(theme::icon::SETTINGS), false).clicked() {
+                        app.audio.open_asio_panel();
+                    }
+                }
+            } else {
+                super::nowplaying::menu_caption(ui, "On this computer");
+                // A sound card plays at once: nothing to watch, so the menu closes as it did.
+                if option_row_marked(ui, super::system_device_label(), speaker, app.destination == Destination::Local(None)).clicked() {
+                    pick = Some((Destination::Local(None), String::new()));
                     ui.close();
+                }
+                for d in &app.output_devices {
+                    if option_row_marked(ui, &d.name, speaker, app.destination == Destination::Local(Some(d.id.clone()))).clicked() {
+                        pick = Some((Destination::Local(Some(d.id.clone())), d.name.clone()));
+                        ui.close();
+                    }
+                }
+            }
+            if cfg!(windows) && app.output_mode.is_exclusive() && !app.destination.is_remote() {
+                super::nowplaying::menu_divider(ui);
+                let live = app.audio.active_output();
+                if let Some(reason) = &live.fallback_reason {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                    widgets::text_at(ui, pos2(r.left() + 14.0, r.center().y - 7.0), &format!("Shared fallback: {reason}"), theme::regular(12.0), theme::RED, r.width() - 28.0);
+                } else if live.sample_rate > 0 {
+                    let summary = output_format_summary(&live, app.audio.status.bit_perfect());
+                    let label = format!("{} · {summary}", live.mode.short_label());
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                    widgets::text_at(ui, pos2(r.left() + 14.0, r.center().y - 7.0), &label, theme::regular(12.0), theme::text_dim(), r.width() - 28.0);
+                }
+                if option_row_marked(ui, "Bit-perfect mode", Some(theme::icon::SPARKLES), app.bit_perfect).clicked() {
+                    app.bit_perfect = !app.bit_perfect;
+                    app.set_bit_perfect();
+                }
+                if option_row_marked(ui, "Lock volume at 100%", speaker, app.lock_volume).clicked() {
+                    app.lock_volume = !app.lock_volume;
+                    app.set_lock_volume();
                 }
             }
             // The paired phones this computer can hand its music to (Mochy Link).

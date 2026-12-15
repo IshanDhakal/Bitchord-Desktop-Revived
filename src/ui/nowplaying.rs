@@ -460,21 +460,30 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if reveal <= 0.001 {
         return;
     }
-    let vol = super::shell::volume_now(app);
-    let resp = ui
-        .interact(track.expand2(vec2(5.0, 0.0)), egui::Id::unique("np-vol"), Sense::click_and_drag())
-        .on_hover_cursor(egui::CursorIcon::ResizeVertical);
-    let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || resp.dragged(), 0.15);
-    resp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
-    if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
-        super::shell::set_volume(app, ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
-    }
-    if resp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0 {
-            super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+    let locked = app.volume_locked();
+        let vol = super::shell::volume_now(app);
+        let mut resp = ui.interact(
+            track.expand2(vec2(5.0, 0.0)),
+            egui::Id::unique("np-vol"),
+            if locked { Sense::hover() } else { Sense::click_and_drag() },
+        );
+        if !locked {
+            resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
         }
-    }
+        let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || (!locked && resp.dragged()), 0.15);
+        resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, "Volume"));
+        if !locked {
+            if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
+                super::shell::set_volume(app, ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
+            }
+            if resp.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll != 0.0 {
+                    super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+                }
+            }
+        }
+  
     // The pill the bar sits in, glass over whatever cover the background carries.
     let pill = Rect::from_min_max(pos2(track.left() - 8.0, track.top() - 8.0), pos2(track.right() + 8.0, track.bottom() + 40.0));
     ui.painter().rect_filled(pill, pill.width() / 2.0, theme::shade(0.30 * reveal));
@@ -483,24 +492,38 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     ui.painter().rect_filled(tr, tw / 2.0, theme::with_alpha(Color32::WHITE, 0.22 * reveal));
     let now = super::shell::volume_now(app);
     let fill = Rect::from_min_size(pos2(tr.left(), tr.bottom() - tr.height() * now), vec2(tw, tr.height() * now));
-    let (bar, knob) = if app.accent_controls { let a = app.accent_color(); (a, a) } else { (Color32::WHITE, Color32::WHITE) };
+    let (bar, knob) = if locked {
+        (Color32::from_white_alpha(150), Color32::from_white_alpha(200))
+    } else if app.accent_controls {
+        let a = app.accent_color();
+        (a, a)
+    } else {
+        (Color32::WHITE, Color32::WHITE)
+    };
     ui.painter().rect_filled(fill, tw / 2.0, theme::with_alpha(bar, reveal));
     let knob_at = pos2(tr.center().x, tr.bottom() - tr.height() * now);
     ui.painter().circle_filled(knob_at, 4.5 + 1.5 * vh, theme::with_alpha(knob, reveal));
     if vh > 0.0 {
         // How loud it stands, said beside the knob only while the bar is being held.
         let at = pos2(pill.right() + 6.0, knob_at.y);
-        ui.painter().text(at, egui::Align2::LEFT_CENTER, format!("{}%", (now * 100.0).round()), theme::semibold(11.5), theme::with_alpha(theme::text(), vh * reveal));
+        let pct = if locked { "100% (Locked)".to_owned() } else { format!("{}%", (now * 100.0).round()) };
+        ui.painter().text(at, egui::Align2::LEFT_CENTER, pct, theme::semibold(11.5), theme::with_alpha(theme::text(), vh * reveal));
     }
     // The mute at the pill's foot, the player bar's own trip.
     let m = Rect::from_center_size(pos2(pill.center().x, pill.bottom() - 15.0), Vec2::splat(26.0));
-    let mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
+    if !locked {
+        mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else {
+        mresp = mresp.on_hover_text("Volume locked at 100%");
+    }
     let mh = theme::anim_bool(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.15);
-    if mh > 0.0 {
+    if mh > 0.0 && !locked {
         ui.painter().circle_filled(m.center(), 15.0, theme::glass(0.09 * mh));
     }
-    glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], theme::lerp_color(theme::text_dim(), theme::text(), mh.max(reveal)));
-    if mresp.clicked() {
+    let mute_ink = if locked { theme::text_faint() } else { theme::lerp_color(theme::text_dim(), theme::text(), mh.max(reveal)) };
+    glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], mute_ink);
+    if !locked && mresp.clicked() {
         super::shell::toggle_mute(app, ui.ctx());
     }
 }
@@ -534,24 +557,32 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if reveal <= 0.001 {
         return;
     }
+    let locked = app.volume_locked();
     let vol = super::shell::volume_now(app);
-    let resp = ui
-        .interact(dial, egui::Id::unique("np-vol"), Sense::click_and_drag())
-        .on_hover_cursor(egui::CursorIcon::ResizeVertical);
-    let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || resp.dragged(), 0.15);
-    resp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
+    let mut resp = ui.interact(
+        dial,
+        egui::Id::unique("np-vol"),
+        if locked { Sense::hover() } else { Sense::click_and_drag() },
+    );
+    if !locked {
+        resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    }
+    let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || (!locked && resp.dragged()), 0.15);
+    resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, "Volume"));
     // Round the rim the way the arc reads it: the foot silence, the crown full, a
     // drag up the half disc louder and down quieter.
-    if let Some(p) = resp.interact_pointer_pos()
-        && (resp.dragged() || resp.clicked())
-    {
-        let a = (p.y - at.y).atan2(p.x - at.x);
-        super::shell::set_volume(app, ((std::f32::consts::FRAC_PI_2 - a) / std::f32::consts::PI).clamp(0.0, 1.0));
-    }
-    if resp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0 {
-            super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+    if !locked {
+        if let Some(p) = resp.interact_pointer_pos()
+            && (resp.dragged() || resp.clicked())
+        {
+            let a = (p.y - at.y).atan2(p.x - at.x);
+            super::shell::set_volume(app, ((std::f32::consts::FRAC_PI_2 - a) / std::f32::consts::PI).clamp(0.0, 1.0));
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+            }
         }
     }
     // The disc: darker than the old pill, so the gauge reads over whatever the
@@ -586,27 +617,35 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     }
     // The level, said the way the reference says it: MAX near the crown, the bare
     // number under way, both at the heart of the half disc.
-    let label = if vol >= 0.995 { "MAX".to_owned() } else { format!("{}", (vol * 100.0).round()) };
-    ui.painter().text(pos2(at.x + r * 0.5, at.y - 24.0), egui::Align2::CENTER_CENTER, &label, theme::bold(26.0), theme::with_alpha(Color32::WHITE, reveal));
+    let label = if locked { "LOCK".to_owned() } else if vol >= 0.995 { "MAX".to_owned() } else { format!("{}", (vol * 100.0).round()) };
+    ui.painter().text(pos2(at.x + r * 0.5, at.y - 24.0), egui::Align2::CENTER_CENTER, &label, theme::bold(if locked { 20.0 } else { 26.0 }), theme::with_alpha(Color32::WHITE, reveal));
     // The speaker in its puck under the number: a click mutes (the player bar's own
     // trip), a hover rings it in the accent, as the reference's hovered icon.
     let chip = Rect::from_center_size(pos2(at.x + r * 0.5, at.y + 26.0), Vec2::splat(34.0));
-    let mresp = ui.interact(chip, egui::Id::unique("np-vol-mute"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut mresp = ui.interact(chip, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
+    if !locked {
+        mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else {
+        mresp = mresp.on_hover_text("Volume locked at 100%");
+    }
     let mh = theme::anim_bool(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.15);
     ui.painter().circle_filled(chip.center(), 17.0, theme::glass(0.10 * reveal));
-    if mh > 0.0 {
+    if mh > 0.0 && !locked {
         ui.painter().circle_stroke(chip.center(), 19.0, egui::Stroke::new(2.0, theme::with_alpha(accent, mh * reveal)));
     }
-    glyphs::draw(ui, chip.center(), 17.0, glyphs::VOLUME[glyphs::volume_step(vol)], theme::with_alpha(Color32::WHITE, reveal));
+    let chip_ink = if locked { theme::text_faint() } else { Color32::WHITE };
+    glyphs::draw(ui, chip.center(), 17.0, glyphs::VOLUME[glyphs::volume_step(vol)], theme::with_alpha(chip_ink, reveal));
     ui.set_clip_rect(outer);
-    if mresp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0 {
-            super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+    if !locked {
+        if mresp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+            }
         }
-    }
-    if mresp.clicked() {
-        super::shell::toggle_mute(app, ui.ctx());
+        if mresp.clicked() {
+            super::shell::toggle_mute(app, ui.ctx());
+        }
     }
 }
 
@@ -868,17 +907,12 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     if widgets::icon_button(&mut left, icon::SKIP_FORWARD, 20.0, "Next", false).clicked() {
         app.next();
     }
+    let locked = app.volume_locked();
     let vol = app.audio.volume();
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-    if widgets::icon_button(&mut left, vglyph, 19.0, if vol > 0.0 { "Mute" } else { "Unmute" }, false).clicked() {
-        let stash = super::shell::unmute_id();
-        if vol > 0.0 {
-            left.data_mut(|d| d.insert_temp(stash, vol));
-            app.audio.set_volume(0.0);
-        } else {
-            let v = left.data(|d| d.get_temp::<f32>(stash)).unwrap_or(0.6);
-            app.audio.set_volume(v);
-        }
+    let tip = if locked { "Volume locked at 100%" } else if vol > 0.0 { "Mute" } else { "Unmute" };
+    if left.add_enabled_ui(!locked, |ui| widgets::icon_button(ui, vglyph, 19.0, tip, false)).inner.clicked() {
+        super::shell::toggle_mute(app, left.ctx());
     }
     let (slider, _) = left.allocate_exact_size(vec2(90.0, 20.0), Sense::hover());
     super::shell::volume_slider(app, &mut left, slider, "video-full-vol");
@@ -1979,6 +2013,20 @@ fn paint_quality_icon(ui: &Ui, center: egui::Pos2, height: f32, atmos: bool, tin
     ui.painter().image(quality_icon_texture(ui, atmos, mark).id(), rect, uv, tint);
 }
 
+/// Output pill label shown when playing a standard YouTube stream under Exclusive/ASIO or fallback.
+fn output_only_label(active: &crate::audio::ActiveOutput) -> Option<&'static str> {
+    if active.remote {
+        return None;
+    }
+    if active.fallback_reason.is_some() {
+        Some("Shared")
+    } else if active.mode.is_exclusive() {
+        Some(active.mode.short_label())
+    } else {
+        None
+    }
+}
+
 /// How wide the quality mark is, so a line can leave room for it.
 pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
     let Some((_, info)) = app.audio_info.as_ref() else {
@@ -1986,6 +2034,10 @@ pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
             let label = "Upgrading quality";
             let text = widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
             return text + glyph_side(small) + 5.0;
+        }
+        let active = app.audio.active_output();
+        if let Some(label) = output_only_label(&active) {
+            return widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
         }
         return 0.0;
     };
@@ -2024,7 +2076,25 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
         ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
         return w;
     }
-    let Some((_, info)) = app.audio_info.as_ref() else { return 0.0 };
+    let Some((_, info)) = app.audio_info.as_ref() else {
+        let active = app.audio.active_output();
+        let Some(label) = output_only_label(&active) else { return 0.0 };
+        let font = badge_font(small);
+        let g = widgets::galley(ui, label, font, Color32::WHITE, 200.0);
+        let h = g.size().y;
+        let rect = Rect::from_min_size(at, vec2(g.size().x, h));
+        let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
+        let resp = named(resp, "Audio output").on_hover_cursor(egui::CursorIcon::PointingHand);
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
+        let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
+        ui.painter().galley(at, g, ink);
+        let dsp_bypassed = app.audio.status.bit_perfect();
+        // Stats carry their song's generation: one skipped past must not show for the next.
+        let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+        super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
+        return rect.width();
+    };
     let font = badge_font(small);
     // A mix in progress wears its own name over the quality mark; the details keep the truth.
     let g = widgets::galley(ui, if app.mixing() { "Mixing" } else { info.badge() }, font, Color32::WHITE, 200.0);
@@ -2057,7 +2127,8 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
         }
         ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
     }
-    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info));
+    let dsp_bypassed = app.audio.status.bit_perfect();
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
     w
 }
 
@@ -2092,11 +2163,96 @@ pub(super) fn audio_badge_icon(app: &App, ui: &mut Ui, center: egui::Pos2, small
     let accent = app.accent_color();
     let tint = theme::with_alpha(accent, 0.85 + 0.15 * hover);
     paint_quality_icon(ui, center, gh, info.atmos, tint, true);
-    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info));
+    let dsp_bypassed = app.audio.status.bit_perfect();
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
+}
+
+fn stream_stats_rows(
+    ui: &mut Ui,
+    codec: &str,
+    bitrate_kbps: Option<u32>,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u32>,
+    channels: Option<u16>,
+) {
+    if !codec.is_empty() {
+        info_row(ui, "Codec", codec);
+    }
+    if let Some(kbps) = bitrate_kbps.filter(|&k| k > 0) {
+        info_row(ui, "Bitrate", &format!("{} kbps", thousands(kbps)));
+    }
+    if let Some(hz) = sample_rate.filter(|&r| r > 0) {
+        info_row(ui, "Sample rate", &rate_text(hz));
+    }
+    if let Some(bits) = bit_depth.filter(|&b| b > 0) {
+        info_row(ui, "Bit depth", &format!("{bits}-bit"));
+    }
+    if let Some(n) = channels.filter(|&c| c > 0) {
+        info_row(ui, "Channels", &channels_text(n));
+    }
+}
+
+/// Output path details (plus decoded stream specs) when the current stream carries no hi-res track badge.
+fn output_only_menu(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_bypassed: bool, stats: Option<&crate::stream::Stats>) {
+    ui.set_width(300.0);
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    ui.add_space(4.0);
+    if let Some(s) = stats {
+        menu_caption(ui, "AUDIO STREAM");
+        stream_stats_rows(ui, &s.codec, s.bitrate_kbps, Some(s.sample_rate), s.bit_depth, Some(s.channels));
+        output_path_section(ui, active, dsp_bypassed, true);
+    } else {
+        output_path_section(ui, active, dsp_bypassed, false);
+    }
+    ui.add_space(6.0);
+}
+
+fn output_path_section(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_bypassed: bool, with_divider: bool) {
+    if with_divider {
+        menu_divider(ui);
+    }
+    menu_caption(ui, "OUTPUT PATH");
+    // The full labels name Windows' ways in; this row is read next to the device
+    // name, which already says whose hardware it is.
+    info_row(ui, "Mode", if active.remote { "Network speaker" } else { active.mode.short_label() });
+    if !active.device_name.is_empty() {
+        info_row(ui, "Device", &active.device_name);
+    }
+    if !active.remote && active.sample_rate > 0 {
+        let mut fmt = rate_text(active.sample_rate);
+        if !active.format_label.is_empty() {
+            fmt.push_str(&format!(" · {}", active.format_label));
+        }
+        if active.channels > 0 {
+            fmt.push_str(&format!(" · {}", channels_text(active.channels)));
+        }
+        info_row(ui, "Hardware format", &fmt);
+        if active.buffer_ms > 0 {
+            info_row(ui, "Buffer", &format!("{} ms", active.buffer_ms));
+        }
+    }
+    if !active.remote && active.mode.is_exclusive() {
+        let signal = if active.bit_perfect {
+            "Bit-perfect".to_owned()
+        } else if dsp_bypassed {
+            match &active.bit_perfect_block {
+                Some(why) => format!("DSP bypassed ({why})"),
+                None => "DSP bypassed".to_owned(),
+            }
+        } else {
+            "DSP active".to_owned()
+        };
+        info_row(ui, "Signal path", &signal);
+    }
+    if !active.remote
+        && let Some(reason) = &active.fallback_reason
+    {
+        info_row(ui, "Fallback", reason);
+    }
 }
 
 /// What the stream is: its source, format and the numbers under those.
-fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info) {
+fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, active: &crate::audio::ActiveOutput, dsp_bypassed: bool) {
     ui.set_width(300.0);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     ui.add_space(4.0);
@@ -2120,31 +2276,22 @@ fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info) {
     }
     menu_divider(ui);
     info_row(ui, "Source", if info.source.is_empty() { &info.host } else { &info.source });
-    if !info.codec.is_empty() {
-        info_row(ui, "Codec", &info.codec.to_ascii_uppercase());
-    }
-    if let Some(kbps) = bitrate(info) {
-        info_row(ui, "Bitrate", &format!("{} kbps", thousands(kbps)));
-    }
-    if let Some(hz) = info.sample_rate {
-        info_row(ui, "Sample rate", &rate_text(hz));
-    }
-    if let Some(bits) = info.bit_depth {
-        info_row(ui, "Bit depth", &format!("{bits}-bit"));
-    }
-    if let Some(n) = info.channels {
-        let text = match n {
-            1 => "Mono".to_owned(),
-            2 => "Stereo".to_owned(),
-            _ => format!("{n} channels"),
-        };
-        info_row(ui, "Channels", &text);
-    }
+    stream_stats_rows(
+        ui,
+        &info.codec.to_ascii_uppercase(),
+        bitrate(info),
+        info.sample_rate,
+        info.bit_depth,
+        info.channels.map(u16::from),
+    );
     if info.size > 0 {
         info_row(ui, "Size", &size_text(info.size));
     }
     if info.duration_ms > 0 {
         info_row(ui, "Duration", &super::fmt_time((info.duration_ms / 1000) as u32));
+    }
+    if active.remote || active.sample_rate > 0 || active.mode.is_exclusive() || active.fallback_reason.is_some() {
+        output_path_section(ui, active, dsp_bypassed, true);
     }
     ui.add_space(6.0);
 }
@@ -2153,7 +2300,7 @@ fn info_row(ui: &mut Ui, label: &str, value: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     ui.painter().text(pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, label, theme::regular(13.0), theme::text_dim());
     let g = widgets::galley(ui, value, theme::semibold(13.0), theme::text(), 190.0);
-    ui.painter().galley(pos2(r.right() - 12.0 - g.size().x, r.center().y - g.size().y / 2.0), g, theme::text());
+    widgets::galley_tipped(ui, pos2(r.right() - 12.0 - g.size().x, r.center().y - g.size().y / 2.0), g, theme::text(), value);
 }
 
 /// The stated bitrate, or the one the file's size and length imply.
@@ -2183,7 +2330,7 @@ fn size_text(bytes: u64) -> String {
     if bytes >= 1024 * 1024 { format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0)) } else { format!("{:.0} KB", bytes as f64 / 1024.0) }
 }
 
-fn channels_text(n: u16) -> String {
+pub(super) fn channels_text(n: u16) -> String {
     match n {
         1 => "Mono".to_owned(),
         2 => "Stereo".to_owned(),
@@ -2194,9 +2341,9 @@ fn channels_text(n: u16) -> String {
 /// Stats for nerds, on the foot of the sleeve: what the decoder is being fed, from
 /// whichever source. Nothing while the setting is off.
 fn nerd_stats(app: &App, ui: &Ui, art: Rect, round: bool) {
-    let Some((_, stats)) = app.stream_stats.as_ref().filter(|_| app.show_nerd_stats) else { return };
+    let Some((_, stats)) = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).filter(|_| app.show_nerd_stats) else { return };
     let ink = theme::with_alpha(Color32::WHITE, 0.65);
-    let g = widgets::galley(ui, &stats_line(stats), theme::semibold(11.0), ink, art.width() - 20.0);
+    let g = widgets::galley(ui, &stats_line(stats, &app.audio.active_output()), theme::semibold(11.0), ink, art.width() - 20.0);
     // A disc narrows toward its foot: the line rises until it fits across.
     let foot = if round {
         let r = art.width() / 2.0;
@@ -2212,7 +2359,7 @@ fn nerd_stats(app: &App, ui: &Ui, art: Rect, round: bool) {
 }
 
 /// The stats as one line: `Opus · 48 kHz · 133 kbps · Stereo`.
-fn stats_line(s: &crate::stream::Stats) -> String {
+fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput) -> String {
     let mut parts = vec![s.codec.clone()];
     if let Some(bits) = s.bit_depth {
         parts.push(format!("{bits}-bit"));
@@ -2222,7 +2369,28 @@ fn stats_line(s: &crate::stream::Stats) -> String {
         parts.push(format!("{} kbps", thousands(kbps)));
     }
     parts.push(channels_text(s.channels));
-    parts.join(" · ")
+    if !active.remote && (active.mode.is_exclusive() || active.fallback_reason.is_some()) {
+        let mut out = if active.fallback_reason.is_some() {
+            "Shared (fallback)".to_owned()
+        } else {
+            active.mode.short_label().to_owned()
+        };
+        if active.sample_rate > 0 {
+            out.push_str(&format!(" {}", rate_text(active.sample_rate)));
+        }
+        if !active.format_label.is_empty() {
+            out.push_str(&format!(" {}", active.format_label));
+        }
+        if active.channels > 0 {
+            out.push_str(&format!(" {}", channels_text(active.channels)));
+        }
+        if active.bit_perfect {
+            out.push_str(" (Bit-perfect)");
+        }
+        format!("{} → {out}", parts.join(" · "))
+    } else {
+        parts.join(" · ")
+    }
 }
 
 /// A lyrics source on one line: its sync type's dot, name and sync type, with a check

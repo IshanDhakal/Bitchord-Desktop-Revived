@@ -39,20 +39,23 @@ const CURVE_H: f32 = 150.0;
 /// The section: the Off switch, the three blend cards with their pictures, the gapless
 /// row, and the transport fades card with its curve.
 pub(super) fn settings(app: &mut App, ui: &mut Ui) {
-    settings_section(ui, "Transition", None, None, |ui| {
-        heading(ui, "Music transitions");
-        setting_row(ui, "Off (I hate having fun)", None, |ui| {
-            // Turning "off" off brings back the everyday mix (Mochy's `DefaultTransitionMode`).
-            let mut off = app.transition.mode == Mode::Off;
-            if toggle(ui, &mut off, "Off (I hate having fun)").changed() {
-                app.transition.mode = if off { Mode::Off } else { Mode::DEFAULT };
-                app.set_transition();
-            }
+    let bp = app.bit_perfect_active();
+    settings_section(ui, "Transition", None, bp.then_some(super::pages::BIT_PERFECT_BYPASS), |ui| {
+        ui.add_enabled_ui(!bp, |ui| {
+            heading(ui, "Music transitions");
+            setting_row(ui, "Off (I hate having fun)", None, |ui| {
+                // Turning "off" off brings back the everyday mix (Mochy's `DefaultTransitionMode`).
+                let mut off = app.transition.mode == Mode::Off;
+                if toggle(ui, &mut off, "Off (I hate having fun)").changed() {
+                    app.transition.mode = if off { Mode::Off } else { Mode::DEFAULT };
+                    app.set_transition();
+                }
+            });
+            divider(ui);
+            mode_grid(app, ui);
         });
         divider(ui);
-        mode_grid(app, ui);
-        divider(ui);
-        let (label, detail) = if app.transition.mode == Mode::Off {
+        let (label, detail) = if bp || app.transition.mode == Mode::Off {
             ("Gapless playback", "Play consecutive songs without a pause between them.")
         } else {
             ("Keep gapless albums intact", "With a blend on, one album's songs chain into each other with no pause rather than running into each other, the way live sets and gapless albums were pressed.")
@@ -401,10 +404,12 @@ fn transport(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        setting_row(ui, "Blend skips", Some("A skip crosses over in the fade's length, rather than cutting the song off."), |ui| {
-            if toggle(ui, &mut app.transition.blend_skips, "Blend skips").changed() {
-                app.set_transition();
-            }
+        ui.add_enabled_ui(!app.bit_perfect_active(), |ui| {
+            setting_row(ui, "Blend skips", Some("A skip crosses over in the fade's length, rather than cutting the song off."), |ui| {
+                if toggle(ui, &mut app.transition.blend_skips, "Blend skips").changed() {
+                    app.set_transition();
+                }
+            });
         });
         if app.transition.blend_skips {
             divider(ui);

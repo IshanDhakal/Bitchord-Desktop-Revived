@@ -553,8 +553,15 @@ impl Client {
                 quality: if quality.is_empty() { candidate.quality.clone() } else { quality },
                 bitrate_kbps: Some(audio.bitrate_kbps).filter(|k| *k > 0),
                 sample_rate: Some(audio.sample_rate),
-                bit_depth: Some(audio.bit_depth).filter(|b| *b > 0),
-                channels: Some(2),
+                bit_depth: if audio.decoded_float && audio.progressive.is_none() {
+                    // Decoded DASH FLAC: the encoded STREAMINFO depth decides eligibility,
+                    // and an unreadable one stays unknown rather than trusting the
+                    // manifest's claim. Progressive streams read it from their own init.
+                    audio.verified_bit_depth
+                } else {
+                    audio.verified_bit_depth.or_else(|| (audio.bit_depth > 0).then_some(audio.bit_depth))
+                },
+                channels: (audio.channels > 0).then_some(audio.channels as u8),
                 atmos: audio.atmos,
                 size,
                 duration_ms: audio.duration_ms,
