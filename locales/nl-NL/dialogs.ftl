@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Afspeellijst verwijderen?
+dialog-delete-playlist = Afspeellijst verwijderen
+dialog-name = Naam
+dialog-my-playlist = Mijn afspeellijst
+dialog-private-desc = Privé · alleen zichtbaar voor jou
+dialog-playlist-name = Naam afspeellijst
+dialog-description = Beschrijving
+dialog-optional-description = Voeg een optionele beschrijving toe
+dialog-visibility = Zichtbaarheid
+dialog-private = Privé
+dialog-unlisted = Verborgen
+dialog-public = Openbaar
+dialog-visibility-prompt = Ongewijzigd. Kies wie de afspeellijst mag zien.
+dialog-turn-off = Uitschakelen
+dialog-stop-collaboration = Samenwerking uitschakelen?
+dialog-stop-collaboration-desc = Medewerkers worden uit de afspeellijst verwijderd. Hun nummers blijven staan.
+dialog-collaboration-allow = Medewerkers kunnen nummers toevoegen.
+dialog-collaboration-allow-private = Medewerkers kunnen nummers toevoegen. De privéafspeellijst wordt verborgen.
+dialog-new-collaborators = Nieuwe medewerkers toestaan
+dialog-new-collaborators-desc = Schakel uit om te voorkomen dat nieuwe mensen via de link meedoen.
+dialog-copy-invite = Uitnodigingslink kopiëren
+dialog-invite-copied = Link gekopieerd. Wie hem opent, kan nummers toevoegen.
+dialog-invite-instructions = Stuur de link naar wie je wilt uitnodigen. Ze doen mee via YouTube Music.
+dialog-collaborators = Medewerkers
+dialog-no-collaborators = Er doet nog niemand mee.
+dialog-edit-playlist = Afspeellijst bewerken
+dialog-picture = Afbeelding
+dialog-change-picture = Afbeelding wijzigen
+dialog-remove-picture = Verwijderen
+dialog-add-duplicates-title = Staat al in de afspeellijst
+dialog-add-anyway = Toch toevoegen
+dialog-skip-duplicates = Duplicaten overslaan

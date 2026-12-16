@@ -1127,7 +1127,7 @@ fn hline(ui: &mut Ui) {
 }
 
 pub fn github_link(ui: &mut Ui) {
-    ui.hyperlink_to(egui::RichText::new("Full release notes on GitHub").font(theme::regular(13.0)).color(if theme::light() { Color32::from_rgb(0, 102, 204) } else { Color32::from_rgb(62, 166, 255) }), crate::update::RELEASES);
+    ui.hyperlink_to(egui::RichText::new(tr!("window-release-notes-github")).font(theme::regular(13.0)).color(if theme::light() { Color32::from_rgb(0, 102, 204) } else { Color32::from_rgb(62, 166, 255) }), crate::update::RELEASES);
 }
 
 /// What the notes dialog shows: a downloaded update (with Restart), or a version's notes.
@@ -1183,7 +1183,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 } else if ready {
                     format!("You're on {}. Select Restart to update to install the download.", crate::update::current_version())
                 } else if d.version == crate::update::current_version() {
-                    "The version you're running.".to_owned()
+                    tr!("window-current-version").to_owned()
                 } else {
                     // An update's dialog whose state a later check has moved on.
                     format!("BitChord {} is out.", d.version)
@@ -1200,7 +1200,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.add_space(8.0);
-                            ui.label(egui::RichText::new("Loading release notes…").color(theme::text_dim()));
+                            ui.label(egui::RichText::new(tr!("window-loading-notes")).color(theme::text_dim()));
                         });
                     }
                 }
@@ -1213,19 +1213,19 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 if let Some((url, appimage_missing)) = package_link {
-                    let label = if *appimage_missing { "View release" } else { "Download" };
+                    let label = if *appimage_missing { "View release" } else { tr!("settings-download") };
                     if widgets::pill(ui, label, None, true).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         close = true;
                     }
-                    close |= widgets::pill(ui, "Later", None, false).clicked();
+                    close |= widgets::pill(ui, tr!("window-later"), None, false).clicked();
                 } else if available.is_some() {
-                    close = widgets::pill(ui, "Close", None, true).clicked();
+                    close = widgets::pill(ui, tr!("ui-close"), None, true).clicked();
                 } else if ready {
-                    restart = widgets::pill(ui, "Restart to update", None, true).clicked();
-                    close |= widgets::pill(ui, "Later", None, false).clicked();
+                    restart = widgets::pill(ui, tr!("settings-restart-to-update"), None, true).clicked();
+                    close |= widgets::pill(ui, tr!("window-later"), None, false).clicked();
                 } else {
-                    close = widgets::pill(ui, "Close", None, true).clicked();
+                    close = widgets::pill(ui, tr!("ui-close"), None, true).clicked();
                 }
                 // Where the news lands first, beside whatever else the bar offers.
                 if widgets::pill(ui, "Join the Discord server", Some(icon::USERS), false).clicked() {
@@ -1271,10 +1271,10 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new(format!("Updated to {version}")).font(theme::semibold(15.0)).color(theme::text()));
                         ui.add_space(3.0);
-                        ui.label(egui::RichText::new("Here's what changed.").font(theme::regular(13.0)).color(theme::text_dim()));
+                        ui.label(egui::RichText::new(tr!("window-what-changed")).font(theme::regular(13.0)).color(theme::text_dim()));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        dismiss = widgets::icon_button(ui, icon::X, 16.0, "Dismiss", false).clicked();
+                        dismiss = widgets::icon_button(ui, icon::X, 16.0, tr!("window-dismiss"), false).clicked();
                     });
                 });
                 ui.add_space(10.0);
@@ -1298,8 +1298,8 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    all = widgets::pill(ui, "See all notes", None, true).clicked();
-                    dismiss |= widgets::pill(ui, "Got it", None, false).clicked();
+                    all = widgets::pill(ui, tr!("window-all-notes"), None, true).clicked();
+                    dismiss |= widgets::pill(ui, tr!("window-got-it"), None, false).clicked();
                 });
             });
         });

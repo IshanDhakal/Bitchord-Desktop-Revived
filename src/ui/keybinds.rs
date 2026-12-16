@@ -493,18 +493,18 @@ pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
             ui.add_space(16.0);
             let mut names = Vec::new();
             if held.ctrl {
-                names.push("Ctrl");
+                names.push(tr!("settings-ctrl"));
             }
             if held.alt {
                 names.push(if cfg!(target_os = "macos") { "⌥" } else { "Alt" });
             }
             if held.shift {
-                names.push("Shift");
+                names.push(tr!("settings-shift"));
             }
             if held.mac_cmd {
                 names.push(if cfg!(target_os = "macos") { "⌘" } else { "Cmd" });
             }
-            let text = if names.is_empty() { "Waiting for a key".to_owned() } else { format!("{} + …", names.join(" + ")) };
+            let text = if names.is_empty() { tr!("extra-shortcut-wait").to_owned() } else { format!("{} + …", names.join(" + ")) };
             ui.label(egui::RichText::new(text).font(theme::semibold(17.0)).color(theme::text()));
             if let Some(error) = error {
                 ui.add_space(10.0);
@@ -522,7 +522,7 @@ pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
 /// Settings › Shortcuts: every command with its keys, a Change button each, and Reset
 /// for the ones that left their defaults. Esc keeps its own job.
 pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
-    pages::section_label(ui, "Keyboard shortcuts", None);
+    pages::section_label(ui, tr!("settings-keyboard-shortcuts"), None);
     pages::settings_card(ui, |ui| {
         let mut change = None;
         let mut reset = None;
@@ -537,17 +537,17 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
             ui.painter().text(pos2(rect.left(), mid), Align2::LEFT_CENTER, cmd.label(), theme::regular(14.0), theme::text());
             if customized {
                 let name_w = ui.painter().layout_no_wrap(cmd.label().to_owned(), theme::regular(14.0), theme::text()).size().x;
-                let size = ui.painter().layout_no_wrap("Reset".to_owned(), theme::regular(12.5), theme::text_dim()).size();
+                let size = ui.painter().layout_no_wrap(tr!("extra-reset").to_owned(), theme::regular(12.5), theme::text_dim()).size();
                 let area = Align2::LEFT_CENTER.anchor_size(pos2(rect.left() + name_w + 14.0, mid), size);
                 let link = ui.interact(area.expand(3.0), ui.scope_id().with(("keybind-reset", cmd.key())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 let color = if link.hovered() { theme::text() } else { theme::text_dim() };
-                ui.painter().text(area.left_center(), Align2::LEFT_CENTER, "Reset", theme::regular(12.5), color);
+                ui.painter().text(area.left_center(), Align2::LEFT_CENTER, tr!("extra-reset"), theme::regular(12.5), color);
                 if link.clicked() {
                     reset = Some(cmd);
                 }
             }
             let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            if widgets::pill(&mut controls, "Change", None, false).clicked() {
+            if widgets::pill(&mut controls, tr!("settings-change"), None, false).clicked() {
                 change = Some(cmd);
             }
             let mut x = controls.cursor().right() - 14.0;

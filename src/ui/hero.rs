@@ -1500,8 +1500,8 @@ impl Words {
             Some(CardKind::Gacha) => Some(PillSpec { name: "Roll the gacha".into(), word: if gacha.rolling() { "rolling!!" } else { "roll!!" }.into(), glyph: Some(icon::SPARKLES), glyph_size: 16.0, rolling: gacha.rolling() }),
             Some(CardKind::Playlist(_)) => Some(PillSpec { name: "Play playlist".into(), word: "Play".into(), glyph: Some(icon::PLAY), glyph_size: 12.0, rolling: false }),
             Some(CardKind::Greeting(Some(_))) | Some(CardKind::Discover { .. }) | Some(CardKind::Keep(_)) => Some(PillSpec {
-                name: if playing { "Pause" } else { "Play" }.into(),
-                word: if playing { "Pause" } else { "Play" }.into(),
+                name: if playing { tr!("ui-pause") } else { tr!("ui-play") }.into(),
+                word: if playing { tr!("ui-pause") } else { tr!("ui-play") }.into(),
                 glyph: Some(if playing { icon::PAUSE } else { icon::PLAY }),
                 glyph_size: 12.0,
                 rolling: false,

@@ -1,0 +1,27 @@
+### Additional app features.
+
+comment-more-replies = 顯示更多回覆
+comment-sort-failed = 無法排序留言。
+comment-like-failed = 無法喜歡這則留言
+comment-posted = 留言已發布。
+comment-reply-posted = 回覆已發布。
+comment-loading = 正在載入留言…
+comment-disabled = 這首歌的留言已關閉。
+comment-load-failed = 無法載入留言。
+comment-retry = 無法載入這些留言，請再試一次。
+comment-posting = 發布你的留言…
+comment-posting-reply = 發布你的回覆…
+comment-replies-unavailable = YouTube 不允許回覆此留言。
+comment-unavailable = YouTube 不允許在此發布留言。
+comment-sign-in-like = 登入以喜歡留言。
+comment-like-unavailable = YouTube 不允許喜歡此留言。
+comment-newest = 最新
+comment-top = 熱門
+comment-empty = 還沒有留言。
+comment-sign-in = 登入以發布留言
+comment-new = 新增留言…
+comment-compose-disabled = 此處無法發布留言
+comment-reply = 回覆
+comment-hide-replies = 隱藏回覆
+comment-new-reply = 新增回覆…
+comment-sign-in-reply = 登入以回覆

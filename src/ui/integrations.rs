@@ -631,7 +631,7 @@ impl App {
                 Cmd::SettingsPlayback => nav_settings(self, super::pages::SettingsTab::Playback),
                 Cmd::SettingsEqualizer => {
                     nav_settings(self, super::pages::SettingsTab::Playback);
-                    self.settings_search = "Equalizer".to_owned();
+                    self.settings_search = tr!("settings-equalizer").to_owned();
                 }
                 Cmd::SettingsSources => nav_settings(self, super::pages::SettingsTab::Sources),
                 Cmd::SettingsLyrics => nav_settings(self, super::pages::SettingsTab::Lyrics),
@@ -640,7 +640,7 @@ impl App {
                 Cmd::SettingsShortcuts => nav_settings(self, super::pages::SettingsTab::Shortcuts),
                 Cmd::CheckUpdates => {
                     nav_settings(self, super::pages::SettingsTab::About);
-                    self.settings_search = "Updates".to_owned();
+                    self.settings_search = tr!("settings-updates").to_owned();
                 }
                 Cmd::OpenGitHub => ctx.open_url(egui::OpenUrl::new_tab("https://github.com/LoserDenji/Bitchord-Desktop-Revived")),
                 Cmd::ReportIssue => ctx.open_url(egui::OpenUrl::new_tab("https://github.com/LoserDenji/Bitchord-Desktop-Revived/issues")),

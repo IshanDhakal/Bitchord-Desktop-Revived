@@ -1,0 +1,21 @@
+### Names in the Song info language and country pickers.
+content-language-ar = árabe
+content-language-de = alemán
+content-language-en = inglés (Estados Unidos)
+content-language-es = español (España)
+content-language-fr = francés
+content-language-hi = hindi
+content-language-id = indonesio
+content-language-it = italiano
+content-language-ja = japonés
+content-language-ko = coreano
+content-language-nl = neerlandés
+content-language-pl = polaco
+content-language-pt = portugués (Brasil)
+content-language-ru = ruso
+content-language-th = tailandés
+content-language-tr = turco
+content-language-uk = ucraniano
+content-language-vi = vietnamita
+content-language-zh-cn = chino (simplificado)
+content-language-zh-tw = chino (tradicional)

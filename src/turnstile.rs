@@ -95,7 +95,7 @@ fn run(profile_dir: PathBuf) -> anyhow::Result<String> {
         event_loop.set_activate_ignoring_other_apps(false);
     }
     let window = WindowBuilder::new()
-        .with_title("Verifying lyrics access")
+        .with_title(tr!("login-lyrics"))
         .with_inner_size(tao::dpi::LogicalSize::new(360.0, 120.0))
         .with_visible(false)
         // Nothing here takes the keyboard: not the window, not the page in it.

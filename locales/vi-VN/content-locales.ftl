@@ -1,0 +1,21 @@
+### Names in the Song info language and country pickers.
+content-language-ar = Tiếng Ả Rập
+content-language-de = Tiếng Đức
+content-language-en = Tiếng Anh (Hoa Kỳ)
+content-language-es = Tiếng Tây Ban Nha (Tây Ban Nha)
+content-language-fr = Tiếng Pháp
+content-language-hi = Tiếng Hindi
+content-language-id = Tiếng Indonesia
+content-language-it = Tiếng Italy
+content-language-ja = Tiếng Nhật
+content-language-ko = Tiếng Hàn
+content-language-nl = Tiếng Hà Lan
+content-language-pl = Tiếng Ba Lan
+content-language-pt = Tiếng Bồ Đào Nha (Brazil)
+content-language-ru = Tiếng Nga
+content-language-th = Tiếng Thái
+content-language-tr = Tiếng Thổ Nhĩ Kỳ
+content-language-uk = Tiếng Ukraina
+content-language-vi = Tiếng Việt
+content-language-zh-cn = Tiếng Trung (Giản thể)
+content-language-zh-tw = Tiếng Trung (Phồn thể)

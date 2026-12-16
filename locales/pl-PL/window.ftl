@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = Wył.
+ui-none = Brak
+ui-normal = Normalny
+ui-quiet = Cichy
+ui-mode-light = Jasny
+ui-mode-dark = Ciemny
+ui-system = Systemowy
+ui-automatic = Automatycznie
+window-system-titlebar = Systemowy
+window-minimize = Minimalizuj
+window-maximize = Maksymalizuj
+window-restore = Przywróć
+window-quit = Zakończ
+window-update-available = Dostępna aktualizacja
+window-release-notes-github = Pełne informacje o wydaniu na GitHubie
+window-current-version = Aktualnie używana wersja.
+window-loading-notes = Wczytywanie informacji o wydaniu…
+window-later = Później
+window-what-changed = Oto zmiany.
+window-dismiss = Zamknij
+window-all-notes = Zobacz wszystkie informacje
+window-got-it = Rozumiem
+window-package-download = Pobierz i otwórz nowy plik .deb, aby go zainstalować.
+window-package-appimage = Pobierz nowy AppImage i użyj go zamiast tego.
+widget-pin-playlist = Przypnij playlistę
+widget-unpin-playlist = Odepnij playlistę
+widget-show-in-folder = Pokaż w folderze
+palette-pages = Strony
+palette-actions = Działania
+palette-title = Paleta poleceń
+palette-search = Szukaj stron, ustawień, playlist i działań

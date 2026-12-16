@@ -79,7 +79,7 @@ impl App {
             self.send_rating_edit(send);
             return;
         }
-        self.toast_undo("Removed from liked songs", Undo::Unlike { liked, members, was, taste, send });
+        self.toast_undo(tr!("status-removed-liked"), Undo::Unlike { liked, members, was, taste, send });
     }
 
     /// Songs the last of which is still waiting for its Undo to go to YouTube Music.
@@ -161,7 +161,7 @@ impl App {
             Undo::Queue(saved) => {
                 let source = &self.queue_source;
                 let Some(go_on) = self.queue.restore(saved, |id| matches!(source, Some(Target::Playlist(p)) if p == id)) else {
-                    return self.toast("The queue changed since, so that can't be undone");
+                    return self.toast(tr!("status-queue-changed"));
                 };
                 // Its load ended or gave way to another meanwhile: nothing more comes.
                 let live = self.queue.fill.as_ref().is_some_and(|f| self.receiving(&f.id) && self.opened(&f.id).is_some_and(|o| o.load == f.load));

@@ -375,7 +375,7 @@ impl Transfer {
                 }
             };
             if source == Source::Liked {
-                let entry = spotify::Entry { source, name: "Liked Songs".into(), owner: String::new(), count: None, art: None };
+                let entry = spotify::Entry { source, name: tr!("transfer-liked-songs").into(), owner: String::new(), count: None, art: None };
                 *slot = Some((link, Some(Ok(entry))));
                 return;
             }
@@ -617,7 +617,7 @@ impl Transfer {
             }
             // The rest would go to another account or channel than the part done.
             if self.pinned.lock().unwrap().as_ref().is_some_and(|(api, epoch)| api.epoch() != *epoch) {
-                bail!("Stopped: the YouTube Music account or channel changed");
+                bail!(tr!("transfer-error-account-changed"));
             }
             if !self.with_job(|j| j.paused) {
                 return Ok(());
@@ -627,7 +627,7 @@ impl Transfer {
     }
 
     async fn run(&self, api: &Api) -> Result<()> {
-        anyhow::ensure!(api.account().is_some(), "Sign in to YouTube Music first");
+        anyhow::ensure!(api.account().is_some(), tr!("transfer-youtube-sign-in"));
         let source = self.with_job(|j| j.source.clone());
 
         // ---- read the Spotify side, or pick up saved progress (for the same destination)
@@ -763,7 +763,7 @@ impl Transfer {
             let ids: Vec<String> = j.results.iter().filter_map(Search::track).filter(|t| seen.insert(t.id.clone())).map(|t| t.id.clone()).collect();
             (ids, j.results.iter().filter(|r| r.track().is_some()).count(), j.dest.clone())
         });
-        anyhow::ensure!(!ids.is_empty(), "None of the songs were found on YouTube Music");
+        anyhow::ensure!(!ids.is_empty(), tr!("transfer-error-none-found"));
         let duplicates = picked - ids.len();
         // Dev hook: YTM_TRANSFER_DRY=1 does everything but add the songs.
         let dry = std::env::var_os("YTM_TRANSFER_DRY").is_some();
@@ -805,7 +805,7 @@ impl Transfer {
                 Ok(Some((t, true))) => Search::Found(t),
                 Ok(Some((t, false))) => Search::Unsure(t),
                 Ok(None) => Search::Missing,
-                Err(e) if signed_out(&e) => return Err(e.context("YouTube Music signed you out; sign in again and try again")),
+                Err(e) if signed_out(&e) => return Err(e.context(tr!("transfer-error-signed-out"))),
                 Err(e) => {
                     log::debug!("transfer search: {e:#}");
                     failed += 1;
@@ -844,7 +844,7 @@ impl Transfer {
                     let part_title = if parts.len() > 1 { format!("{title} ({})", n + 1) } else { title.to_owned() };
                     let first = &part[..part.len().min(BATCH)];
                     // Not retried here: one that timed out may still have made the playlist.
-                    let id = ytm::create_playlist_with(api, &part_title, first).await.context("Creating the playlist failed")?;
+                    let id = ytm::create_playlist_with(api, &part_title, first).await.context(tr!("transfer-error-create"))?;
                     self.with_job(|j| {
                         j.created.push(id.clone());
                         j.added = base + first.len();
@@ -863,7 +863,7 @@ impl Transfer {
                 self.checkpoint().await?;
                 let batch = &part[done..(done + BATCH).min(part.len())];
                 // Adding skips songs already in the playlist, so a repeated batch is harmless.
-                retry(|| ytm::add_videos(api, &id, batch, ytm::Duplicates::Skip)).await.context("Adding songs to the playlist failed")?;
+                retry(|| ytm::add_videos(api, &id, batch, ytm::Duplicates::Skip)).await.context(tr!("transfer-error-add"))?;
                 self.with_job(|j| {
                     j.added = base + done + batch.len();
                     j.saving.0 = j.added;
@@ -891,7 +891,7 @@ impl Transfer {
             }
         };
         let read_liked = || async {
-            let lm = retry(|| ytm::playlist(api, "LM", true, Some(20_000))).await.context("Reading your Liked Music failed")?;
+            let lm = retry(|| ytm::playlist(api, "LM", true, Some(20_000))).await.context(tr!("transfer-error-read-liked"))?;
             anyhow::Ok(lm.tracks.into_iter().map(|t| t.id).collect::<HashSet<String>>())
         };
         let liked = read_liked().await?;
@@ -954,19 +954,19 @@ impl Transfer {
                 log::debug!("like {id}: no answer in {:?}; sending it again", crate::backend::LIKE_WAIT);
                 hung += 1;
                 if hung == 10 {
-                    bail!("Liking songs failed: YouTube Music stopped answering");
+                    bail!(tr!("transfer-error-not-answering"));
                 }
                 continue;
             };
             tries += 1;
             match sent {
                 Ok(()) => break,
-                Err(e) if signed_out(&e) => return Err(e.context("YouTube Music signed you out; sign in again and try again")),
+                Err(e) if signed_out(&e) => return Err(e.context(tr!("transfer-error-signed-out"))),
                 Err(e) if tries < 4 => {
                     log::debug!("like {id}: {e:#}");
                     tokio::time::sleep(Duration::from_millis(800 * tries)).await;
                 }
-                Err(e) => return Err(e.context("Liking songs failed")),
+                Err(e) => return Err(e.context(tr!("transfer-error-like"))),
             }
         }
         if count {

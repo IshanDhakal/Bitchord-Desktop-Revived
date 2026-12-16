@@ -21,7 +21,7 @@ mod jam;
 mod karaoke;
 mod keybinds;
 mod lists;
-mod lyric_prefs;
+pub(crate) mod lyric_prefs;
 mod mini;
 mod notes;
 mod nowplaying;
@@ -155,7 +155,7 @@ pub(super) const SINGLES_SHELF: &str = "Singles";
 /// one, else the key.
 fn shelf_title(key: &str) -> String {
     match key {
-        SONGS_SHELF => "Songs".to_owned(),
+        SONGS_SHELF => tr!("nav-songs").to_owned(),
         SINGLES_SHELF => "Singles & EPs".to_owned(),
         other => other.to_owned(),
     }
@@ -3450,9 +3450,9 @@ pub fn system_device_label() -> &'static str {
     if cfg!(target_os = "macos") {
         "macOS default"
     } else if cfg!(windows) {
-        "Windows default"
+        tr!("settings-windows-default")
     } else {
-        "System default"
+        tr!("settings-system-default")
     }
 }
 

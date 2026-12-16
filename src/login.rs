@@ -39,9 +39,9 @@ impl Site {
 
     fn title(self) -> &'static str {
         match self {
-            Site::Google => "Sign in to YouTube Music",
-            Site::Spotify => "Sign in to Spotify",
-            Site::Discord => "Connect Discord",
+            Site::Google => tr!("login-youtube"),
+            Site::Spotify => tr!("transfer-sign-in-spotify"),
+            Site::Discord => tr!("login-discord"),
         }
     }
 

@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Видалити список відтворення?
+dialog-delete-playlist = Видалити список відтворення
+dialog-name = Назва
+dialog-my-playlist = Мій список відтворення
+dialog-private-desc = Приватний · видимий лише вам
+dialog-playlist-name = Назва списку відтворення
+dialog-description = Опис
+dialog-optional-description = Додайте опис (необов’язково)
+dialog-visibility = Видимість
+dialog-private = Приватний
+dialog-unlisted = Доступ за посиланням
+dialog-public = Публічний
+dialog-visibility-prompt = Без змін. Виберіть, хто може бачити список.
+dialog-turn-off = Вимкнути
+dialog-stop-collaboration = Вимкнути спільний доступ?
+dialog-stop-collaboration-desc = Учасники втратять доступ до списку. Додані ними треки збережуться.
+dialog-collaboration-allow = Учасники можуть додавати треки.
+dialog-collaboration-allow-private = Учасники можуть додавати треки. Приватний список стане доступним за посиланням.
+dialog-new-collaborators = Дозволити нових учасників
+dialog-new-collaborators-desc = Вимкніть, щоб нові учасники не могли приєднатися за посиланням.
+dialog-copy-invite = Скопіювати посилання-запрошення
+dialog-invite-copied = Посилання скопійовано. Кожен, хто його відкриє, зможе додавати треки.
+dialog-invite-instructions = Надішліть посилання тим, кого хочете запросити. Вони приєднаються через YouTube Music.
+dialog-collaborators = Учасники
+dialog-no-collaborators = Поки ніхто не приєднався.
+dialog-edit-playlist = Змінити список відтворення
+dialog-picture = Зображення
+dialog-change-picture = Змінити зображення
+dialog-remove-picture = Видалити
+dialog-add-duplicates-title = Уже в списку відтворення
+dialog-add-anyway = Додати все одно
+dialog-skip-duplicates = Пропустити дублікати

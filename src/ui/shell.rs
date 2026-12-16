@@ -298,7 +298,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.add_space(8.0 + shift);
         let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
         app_logo(ui, r, theme::with_alpha(Color32::WHITE, a), "bitchord-logomark", LOGOMARK);
-        let resp = named(resp, "Home");
+        let resp = named(resp, tr!("settings-home"));
         let resp = if collapsed { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
         if resp.clicked() && !collapsed {
             app.actions.push(Action::Go(Page::Home));
@@ -314,10 +314,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let fwd_r = Rect::from_min_size(pos2(back_r.right() + 4.0, pair_y), Vec2::splat(22.0));
     // Back also closes the now-playing overlay, so it's live whenever that is open.
     let (can_back, can_forward) = (app.np_open || !app.back.is_empty(), !app.forward.is_empty());
-    if history_button(ui, back_r, icon::CHEVRON_LEFT, "Back", can_back) {
+    if history_button(ui, back_r, icon::CHEVRON_LEFT, tr!("nav-back"), can_back) {
         app.nav_back(ui.ctx());
     }
-    if history_button(ui, fwd_r, icon::CHEVRON_RIGHT, "Forward", can_forward) {
+    if history_button(ui, fwd_r, icon::CHEVRON_RIGHT, tr!("nav-forward"), can_forward) {
         app.nav_forward();
     }
     ui.add_space(14.0);
@@ -349,7 +349,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     nav(ui, glyphs::SEARCH, APPLE, "Search", Page::Search(String::new()), matches!(p, Page::Search(_)), &mut go_to);
     nav(ui, glyphs::HOME, APPLE, "Home", Page::Home, p == Page::Home, &mut go_to);
     nav(ui, glyphs::EXPLORE, APPLE, "New", Page::New, matches!(p, Page::New | Page::Mood(_)), &mut go_to);
-    nav(ui, glyphs::LIBRARY, APPLE, "Library", Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
+    nav(ui, glyphs::LIBRARY, APPLE, tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
     nav(ui, glyphs::DOWNLOAD, APPLE, "Downloads", Page::Downloads, p == Page::Downloads, &mut go_to);
 
     ui.add_space(14.0);
@@ -397,14 +397,14 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 // Too wide to squeeze: cross-fade the message and the rail's icon.
                 if t < 0.5 {
                     ui.multiply_opacity(1.0 - 2.0 * t);
-                    ui.label(egui::RichText::new("Sign in to see your playlists").color(theme::text_dim()));
+                    ui.label(egui::RichText::new(tr!("nav-sign-in-playlists")).color(theme::text_dim()));
                     ui.add_space(8.0);
-                    if widgets::pill(ui, "Sign in", None, false).clicked() {
+                    if widgets::pill(ui, tr!("nav-sign-in"), None, false).clicked() {
                         app.start_sign_in(ui.ctx());
                     }
                 } else {
                     ui.multiply_opacity(2.0 * t - 1.0);
-                    nav(ui, glyphs::PERSON_CIRCLE, LUCIDE, "Sign in", Page::Settings, false, &mut go_to);
+                    nav(ui, glyphs::PERSON_CIRCLE, LUCIDE, tr!("nav-sign-in"), Page::Settings, false, &mut go_to);
                 }
             });
             return;
@@ -430,9 +430,9 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     });
                 } else if t < 0.5 {
                     ui.multiply_opacity(1.0 - 2.0 * t);
-                    ui.label(egui::RichText::new("Couldn't load your playlists").color(theme::text_dim()));
+                    ui.label(egui::RichText::new(tr!("nav-playlists-failed")).color(theme::text_dim()));
                     ui.add_space(8.0);
-                    if widgets::pill(ui, "Try again", None, false).clicked() {
+                    if widgets::pill(ui, tr!("ui-try-again"), None, false).clicked() {
                         app.request_library();
                     }
                 }
@@ -519,11 +519,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
                 glass::popup(egui::Popup::context_menu(&resp), |ui| {
                     ui.set_min_width(190.0);
-                    if ui.button(if pinned { "Unpin playlist" } else { "Pin playlist" }).clicked() {
+                    if ui.button(if pinned { tr!("widget-unpin-playlist") } else { tr!("widget-pin-playlist") }).clicked() {
                         app.actions.push(Action::Pin(id.clone(), !pinned));
                         ui.close();
                     }
-                    if ui.button("Hide from sidebar").clicked() {
+                    if ui.button(tr!("widget-hide-from-sidebar")).clicked() {
                         hide = Some(id.clone());
                         ui.close();
                     }
@@ -546,7 +546,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             match song_dropped {
                 Some((id, t)) if id == LIKED_MUSIC => {
                     app.actions.push(Action::Like(t, true));
-                    app.toast("Added to Liked Music");
+                    app.toast(tr!("status-added-liked"));
                 }
                 Some((playlist_id, t)) => app.backend.request(Req::AddToPlaylist { playlist_id, tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask }),
                 None => {}
@@ -571,14 +571,14 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     }
     let mut restart = false;
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        nav(ui, glyphs::SETTINGS, LUCIDE, "Settings", Page::Settings, app.settings_open, &mut go_to);
+        nav(ui, glyphs::SETTINGS, LUCIDE, tr!("settings-title"), Page::Settings, app.settings_open, &mut go_to);
         if transferring {
             super::transfer::sidebar_card(app, ui, collapsed, a, icon_x);
         }
         if let Some(v) = &ready {
             ui.add_space(6.0);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-            let title = if available { "Update available" } else { "Restart to update" };
+            let title = if available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
             let mut resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
             if collapsed {
                 resp = resp.on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
@@ -622,7 +622,7 @@ fn refresh_button(ui: &mut Ui) -> egui::Response {
     const SIZE: f32 = 18.0;
     let d = SIZE + 18.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(d), Sense::click());
-    let resp = named(resp, "Refresh").on_hover_text("Refresh (F5)").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = named(resp, tr!("nav-refresh")).on_hover_text(tr!("nav-refresh-shortcut")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
         ui.painter().circle_filled(rect.center(), d / 2.0, theme::glass(0.10 * h));
@@ -702,7 +702,7 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
 /// The account button: the picture, or the name's first letter, or a person when signed
 /// out, `radius` round in `r`; to Settings when clicked.
 fn account_button(app: &mut App, ui: &mut Ui, r: Rect, resp: egui::Response, radius: f32) {
-    let resp = named(resp, "Account").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = named(resp, tr!("settings-account")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let initial = app.account_name.as_deref().and_then(|n| n.chars().next()).unwrap_or('?');
     let scale = radius / 18.0;
     if app.logged_in {
@@ -769,7 +769,7 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     let edit = ui.put(
         inner,
         egui::TextEdit::singleline(&mut app.search_text)
-            .hint_text(egui::RichText::new(if app.show_podcasts { "Search songs, albums, artists, podcasts" } else { "Search songs, albums, artists" }).color(theme::text_faint()))
+            .hint_text(egui::RichText::new(if app.show_podcasts { tr!("nav-search-podcasts") } else { tr!("nav-search-music") }).color(theme::text_faint()))
             .font(theme::regular(15.0))
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
@@ -783,7 +783,7 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
     let busy = app.recognize.busy();
     let b = Rect::from_center_size(pos2(rect.right() - 25.0, rect.center().y), Vec2::splat(30.0));
-    let name = if busy { "Cancel recognize song" } else { "Recognize song" };
+    let name = if busy { "Cancel recognize song" } else { tr!("recognize-song") };
     let resp = named(ui.interact(b, ui.scope_id().with("search-recognize"), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
@@ -971,7 +971,7 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                             if let Some(token) = s.forget {
                                 let x = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), Vec2::splat(30.0));
                                 let xr = named(ui.interact(x, resp.id.with("forget"), Sense::click()), "Remove from recent searches")
-                                    .on_hover_text("Remove")
+                                    .on_hover_text(tr!("ui-remove"))
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 let xh = theme::anim_bool(ui.ctx(), xr.id.with("h"), xr.hovered(), 0.1);
                                 if xh > 0.0 {
@@ -1033,7 +1033,7 @@ fn suggesting_any(app: &App) -> bool {
 
 /// In place of suggestions, what Enter does with a link in the search box.
 fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
-    let hint = "Shift+Enter adds it to the queue";
+    let hint = tr!("link-queue-hint");
     let resp = match app.link_preview.as_ref().filter(|(l, _)| *l == link).map(|(_, song)| song.as_ref()) {
         Some(Ok(t)) if !(app.hide_explicit && t.explicit) => {
             let c = crate::model::Card { title: t.title.clone(), subtitle: String::new(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: Vec::new() };
@@ -1042,12 +1042,12 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
         // Not looked up yet, or nothing to show for it.
         preview => {
             let (glyph, label) = match &link {
-                Link::Song { .. } | Link::Page(Target::Song(_)) => (icon::MUSIC, "Play this song"),
-                Link::Page(Target::Album(_)) => (icon::DISC_3, "Open this album"),
-                Link::Page(Target::Playlist(_)) => (icon::LIST_MUSIC, "Open this playlist"),
-                Link::Page(Target::Artist(_)) => (icon::USER, "Open this artist"),
-                Link::Resolve(_) => (icon::LINK, "Open link"),
-                Link::Jam(_, _) => (icon::USERS, "Listen together"),
+                Link::Song { .. } | Link::Page(Target::Song(_)) => (icon::MUSIC, tr!("link-play-song")),
+                Link::Page(Target::Album(_)) => (icon::DISC_3, tr!("link-open-album")),
+                Link::Page(Target::Playlist(_)) => (icon::LIST_MUSIC, tr!("link-open-playlist")),
+                Link::Page(Target::Artist(_)) => (icon::USER, tr!("link-open-artist")),
+                Link::Resolve(_) => (icon::LINK, tr!("link-open")),
+                Link::Jam(_, _) => (icon::USERS, tr!("nav-listen-together")),
             };
             let line = matches!(link, Link::Song { .. }).then(|| preview.and_then(Result::err).map_or(hint, String::as_str));
             // With a line under it, as tall as with its song.
@@ -1117,7 +1117,7 @@ fn suggested_hits(ui: &mut Ui, app: &mut App, follow: Option<usize>) {
 /// ("Song • Daft Punk • 401M plays"); an artist's gives only its audience.
 fn hit_line(c: &crate::model::Card) -> String {
     match &c.target {
-        Target::Artist(_) if c.subtitle.is_empty() || c.subtitle == "Artist" => "Artist".to_string(),
+        Target::Artist(_) if c.subtitle.is_empty() || c.subtitle == "Artist" => tr!("ui-artist").to_string(),
         Target::Artist(_) => format!("Artist • {}", c.subtitle),
         _ => c.subtitle.clone(),
     }
@@ -1283,13 +1283,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
             app.shuffle_toggle();
         }
     }
-    let r = tbtn(ui, mid - 33.0, "prev", "Previous");
+    let r = tbtn(ui, mid - 33.0, "prev", tr!("ui-previous"));
     let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.12);
     glyphs::draw(ui, r.rect.center(), 26.0, glyphs::PREVIOUS, ink(h));
     if r.clicked() && enabled {
         app.prev();
     }
-    let r = tbtn(ui, mid, "play", if playing { "Pause" } else { "Play" });
+    let r = tbtn(ui, mid, "play", if playing { tr!("ui-pause") } else { tr!("ui-play") });
     let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.12);
     let c = r.rect.center();
     let morph = theme::anim_bool(&ctx, "bar-play-morph", playing || app.buffering, 0.18);
@@ -1312,7 +1312,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     if r.clicked() && enabled {
         app.toggle();
     }
-    let r = tbtn(ui, mid + 33.0, "next", "Next");
+    let r = tbtn(ui, mid + 33.0, "next", tr!("ui-next"));
     let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.12);
     glyphs::draw(ui, r.rect.center(), 26.0, glyphs::NEXT, ink(h));
     if r.clicked() && enabled {
@@ -1324,7 +1324,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
             Repeat::All => (glyphs::REPEAT, true),
             Repeat::One => (glyphs::REPEAT_ONE, true),
         };
-        let r = tbtn(ui, run_l + run_w - 8.0 - 14.0, "repeat", "Repeat");
+        let r = tbtn(ui, run_l + run_w - 8.0 - 14.0, "repeat", tr!("ui-repeat"));
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.12);
         glyphs::draw(ui, r.rect.center(), 28.0, glyph, if on { accent } else { ink(h) });
         if r.clicked() {
@@ -1380,7 +1380,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let seek_hit = Rect::from_min_max(pos2(text_l, cap.bottom() - 13.0), pos2(text_r, cap.bottom() - 2.0));
     let sresp = ui.interact(seek_hit, ui.scope_id().with("bar-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
     let sresp = if total > 0.0 && !held { sresp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { sresp };
-    sresp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, "Seek"));
+    sresp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, tr!("ui-seek")));
     // Pointed at, the wheel seeks (see `seek_wheel`).
     app.seek_wheel.hover(&sresp);
     let focus = theme::anim_bool(&ctx, "bar-seek-h", total > 0.0 && !held && (sresp.hovered() || sresp.dragged()), 0.15);
@@ -1408,7 +1408,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         Some(t) => {
             widgets::paint_cover_xfade(ui, egui::Id::unique("player-bar-art"), cover, &t.thumbs, 6.0, 1.0);
             let ar = ui.interact(cover, ui.scope_id().with("bar-art"), Sense::click());
-            let ar = named(ar, "Open now playing").on_hover_cursor(egui::CursorIcon::PointingHand);
+            let ar = named(ar, tr!("ui-open-now-playing")).on_hover_cursor(egui::CursorIcon::PointingHand);
             let ah = theme::anim_bool(&ctx, ar.id.with("h"), ar.hovered(), 0.15);
             if ah > 0.0 {
                 // egui has no blur of what's already drawn: frost the sleeve with a milky
@@ -1564,7 +1564,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
             app.actions.push(Action::Like(t, !liked));
         }
         let lyrics_on = app.np_open && app.np_tab == NpTab::Lyrics && !app.no_lyrics();
-        let r = rbtn(ui, 1, "lyrics", "Lyrics");
+        let r = rbtn(ui, 1, "lyrics", tr!("settings-lyrics"));
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         glyphs::draw(ui, r.rect.center(), 18.0, if lyrics_on { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if lyrics_on { accent } else { ink(h) });
         if r.clicked() {
@@ -1576,7 +1576,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
             }
         }
         // In now playing the queue is its Up next panel; elsewhere, the side panel.
-        let r = rbtn(ui, 2, "queue", "Up next");
+        let r = rbtn(ui, 2, "queue", tr!("ui-up-next"));
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         glyphs::draw(ui, r.rect.center(), 18.0, glyphs::QUEUE, if app.queue_shown() { accent } else { ink(h) });
         if r.clicked() {
@@ -1669,7 +1669,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         volume_slider(app, ui, slider, "bar");
     }
     let vol_locked = app.volume_locked();
-    let r = rbtn(ui, vol_at, "vol", if vol_locked { "Volume locked at 100%" } else { "Mute" });
+    let r = rbtn(ui, vol_at, "vol", if vol_locked { "Volume locked at 100%" } else { tr!("ui-mute") });
     let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
     // Three arcs, not two: the desktop app lights them a third at a time.
     let step = glyphs::volume_step(vol);
@@ -1738,7 +1738,7 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
         ui.add_space(6.0);
         let pad = 10.0;
         if bypassed {
-            let note = if jam { super::pages::TEMPO_IN_JAM } else { super::pages::BIT_PERFECT_BYPASS };
+            let note = if jam { super::pages::tempo_in_jam() } else { super::pages::BIT_PERFECT_BYPASS };
             ui.horizontal(|ui| {
                 ui.add_space(pad);
                 ui.add(egui::Label::new(egui::RichText::new(note).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
@@ -1748,7 +1748,7 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
         ui.add_enabled_ui(!bypassed, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(pad);
-                ui.label(egui::RichText::new("Speed").font(theme::semibold(13.5)).color(theme::text()));
+                ui.label(egui::RichText::new(tr!("settings-speed")).font(theme::semibold(13.5)).color(theme::text()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(pad);
                     ui.label(egui::RichText::new(super::pages::times(speed)).font(theme::regular(13.0)).color(theme::text_dim()));
@@ -1756,7 +1756,7 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
             });
             ui.horizontal(|ui| {
                 ui.add_space(pad - 8.0);
-                super::pages::slider_track(ui, &mut app.speed, (MIN_SPEED, MAX_SPEED, 0.05), Some(1.0), ui.available_width() - pad + 8.0, "Speed");
+                super::pages::slider_track(ui, &mut app.speed, (MIN_SPEED, MAX_SPEED, 0.05), Some(1.0), ui.available_width() - pad + 8.0, tr!("settings-speed"));
             });
             // Always there, so the card keeps its size while the slider moves.
             ui.add_space(5.0);
@@ -1768,7 +1768,7 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
                 if normal {
                     ui.multiply_opacity(0.4);
                 }
-                if widgets::menu_action(ui, Some(icon::HISTORY), "Back to normal") {
+                if widgets::menu_action(ui, Some(icon::HISTORY), tr!("ui-back-normal")) {
                     app.speed = 1.0;
                 }
             });
@@ -1871,7 +1871,7 @@ pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str
     if !locked {
         vresp = vresp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
-    vresp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, "Volume"));
+    vresp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
     let vh = theme::anim_bool(
         ui.ctx(),
         ui.scope_id().with((salt, "h")),
@@ -1966,21 +1966,21 @@ pub fn queue_resize_handle(app: &mut App, ctx: &egui::Context, panel: Rect, room
 
 pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Up next").font(theme::bold(20.0)));
+        ui.label(egui::RichText::new(tr!("ui-up-next")).font(theme::bold(20.0)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Left of the window buttons, which sit over the drawer's top right; the
             // drawer's frame keeps off the window's edge only what its scroll bar needs,
             // so the row inset in queue_list gives this header its breathing room back.
             ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 14.0));
             // Left of Close, with more in the queue than the song playing.
-            if app.queue.tracks.len() > usize::from(app.queue.index.is_some()) && icon_button(ui, icon::TRASH_2, 15.0, "Clear queue", false).clicked() {
+            if app.queue.tracks.len() > usize::from(app.queue.index.is_some()) && icon_button(ui, icon::TRASH_2, 15.0, tr!("ui-clear-queue"), false).clicked() {
                 app.actions.push(Action::QueueClear);
             }
             // Left of Clear queue, signed in: all of it into a new playlist or one of yours.
-            if app.logged_in && !app.queue.tracks.is_empty() && icon_button(ui, icon::LIST_PLUS, 15.0, "Save queue to a playlist", false).clicked() {
+            if app.logged_in && !app.queue.tracks.is_empty() && icon_button(ui, icon::LIST_PLUS, 15.0, tr!("ui-save-queue"), false).clicked() {
                 app.actions.push(Action::AddToPlaylist(app.queue.songs_once()));
             }
-            if icon_button(ui, icon::X, 16.0, "Close queue", false).clicked() {
+            if icon_button(ui, icon::X, 16.0, tr!("ui-close-queue"), false).clicked() {
                 app.queue_open = false;
             }
         });
@@ -2017,13 +2017,13 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
 pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
     let rows = super::pages::Rows::new(app, ui.input(|i| i.time));
     if app.queue.tracks.is_empty() {
-        ui.label(egui::RichText::new("Nothing queued yet").color(theme::text_dim()));
+        ui.label(egui::RichText::new(tr!("ui-empty-queue")).color(theme::text_dim()));
         return;
     }
     let start = app.queue.index.unwrap_or(0);
     // Above the list, so they stay in sight however far up it's scrolled.
     playing_from(app, ui);
-    ui.checkbox(&mut app.autoplay, egui::RichText::new("Autoplay similar songs").color(theme::text_dim())).on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.checkbox(&mut app.autoplay, egui::RichText::new(tr!("ui-auto-similar")).color(theme::text_dim())).on_hover_cursor(egui::CursorIcon::PointingHand);
     ui.add_space(6.0);
     // A new current song (or a new queue) brings it back to the top of the list.
     let mut area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
@@ -2119,9 +2119,9 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
                         ui.label(egui::RichText::new(msg.as_str()).font(theme::regular(14.0)).color(color));
                         if undo {
                             ui.add_space(10.0);
-                            let text = ui.painter().layout_no_wrap("Undo".to_owned(), theme::semibold(14.0), color);
+                            let text = ui.painter().layout_no_wrap(tr!("ui-undo").to_owned(), theme::semibold(14.0), color);
                             let (r, resp) = ui.allocate_exact_size(text.size(), Sense::click());
-                            let resp = named(resp, "Undo").on_hover_text("Undo (Ctrl+Z)").on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let resp = named(resp, tr!("ui-undo")).on_hover_text(tr!("ui-undo-shortcut")).on_hover_cursor(egui::CursorIcon::PointingHand);
                             if resp.hovered() {
                                 ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, color));
                             }

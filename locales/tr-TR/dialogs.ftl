@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Çalma listesi silinsin mi?
+dialog-delete-playlist = Çalma listesini sil
+dialog-name = Ad
+dialog-my-playlist = Çalma listem
+dialog-private-desc = Özel · yalnızca siz görebilirsiniz
+dialog-playlist-name = Oynatma listesi adı
+dialog-description = Açıklama
+dialog-optional-description = İsteğe bağlı bir açıklama ekleyin
+dialog-visibility = Görünürlük
+dialog-private = Özel
+dialog-unlisted = Listelenmemiş
+dialog-public = Herkese açık
+dialog-visibility-prompt = Değişmedi. Kimin görebileceğini değiştirmek için birini seçin.
+dialog-turn-off = Kapat
+dialog-stop-collaboration = İşbirliği kapatılsın mı?
+dialog-stop-collaboration-desc = Ortak çalışanlar oynatma listesinden kaldırılacak. Ekledikleri şarkılar kalıyor.
+dialog-collaboration-allow = Ortak çalışanlar şarkı ekleyebilir.
+dialog-collaboration-allow-private = Ortak çalışanlar şarkı ekleyebilir. Bu özel oynatma listesini liste dışı yapar.
+dialog-new-collaborators = Yeni ortak çalışanlara izin ver
+dialog-new-collaborators-desc = Yeni kişilerin bağlantıyla katılmasını engellemek için kapatın.
+dialog-copy-invite = Davet bağlantısını kopyala
+dialog-invite-copied = Davet bağlantısı kopyalandı. Kim açarsa şarkı ekleyebilir.
+dialog-invite-instructions = Bağlantıyı eklemek istediğiniz kişilere gönderin. YouTube Music'den katılıyorlar.
+dialog-collaborators = Ortak Çalışanlar
+dialog-no-collaborators = Henüz kimse katılmadı.
+dialog-edit-playlist = Çalma listesini düzenle
+dialog-picture = Resim
+dialog-change-picture = Resmi değiştir
+dialog-remove-picture = Kaldır
+dialog-add-duplicates-title = Zaten çalma listesinde
+dialog-add-anyway = Yine de ekle
+dialog-skip-duplicates = Yinelenenleri atla

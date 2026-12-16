@@ -150,9 +150,9 @@ impl Appearance {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "System",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
+            Self::System => tr!("ui-system"),
+            Self::Light => tr!("ui-mode-light"),
+            Self::Dark => tr!("ui-mode-dark"),
         }
     }
 
@@ -918,19 +918,57 @@ fn load_choice(ui_font: &str) {
 // symbols and emoji in titles would render as boxes. Memory-mapped, not read, so a
 // 20 MB CJK collection costs only the glyph pages actually drawn.
 #[cfg(windows)]
-const CANDIDATES: &[(&str, u32)] = &[
-    ("C:\\Windows\\Fonts\\segoeui.ttf", 0),   // Latin ext., Greek, Cyrillic, Arabic, Hebrew
-    ("C:\\Windows\\Fonts\\seguisym.ttf", 0),  // symbols, arrows, dingbats
-    ("C:\\Windows\\Fonts\\YuGothM.ttc", 0),   // Japanese
-    ("C:\\Windows\\Fonts\\msyh.ttc", 0),      // Simplified Chinese
-    ("C:\\Windows\\Fonts\\msjh.ttc", 0),      // Traditional Chinese
-    ("C:\\Windows\\Fonts\\malgun.ttf", 0),    // Korean
-    ("C:\\Windows\\Fonts\\Nirmala.ttc", 0),   // Indic scripts
-    ("C:\\Windows\\Fonts\\Nirmala.ttf", 0),
-    ("C:\\Windows\\Fonts\\LeelawUI.ttf", 0),  // Thai, Lao, Khmer
-    ("C:\\Windows\\Fonts\\ebrima.ttf", 0),    // Ethiopic, N'Ko, etc.
-    ("C:\\Windows\\Fonts\\seguiemj.ttf", 0),  // emoji (drawn monochrome)
-];
+const WIN_JA: (&str, u32) = ("C:\\Windows\\Fonts\\YuGothM.ttc", 0);
+#[cfg(windows)]
+const WIN_ZH_CN: (&str, u32) = ("C:\\Windows\\Fonts\\msyh.ttc", 0);
+#[cfg(windows)]
+const WIN_ZH_TW: (&str, u32) = ("C:\\Windows\\Fonts\\msjh.ttc", 0);
+#[cfg(windows)]
+const WIN_KO: (&str, u32) = ("C:\\Windows\\Fonts\\malgun.ttf", 0);
+
+/// The CJK fallback order for a UI or OS locale: Traditional Chinese (Taiwan, Hong
+/// Kong, Macau) uses Microsoft JhengHei before Simplified; Simplified Chinese uses
+/// Microsoft YaHei; Japanese and Korean prefer Yu Gothic / Malgun Gothic.
+#[cfg(windows)]
+fn cjk_order(locale: &str) -> Option<[(&'static str, u32); 4]> {
+    let lower = locale.to_ascii_lowercase();
+    let tag = lower.as_str();
+    if tag.starts_with("zh-tw") || tag.starts_with("zh-hk") || tag.starts_with("zh-mo") || tag.starts_with("zh-hant") {
+        Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO])
+    } else if tag == "zh" || tag.starts_with("zh-") {
+        Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO])
+    } else if tag == "ja" || tag.starts_with("ja-") {
+        Some([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO])
+    } else if tag == "ko" || tag.starts_with("ko-") {
+        Some([WIN_KO, WIN_JA, WIN_ZH_CN, WIN_ZH_TW])
+    } else {
+        None
+    }
+}
+
+/// Windows fallback order: CJK fonts share many Han characters with distinct regional glyphs
+/// and weights (Yu Gothic Medium vs. Microsoft YaHei Regular), so the active UI language's
+/// script must come first — even when it differs from the OS locale (Chinese UI on a
+/// Japanese Windows) — falling back to the OS locale only when the UI language is non-CJK.
+#[cfg(windows)]
+fn windows_candidates() -> Vec<(&'static str, u32)> {
+    let cjk = cjk_order(&crate::i18n::current())
+        .or_else(|| sys_locale::get_locales().find_map(|l| cjk_order(&l)))
+        .unwrap_or([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]);
+    let mut out = vec![
+        ("C:\\Windows\\Fonts\\segoeui.ttf", 0),  // Latin ext., Greek, Cyrillic, Arabic, Hebrew
+        ("C:\\Windows\\Fonts\\seguisym.ttf", 0), // symbols, arrows, dingbats
+    ];
+    out.extend(cjk);
+    out.extend([
+        ("C:\\Windows\\Fonts\\Nirmala.ttc", 0),  // Indic scripts
+        ("C:\\Windows\\Fonts\\Nirmala.ttf", 0),
+        ("C:\\Windows\\Fonts\\LeelawUI.ttf", 0), // Thai, Lao, Khmer
+        ("C:\\Windows\\Fonts\\ebrima.ttf", 0),   // Ethiopic, N'Ko, etc.
+        ("C:\\Windows\\Fonts\\seguiemj.ttf", 0), // emoji (drawn monochrome)
+    ]);
+    out
+}
 
 /// Semibold and bold faces of the fallbacks, so text in a script the primary font
 /// lacks comes out at the weight the line asks for, not regular inside a bold title
@@ -959,7 +997,7 @@ const CANDIDATES: &[(&str, u32)] = &[
 
 #[cfg(windows)]
 fn fallback_candidates() -> Vec<(std::path::PathBuf, u32)> {
-    CANDIDATES.iter().map(|&(p, i)| (std::path::PathBuf::from(p), i)).collect()
+    windows_candidates().into_iter().map(|(p, i)| (std::path::PathBuf::from(p), i)).collect()
 }
 
 #[cfg(target_os = "macos")]

@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Playlist löschen?
+dialog-delete-playlist = Playlist löschen
+dialog-name = Name
+dialog-my-playlist = Meine Playlist
+dialog-private-desc = Privat · nur für dich sichtbar
+dialog-playlist-name = Playlistname
+dialog-description = Beschreibung
+dialog-optional-description = Optionale Beschreibung hinzufügen
+dialog-visibility = Sichtbarkeit
+dialog-private = Privat
+dialog-unlisted = Nicht gelistet
+dialog-public = Öffentlich
+dialog-visibility-prompt = Unverändert. Wähle, wer sie sehen kann.
+dialog-turn-off = Ausschalten
+dialog-stop-collaboration = Zusammenarbeit beenden?
+dialog-stop-collaboration-desc = Mitwirkende werden aus der Playlist entfernt. Ihre Titel bleiben erhalten.
+dialog-collaboration-allow = Mitwirkende können Titel hinzufügen.
+dialog-collaboration-allow-private = Mitwirkende können Titel hinzufügen. Die private Playlist wird auf „Nicht gelistet“ umgestellt.
+dialog-new-collaborators = Neue Mitwirkende zulassen
+dialog-new-collaborators-desc = Schalte das aus, damit niemand mehr über den Link beitreten kann.
+dialog-copy-invite = Einladungslink kopieren
+dialog-invite-copied = Einladungslink kopiert. Wer ihn öffnet, kann Titel hinzufügen.
+dialog-invite-instructions = Sende den Link an die Personen, die du einladen möchtest. Sie treten über YouTube Music bei.
+dialog-collaborators = Mitwirkende
+dialog-no-collaborators = Noch niemand ist beigetreten.
+dialog-edit-playlist = Playlist bearbeiten
+dialog-picture = Bild
+dialog-change-picture = Bild ändern
+dialog-remove-picture = Entfernen
+dialog-add-duplicates-title = Schon in der Playlist
+dialog-add-anyway = Trotzdem hinzufügen
+dialog-skip-duplicates = Duplikate überspringen

@@ -1573,9 +1573,9 @@ impl Normalize {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::Normal => "Normal",
-            Self::Quiet => "Quiet",
+            Self::Off => tr!("ui-off"),
+            Self::Normal => tr!("ui-normal"),
+            Self::Quiet => tr!("ui-quiet"),
         }
     }
 
@@ -1650,7 +1650,7 @@ fn cpal_device_name(device: &rodio::cpal::Device) -> String {
         .description()
         .ok()
         .map(|desc| desc.extended().first().cloned().unwrap_or_else(|| desc.name().to_owned()))
-        .unwrap_or_else(|| "System default".to_owned())
+        .unwrap_or_else(|| tr!("settings-system-default").to_owned())
 }
 
 struct Output {
@@ -3027,7 +3027,7 @@ fn run(
     let (mut output, found) = Output::with_config(config);
     output.sync_mode_flags(&status);
     if !found {
-        let _ = events.send(AudioEvent::Error("No audio output device".into()));
+        let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
         wake();
     }
     let mut player = Player::connect_new(&output.mixer);
@@ -3157,7 +3157,7 @@ fn run(
                 }
                 let prev_stream = output.has_local_stream();
                 if !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track) {
-                    let _ = events.send(AudioEvent::Error("No audio output device".into()));
+                    let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
                     wake();
                 }
                 // Drop an interrupted track's buffered tail immediately when reusing the same stream.
@@ -3361,7 +3361,7 @@ fn run(
                     && (!output.matches_exclusive_track(track) || output.default_changed())
                     && !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track)
                 {
-                    let _ = events.send(AudioEvent::Error("No audio output device".into()));
+                    let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
                     wake();
                 } else {
                     output.set_track_format(track);
@@ -3435,7 +3435,7 @@ fn run(
                     }
                     if need_reopen {
                         if !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track) {
-                            let _ = events.send(AudioEvent::Error("No audio output device".into()));
+                            let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
                             wake();
                         }
                     } else {
@@ -3958,7 +3958,7 @@ fn run(
                 output.connecting = None;
                 let was_bp = status.bit_perfect();
                 if !output.connected(&name, kind, session, tx.clone(), &status) && !output.open(tx.clone(), &status) {
-                    let _ = events.send(AudioEvent::Error("No audio output device".into()));
+                    let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
                 }
                 sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 if status.bit_perfect() != was_bp {

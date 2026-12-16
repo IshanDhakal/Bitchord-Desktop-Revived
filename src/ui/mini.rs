@@ -871,7 +871,7 @@ impl Mini {
         // Named like a browser's picture in picture while it's one. Wayland lets no app put
         // itself above others: a KDE window rule for this title (and the app, BitChord) can.
         if video_active() {
-            ctx.send_viewport_cmd(ViewportCommand::Title(if to_mini { "Picture in picture" } else { "BitChord" }.into()));
+            ctx.send_viewport_cmd(ViewportCommand::Title(if to_mini { tr!("player-pip") } else { "BitChord" }.into()));
         }
         let mut step = Step::Resize;
         if to_mini {
@@ -1120,7 +1120,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let text_w = (x1 - x0).max(20.0);
     let (title, artists) = match &track {
         Some(t) => (t.title.clone(), t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")),
-        None => ("Nothing playing".to_owned(), String::new()),
+        None => (tr!("player-nothing-playing").to_owned(), String::new()),
     };
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
     let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), &title, explicit, theme::semibold(14.5), theme::text(), text_w);
@@ -1169,14 +1169,14 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         resp.clicked() && (reveal > 0.5 || resp.has_focus())
     };
     // The system's frame has its own close button.
-    if titlebar::custom() && top_btn(ui, icon::X, "close", "Close", true, false) {
+    if titlebar::custom() && top_btn(ui, icon::X, "close", tr!("ui-close"), true, false) {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
     if top_btn(ui, icon::MAXIMIZE_2, "full", "Full window (Ctrl+M)", false, false) {
         app.actions.push(Action::Mini(false));
     }
     let pinned = app.mini.pinned;
-    if top_btn(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { "Stop keeping on top" } else { "Keep on top" }, false, pinned) {
+    if top_btn(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { tr!("ui-unpin-window") } else { tr!("settings-keep-on-top") }, false, pinned) {
         app.mini.set_pinned(&ctx, !pinned);
     }
 
@@ -1211,10 +1211,10 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             glyphs::draw(ui, c, 20.0, glyph, theme::lerp_color(theme::text_dim(), theme::text(), h));
             resp.clicked()
         };
-        if small(ui, pos2(cx - 44.0, cy), "prev", glyphs::PREVIOUS, "Previous") && enabled {
+        if small(ui, pos2(cx - 44.0, cy), "prev", glyphs::PREVIOUS, tr!("ui-previous")) && enabled {
             app.prev();
         }
-        if small(ui, pos2(cx + 44.0, cy), "next", glyphs::NEXT, "Next") && enabled {
+        if small(ui, pos2(cx + 44.0, cy), "next", glyphs::NEXT, tr!("ui-next")) && enabled {
             app.next();
         }
         let playing = app.playing();
@@ -1248,7 +1248,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             let liked = app.song_is_liked(&t.id);
             let lpos = pos2(cx - 88.0, cy);
             let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with("mini-like"), Sense::click());
-            let name = if liked { "Remove like" } else { "Like" };
+            let name = if liked { tr!("ui-unlike") } else { tr!("ui-like") };
             let lresp = named(lresp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
             let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
             let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
@@ -1286,7 +1286,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         } else {
             sresp = sresp.on_hover_text("100% (Locked)");
         }
-        sresp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, "Volume"));
+        sresp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
         if !locked
             && let Some(p) = sresp.interact_pointer_pos()
             && (sresp.clicked() || sresp.dragged())
@@ -1300,7 +1300,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let vol = app.audio.volume();
     let vresp = ui.interact(vhit, ui.scope_id().with("mini-vol"), if locked { Sense::hover() } else { Sense::click() });
     let pct = if locked { "Volume locked at 100%".to_owned() } else { format!("Volume {}%", (vol * 100.0).round()) };
-    let mut vresp = named(vresp, if locked { "Volume locked" } else { "Mute" }).on_hover_text(pct);
+    let mut vresp = named(vresp, if locked { "Volume locked" } else { tr!("ui-mute") }).on_hover_text(pct);
     if !locked {
         vresp = vresp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -1450,7 +1450,7 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
         back.disable();
     }
     let drag = titlebar::drag_strip(&back, rect, "mini");
-    let name = held.as_ref().map_or_else(|| "Nothing playing".to_owned(), |t| widgets::song_name(&t.title, t.explicit).into_owned());
+    let name = held.as_ref().map_or_else(|| tr!("player-nothing-playing").to_owned(), |t| widgets::song_name(&t.title, t.explicit).into_owned());
     if named(drag, &name).double_clicked() {
         app.actions.push(Action::Mini(false));
     }
@@ -1568,7 +1568,7 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     let cy = rect.center().y;
     let (title, artists) = match &track {
         Some(t) => (t.title.clone(), t.artist_line()),
-        None => ("Nothing playing".to_owned(), String::new()),
+        None => (tr!("player-nothing-playing").to_owned(), String::new()),
     };
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
     // The pill's lyric line: Lucid's look whatever theme the app uses, opening when the
@@ -1626,15 +1626,15 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     let right = rect.right();
     // Which way it'll open from here, while the window is the pill's.
     let up = if app.mini.tall { app.mini.up } else { app.mini.opens_up(&ctx) };
-    let mut buttons = vec![(113.0 + shift + extra, icon::SKIP_BACK, "prev", "Previous"), (47.0 + shift + extra, icon::SKIP_FORWARD, "next", "Next"), (21.0, icon::X, "close", "Close")];
+    let mut buttons = vec![(113.0 + shift + extra, icon::SKIP_BACK, "prev", tr!("ui-previous")), (47.0 + shift + extra, icon::SKIP_FORWARD, "next", tr!("ui-next")), (21.0, icon::X, "close", tr!("ui-close"))];
     if CARD {
-        let (glyph, name) = if in_card { (icon::CHEVRON_UP, "Less") } else if up { (icon::CHEVRON_UP, "More") } else { (icon::CHEVRON_DOWN, "More") };
+        let (glyph, name) = if in_card { (icon::CHEVRON_UP, tr!("player-less")) } else if up { (icon::CHEVRON_UP, tr!("player-more")) } else { (icon::CHEVRON_DOWN, tr!("player-more")) };
         buttons.push((47.0, glyph, "card", name));
     }
     if !in_card {
         // Left of the expand chevron: prev, play, next, lyrics, more, close. The mic
         // takes the card button's slot where there is no card button (Linux/macOS).
-        buttons.push((47.0 + shift, icon::MIC_VOCAL, "lyrics", "Lyrics"));
+        buttons.push((47.0 + shift, icon::MIC_VOCAL, "lyrics", tr!("settings-lyrics")));
     }
     for (dx, glyph, key, name) in buttons {
         let center = pos2(right - dx, cy);
@@ -1658,7 +1658,7 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
         }
     }
     let center = pos2(right - 80.0 - shift - extra, cy);
-    let resp = button(ui, center, "play", if app.playing() { "Pause" } else { "Play" });
+    let resp = button(ui, center, "play", if app.playing() { tr!("ui-pause") } else { tr!("ui-play") });
     ui.painter().circle_filled(center, 15.0, if theme::light() { theme::text() } else { Color32::WHITE }.gamma_multiply(reveal));
     play_glyph(app, ui, center, 0.82, theme::on_text().gamma_multiply(reveal), now);
     if resp.clicked() && enabled {
@@ -1830,15 +1830,15 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     };
     let Some((id, set)) = app.lyrics.as_ref() else {
         app.mini.set_card_lyric_height(ui.ctx(), 0.0);
-        return message(ui, "Loading lyrics…");
+        return message(ui, tr!("player-loading-lyrics"));
     };
     let Some(lyrics) = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p)) else {
         app.mini.set_card_lyric_height(ui.ctx(), 0.0);
-        return message(ui, "No lyrics for this song");
+        return message(ui, tr!("player-no-lyrics"));
     };
     if lyrics.sync == crate::lyrics::Sync::None {
         app.mini.set_card_lyric_height(ui.ctx(), 0.0);
-        return message(ui, "These lyrics aren't synced");
+        return message(ui, tr!("player-lyrics-unsynced"));
     }
     let song_key = {
         use std::hash::{Hash, Hasher};
@@ -2018,19 +2018,19 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         // Where it's playing from (its name opens it in the full window); keep on top, the full
         // window and back to the pill beside it.
         let head = top + 30.0 - (1.0 - chrome) * HEADER_H;
-        if header_button(ui, pos2(rt - 8.0, head), if app.mini.up { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, 16.0, "Less", false) {
+        if header_button(ui, pos2(rt - 8.0, head), if app.mini.up { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, 16.0, tr!("player-less"), false) {
             app.mini.set_card(&ctx, false);
         }
         if header_button(ui, pos2(rt - 42.0, head), icon::MAXIMIZE_2, 14.0, "Full window (Ctrl+M)", false) {
             app.actions.push(Action::Mini(false));
         }
         let pinned = app.mini.pinned;
-        if header_button(ui, pos2(rt - 76.0, head), if pinned { icon::PIN } else { icon::PIN_OFF }, 14.0, if pinned { "Stop keeping on top" } else { "Keep on top" }, pinned) {
+        if header_button(ui, pos2(rt - 76.0, head), if pinned { icon::PIN } else { icon::PIN_OFF }, 14.0, if pinned { tr!("ui-unpin-window") } else { tr!("settings-keep-on-top") }, pinned) {
             app.mini.set_pinned(&ctx, !pinned);
         }
         let lyrics = app.mini.lyrics;
         let mic = pos2(rt - 110.0, head);
-        if header_button(ui, mic, icon::MIC_VOCAL, 14.0, "Lyrics", lyrics) && enabled {
+        if header_button(ui, mic, icon::MIC_VOCAL, 14.0, tr!("settings-lyrics"), lyrics) && enabled {
             app.mini.lyrics = !lyrics;
         }
         let head_w = rt - 134.0 - l;
@@ -2075,7 +2075,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
                     }
                 }
                 None => {
-                    text_at(ui, pos2(l, head - 8.0), "Now playing", theme::semibold(13.0), theme::text_dim(), head_w);
+                    text_at(ui, pos2(l, head - 8.0), tr!("ui-now-playing"), theme::semibold(13.0), theme::text_dim(), head_w);
                 }
             }
         }
@@ -2152,7 +2152,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
     }
     // The cover is the card's play/pause: a click there, and again to carry on.
     let art_hit = ui.interact(art, ui.scope_id().with("card-art"), Sense::click());
-    let art_hit = named(art_hit, if app.playing() { "Pause" } else { "Play" });
+    let art_hit = named(art_hit, if app.playing() { tr!("ui-pause") } else { tr!("ui-play") });
     let art_hit = if enabled { art_hit.on_hover_cursor(egui::CursorIcon::PointingHand) } else { art_hit };
     if art_hit.clicked() && enabled {
         app.toggle();
@@ -2169,7 +2169,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
             }
         }
         None => {
-            text_at(ui, pos2(x0, art.center().y - 9.0), "Nothing playing", theme::semibold(15.0), theme::text_dim(), text_w);
+            text_at(ui, pos2(x0, art.center().y - 9.0), tr!("player-nothing-playing"), theme::semibold(15.0), theme::text_dim(), text_w);
         }
     }
     if let Some(t) = &track {
@@ -2179,7 +2179,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         let liked = app.song_is_liked(&t.id);
         let lpos = pos2(rt - 8.0, art.center().y);
         let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with(("card-like", &t.id, app.generation)), Sense::click());
-        let name = if liked { "Remove like" } else { "Like" };
+        let name = if liked { tr!("ui-unlike") } else { tr!("ui-like") };
         let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
         let gesture = super::ratings::like_gesture(ui, &lresp, (&t.id, app.generation), liked, None);
         let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
@@ -2210,16 +2210,16 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
     let cy = top + 192.0;
     let cx = cr.center().x;
     let spos = pos2(cx - 104.0, cy);
-    if button(ui, spos, icon::SHUFFLE, 16.0, "Shuffle", app.queue.shuffled()).clicked() {
+    if button(ui, spos, icon::SHUFFLE, 16.0, tr!("ui-shuffle"), app.queue.shuffled()).clicked() {
         app.shuffle_toggle();
     }
     if app.queue.shuffled() {
         ui.painter().circle_filled(spos + vec2(0.0, 15.0), 2.0, app.accent_color());
     }
-    if button(ui, pos2(cx - 54.0, cy), icon::SKIP_BACK, 20.0, "Previous", false).clicked() && enabled {
+    if button(ui, pos2(cx - 54.0, cy), icon::SKIP_BACK, 20.0, tr!("ui-previous"), false).clicked() && enabled {
         app.prev();
     }
-    if button(ui, pos2(cx + 54.0, cy), icon::SKIP_FORWARD, 20.0, "Next", false).clicked() && enabled {
+    if button(ui, pos2(cx + 54.0, cy), icon::SKIP_FORWARD, 20.0, tr!("ui-next"), false).clicked() && enabled {
         app.next();
     }
     use super::Repeat;
@@ -2229,7 +2229,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         Repeat::One => (icon::REPEAT_1, true),
     };
     let rpos = pos2(cx + 104.0, cy);
-    if button(ui, rpos, rep_icon, 16.0, "Repeat", rep_on).clicked() {
+    if button(ui, rpos, rep_icon, 16.0, tr!("ui-repeat"), rep_on).clicked() {
         app.queue.repeat = match app.queue.repeat {
             Repeat::Off => Repeat::All,
             Repeat::All => Repeat::One,
@@ -2285,7 +2285,7 @@ fn card_seek(app: &mut App, ui: &mut Ui, line: Rect, track: Option<&crate::model
     let pos = app.seek_drag.filter(|_| !held).unwrap_or(song_progress(app, total)).min(total.max(0.0));
     let resp = ui.interact(line.expand2(vec2(4.0, 9.0)), ui.scope_id().with("card-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
     let resp = if total > 0.0 && !held { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-    resp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, "Seek"));
+    resp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, tr!("ui-seek")));
     if !held { app.seek_wheel.hover(&resp); }
     let h = theme::anim_bool(ui.ctx(), "card-seek-h", total > 0.0 && !held && (resp.hovered() || resp.dragged()), 0.15);
     let thick = 4.0 + 2.0 * h;
@@ -2385,17 +2385,17 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     // Previous, play, next, in the middle.
     let c = r.center();
     let gap = (r.width() * 0.16).clamp(48.0, 84.0);
-    let prev = btn(ui, c - vec2(gap, 0.0), 44.0, "prev", "Previous");
+    let prev = btn(ui, c - vec2(gap, 0.0), 44.0, "prev", tr!("ui-previous"));
     glyphs::draw(ui, c - vec2(gap, 0.0), 22.0, glyphs::PREVIOUS, white);
     if live(&prev) && enabled {
         app.prev();
     }
-    let next = btn(ui, c + vec2(gap, 0.0), 44.0, "next", "Next");
+    let next = btn(ui, c + vec2(gap, 0.0), 44.0, "next", tr!("ui-next"));
     glyphs::draw(ui, c + vec2(gap, 0.0), 22.0, glyphs::NEXT, white);
     if live(&next) && enabled {
         app.next();
     }
-    let play = btn(ui, c, 56.0, "play", if app.playing() { "Pause" } else { "Play" });
+    let play = btn(ui, c, 56.0, "play", if app.playing() { tr!("ui-pause") } else { tr!("ui-play") });
     ui.painter().circle_filled(c, 26.0, white);
     play_glyph(app, ui, c, 1.3, Color32::BLACK.gamma_multiply(reveal), now);
     if live(&play) && enabled {
@@ -2410,14 +2410,14 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
         x -= 36.0;
         live(&resp)
     };
-    if titlebar::custom() && corner(ui, icon::X, "close", "Close") {
+    if titlebar::custom() && corner(ui, icon::X, "close", tr!("ui-close")) {
         close_window(app, &ctx);
     }
     if corner(ui, icon::MAXIMIZE_2, "full", "Full window (Ctrl+M)") {
         app.actions.push(Action::Mini(false));
     }
     let pinned = app.mini.pinned;
-    if corner(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { "Stop keeping on top" } else { "Keep on top" }) {
+    if corner(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { tr!("ui-unpin-window") } else { tr!("settings-keep-on-top") }) {
         app.mini.set_pinned(&ctx, !pinned);
     }
 
@@ -2474,7 +2474,7 @@ fn seek_line(app: &mut App, ui: &mut Ui, r: Rect, track: Option<&crate::model::T
     let hit = Rect::from_min_max(pos2(l, r.bottom() - SEEK_BAND), pos2(rr, r.bottom()));
     let resp = ui.interact(hit, ui.scope_id().with("mini-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
     let resp = if total > 0.0 && !held { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-    resp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, "Seek"));
+    resp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, tr!("ui-seek")));
     app.seek_wheel.hover(&resp);
     let h = theme::anim_bool(ui.ctx(), "mini-seek-h", total > 0.0 && !held && (resp.hovered() || resp.dragged()), 0.15);
     let thick = 4.0 + 3.0 * h;

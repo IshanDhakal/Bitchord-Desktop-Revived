@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = ปิด
+ui-none = ไม่มี
+ui-normal = ปกติ
+ui-quiet = เงียบ
+ui-mode-light = เบา
+ui-mode-dark = ความมืด
+ui-system = ระบบ
+ui-automatic = อัตโนมัติ
+window-system-titlebar = ระบบ
+window-minimize = ย่อเล็กสุด
+window-maximize = ขยายใหญ่สุด
+window-restore = คืนค่า
+window-quit = ลาออก
+window-update-available = มีการอัปเดตแล้ว
+window-release-notes-github = บันทึกประจำรุ่นฉบับเต็มของ GitHub
+window-current-version = เวอร์ชันที่คุณใช้งานอยู่
+window-loading-notes = กำลังโหลดบันทึกประจำรุ่น...
+window-later = ต่อมา
+window-what-changed = นี่คือสิ่งที่เปลี่ยนแปลงไป
+window-dismiss = ยกเลิก
+window-all-notes = ดูหมายเหตุทั้งหมด
+window-got-it = เข้าใจแล้ว
+window-package-download = ดาวน์โหลด .deb ใหม่และเปิดขึ้นมาเพื่อติดตั้งทับอันนี้
+window-package-appimage = ดาวน์โหลด AppImage ใหม่แล้วใช้แทนอันนี้
+widget-pin-playlist = ปักหมุดเพลย์ลิสต์
+widget-unpin-playlist = เลิกปักหมุดเพลย์ลิสต์
+widget-show-in-folder = แสดงในโฟลเดอร์
+palette-pages = หน้า
+palette-actions = การดำเนินการ
+palette-title = ชุดคำสั่ง
+palette-search = ค้นหาหน้า การตั้งค่า เพลย์ลิสต์ และการดำเนินการ

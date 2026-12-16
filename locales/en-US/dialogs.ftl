@@ -1,0 +1,35 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Delete playlist?
+dialog-delete-playlist = Delete playlist
+dialog-name = Name
+dialog-my-playlist = My playlist
+dialog-private-desc = Private · only you can see it
+dialog-playlist-name = Playlist name
+dialog-description = Description
+dialog-optional-description = Add an optional description
+dialog-visibility = Visibility
+dialog-private = Private
+dialog-unlisted = Unlisted
+dialog-public = Public
+dialog-visibility-prompt = Unchanged. Pick one to change who can see it.
+dialog-turn-off = Turn off
+dialog-stop-collaboration = Turn off collaboration?
+dialog-stop-collaboration-desc = Collaborators will be removed from the playlist. Songs they added stay.
+dialog-collaboration-allow = Collaborators can add songs.
+dialog-collaboration-allow-private = Collaborators can add songs. Makes this private playlist unlisted.
+dialog-new-collaborators = Allow new collaborators
+dialog-new-collaborators-desc = Turn off to stop new people joining with the link.
+dialog-copy-invite = Copy invite link
+dialog-invite-copied = Invite link copied. Whoever opens it can add songs.
+dialog-invite-instructions = Send the link to the people you want to add. They join from YouTube Music.
+dialog-collaborators = Collaborators
+dialog-no-collaborators = No one has joined yet.
+dialog-edit-playlist = Edit playlist
+dialog-picture = Picture
+dialog-change-picture = Change picture
+dialog-remove-picture = Remove
+dialog-add-duplicates-title = Already in the playlist
+dialog-add-anyway = Add anyway
+dialog-skip-duplicates = Skip duplicates
+lyrics-source-local-file = Local file

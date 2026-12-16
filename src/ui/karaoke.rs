@@ -1720,7 +1720,7 @@ const UNISON_DIM: f32 = 0.6;
 /// Unison's credit in its parts, each with its link: "Lyrics from Unison", linked to the
 /// song's page there, and who submitted them, linked to theirs. What every view of it shows.
 pub fn unison_parts(c: &UnisonCredit) -> Vec<(String, Option<String>)> {
-    let mut parts = vec![("Lyrics from Unison".to_owned(), Some(c.song_url()))];
+    let mut parts = vec![(tr!("player-lyrics-from-unison").to_owned(), Some(c.song_url()))];
     if let Some((name, key)) = &c.submitter {
         parts.push((" · ".to_owned(), None));
         parts.push((format!("submitted by {name}"), Some(UnisonCredit::submitter_url(key))));

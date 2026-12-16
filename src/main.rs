@@ -109,12 +109,13 @@ fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
         if flag == login::FLAG || flag == login::SPOTIFY_FLAG || flag == login::DISCORD_FLAG || flag == turnstile::FLAG {
-            // The parent hands its proxy setting down through the environment.
-            proxy::init(std::path::Path::new(""));
-            // And its language as the argument after the profile dir, so the child's
-            // own words come in the language picked in Settings.
+            // The parent hands its language as the argument after the profile dir, so
+            // the child's own words come in the language picked in Settings — set
+            // before the proxy's label can read one.
             let language = args.next().and_then(|arg| arg.into_string().ok());
             i18n::init(language.as_deref());
+            // And its proxy setting down through the environment.
+            proxy::init(std::path::Path::new(""));
         }
         // Children are separate processes: their warnings and panics land in their
         // own log, not the main one (which the parent holds open).

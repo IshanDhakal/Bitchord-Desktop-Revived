@@ -32,10 +32,10 @@ pub enum Setting {
 impl Setting {
     pub fn label(&self) -> &'static str {
         match self {
-            Setting::System if cfg!(windows) => "Use Windows settings",
-            Setting::System => "Use system settings",
-            Setting::Off => "No proxy",
-            Setting::Custom(_) => "Custom",
+            Setting::System if cfg!(windows) => tr!("settings-proxy-use-system"),
+            Setting::System => tr!("settings-proxy-use-system-system"),
+            Setting::Off => tr!("settings-proxy-off"),
+            Setting::Custom(_) => tr!("settings-custom"),
         }
     }
 
@@ -106,8 +106,8 @@ pub fn parse(s: &str) -> anyhow::Result<url::Url> {
     let full = if s.contains("://") { s.to_owned() } else { format!("http://{s}") };
     let u = url::Url::parse(&full).map_err(|_| anyhow::anyhow!("that isn't a proxy address, like http://127.0.0.1:8080"))?;
     anyhow::ensure!(matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h"), "use an http:// or socks5:// address");
-    anyhow::ensure!(u.host_str().is_some_and(|h| !h.is_empty()), "the address needs a host");
-    anyhow::ensure!(u.port_or_known_default().is_some(), "the address needs a port, like :8080");
+    anyhow::ensure!(u.host_str().is_some_and(|h| !h.is_empty()), tr!("settings-proxy-no-host"));
+    anyhow::ensure!(u.port_or_known_default().is_some(), tr!("settings-proxy-no-port"));
     Ok(u)
 }
 
@@ -504,11 +504,11 @@ fn plain(e: reqwest::Error, proxy: Option<&url::Url>) -> String {
     if chain.contains("10061") || chain.contains("refused") {
         format!("nothing is answering at {at}. Is the proxy running?")
     } else if e.is_timeout() || chain.contains("timed out") {
-        "the proxy didn't answer in time.".to_owned()
+        tr!("settings-proxy-timed-out").to_owned()
     } else if chain.contains("407") || chain.contains("authentication") || chain.contains("auth") {
-        "the proxy didn't accept the username or password.".to_owned()
+        tr!("settings-proxy-sign-in-refused").to_owned()
     } else if chain.contains("dns") || chain.contains("resolve") || chain.contains("11001") {
-        "couldn't find that proxy's address.".to_owned()
+        tr!("settings-proxy-not-found").to_owned()
     } else {
         e.to_string()
     }

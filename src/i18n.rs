@@ -10,6 +10,7 @@
 //! What YouTube Music sends (titles, names, its shelves) isn't the app's own, and stays
 //! as it comes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -115,6 +116,10 @@ pub fn init(picked: Option<&str>) {
     let lang = resolve(picked);
     log::info!("language: {lang}");
     let _ = ACTIVE.set(Active { lang, pseudo: std::env::var_os(PSEUDO).is_some() });
+    // Anything read before this said English; forget it, so it's looked up again.
+    if let Some(kept) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        kept.clear();
+    }
 }
 
 /// The language a start with `picked` shows (see [`init`]).
@@ -122,8 +127,12 @@ pub fn resolve(picked: Option<&str>) -> &'static str {
     choose(picked, &sys_locale::get_locales().collect::<Vec<_>>())
 }
 
+/// What a message read before [`init`] says: English, whatever language is about to be
+/// picked (the app's own words can be asked for before then — the proxy's label logs).
+static DEFAULT: Active = Active { lang: "en-US", pseudo: false };
+
 fn active() -> &'static Active {
-    ACTIVE.get_or_init(|| Active { lang: "en-US", pseudo: false })
+    ACTIVE.get().unwrap_or(&DEFAULT)
 }
 
 /// The language this run shows (one of [`LANGUAGES`]).
@@ -135,12 +144,6 @@ pub fn current() -> String {
 /// starts with a Latin name ("YouTube Premium …").
 pub fn rtl() -> bool {
     matches!(primary(), "ar" | "fa" | "he" | "ur" | "ps" | "sd" | "ug" | "ckb" | "dv" | "yi")
-}
-
-/// `n`, written with a decimal point ("1.5", "1.2M"), with this run's language's decimal
-/// mark: "1,5" in German. Fluent prints numbers with a point whatever the language.
-pub fn decimal(n: &str) -> String {
-    decimal_in(primary(), n)
 }
 
 /// How `locale` shortens a large count: each unit's size and what's written after the
@@ -263,9 +266,24 @@ pub fn name(lang: &str) -> String {
         .map_or_else(|| lookup("en-US", "language-name", None), |name| name.trim().to_owned())
 }
 
+/// The same name in the lyrics picker and the player's translation tooltip.
+pub fn lyrics_name(code: &str) -> Cow<'_, str> {
+    LANGUAGES.iter().find(|lang| lang.lyrics == code)
+        .map_or(Cow::Borrowed(code), |lang| Cow::Owned(name(lang.locale)))
+}
+
+/// A content language's name, for the lyrics translation picker, in the interface
+/// language. The Song info pickers upstream names these for aren't this fork's; the
+/// codes are the ones the lyrics translation providers use.
+pub fn content_language_name(code: &str) -> String {
+    shown(lookup(active().lang, &format!("content-language-{code}"), None))
+}
+
+/// Messages already looked up this run (see [`text`]); [`init`] empties it.
+static KEPT: Mutex<Option<HashMap<&'static str, &'static str>>> = Mutex::new(None);
+
 /// The message `id`. Each is looked up once a run and kept, so it's cheap every frame.
 pub fn text(id: &'static str) -> &'static str {
-    static KEPT: Mutex<Option<HashMap<&'static str, &'static str>>> = Mutex::new(None);
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     let kept = kept.get_or_insert_with(HashMap::new);
     if let Some(t) = kept.get(id) {
@@ -333,11 +351,34 @@ mod tests {
                         let id = &rest[..rest.find('"').unwrap()];
                         out.push((id.to_owned(), p.display().to_string()));
                     }
+                    // The messages PlaylistChanged carries by id (backend.rs), shown
+                    // through `text` rather than the macro: they're the quoted ids on
+                    // the `message:` field's lines (an if/else names two), so the walk
+                    // has to read those too. Other `message:` fields (connect.rs's
+                    // pairing answers) hold sentences, not ids.
+                    for line in src.lines().filter(|l| l.contains("message:")) {
+                        let mut rest = line;
+                        while let Some(at) = rest.find('"') {
+                            let tail = &rest[at + 1..];
+                            let Some(end) = tail.find('"') else { break };
+                            let id = &tail[..end];
+                            // a quoted word right before a `:` is a JSON key, not a message id
+                            let json_key = tail[end + 1..].starts_with(':');
+                            if !json_key
+                                && id.len() > 3 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                            {
+                                out.push((id.to_owned(), p.display().to_string()));
+                            }
+                            rest = &tail[end + 1..];
+                        }
+                    }
                 }
             }
         }
         let mut out = Vec::new();
         walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut out);
+        // The lyrics translation picker constructs its names from the codes it offers.
+        out.extend(crate::ui::lyric_prefs::LANGUAGES.iter().map(|(code, _)| (format!("content-language-{}", code.to_ascii_lowercase()), "src/ui/lyric_prefs.rs".to_owned())));
         out
     }
 
@@ -411,6 +452,7 @@ mod tests {
             let label = bundle.format_pattern(pattern, None, &mut Vec::new()).into_owned();
             assert!(!label.is_empty(), "{lang} has an empty picker label");
             assert_eq!(name(lang), label);
+            assert_eq!(lyrics_name(language.lyrics), label);
             assert!(names.insert(label), "{lang} has a duplicate picker label");
             assert_eq!(choose(Some(lang), &[]), lang);
         }
@@ -433,6 +475,30 @@ mod tests {
         assert_eq!(choose(None, &sys(&["zh_HK.UTF-8"])), "zh-TW");
         assert_eq!(choose(None, &sys(&["zh-Hans-SG"])), "zh-CN");
         assert_eq!(choose(Some("zh-CN"), &sys(&["zh-TW"])), "zh-CN");
+    }
+
+    #[test]
+    fn variables_and_plurals_fill_in() {
+        // The fork's own "Removed from Liked Music" toast has no number; status-plays
+        // carries the same variable-and-plural shapes.
+        for (count, expected) in [
+            (1, "1 odtworzenie"),
+            (2, "2 odtworzenia"),
+        ] {
+            let args = FluentArgs::from_iter([("count", arg(count)), ("shown", arg(count.to_string()))]);
+            assert_eq!(lookup("pl-PL", "status-plays", Some(&args)), expected);
+        }
+    }
+
+    /// The plural follows the count, not its short form, which Fluent can't read as a number.
+    #[test]
+    fn a_short_count_still_picks_its_plural() {
+        for (count, shown, expected) in [(1_u64, "1", "1 Wiedergabe"), (5, "5", "5 Wiedergaben"), (1_500, "1,5K", "1,5K Wiedergaben")] {
+            let args = FluentArgs::from_iter([("count", arg(count)), ("shown", arg(shown))]);
+            assert_eq!(lookup("de-DE", "status-plays", Some(&args)), expected);
+        }
+        let args = FluentArgs::from_iter([("count", arg(1_u64)), ("shown", arg("1"))]);
+        assert_eq!(lookup("en-US", "status-subscribers", Some(&args)), "1 subscriber");
     }
 
     #[test]

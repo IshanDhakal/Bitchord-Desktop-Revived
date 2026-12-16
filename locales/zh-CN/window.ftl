@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = 关闭
+ui-none = 无
+ui-normal = 正常
+ui-quiet = 安静
+ui-mode-light = 光
+ui-mode-dark = 黑暗
+ui-system = 系统
+ui-automatic = 自动
+window-system-titlebar = 系统的
+window-minimize = 最小化
+window-maximize = 最大化
+window-restore = 恢复
+window-quit = 退出
+window-update-available = 可用更新
+window-release-notes-github = GitHub 的完整发行说明
+window-current-version = 您正在运行的版本。
+window-loading-notes = 正在加载发行说明...
+window-later = 稍后
+window-what-changed = 变化如下。
+window-dismiss = 驳回
+window-all-notes = 查看所有注释
+window-got-it = 明白了
+window-package-download = 下载新的 .deb 并打开它以覆盖此版本。
+window-package-appimage = 下载新的 AppImage，用它替换这一个。
+widget-pin-playlist = 固定播放列表
+widget-unpin-playlist = 取消固定播放列表
+widget-show-in-folder = 在文件夹中显示
+palette-pages = 页数
+palette-actions = 行动
+palette-title = 命令面板
+palette-search = 搜索页面、设置、播放列表和操作

@@ -70,11 +70,11 @@ enum Group {
 impl Group {
     fn label(self) -> &'static str {
         match self {
-            Self::Pages => "Pages",
-            Self::Settings => "Settings",
-            Self::Playlists => "Playlists",
-            Self::Actions => "Actions",
-            Self::Search => "Search",
+            Self::Pages => tr!("palette-pages"),
+            Self::Settings => tr!("settings-title"),
+            Self::Playlists => tr!("nav-playlists"),
+            Self::Actions => tr!("palette-actions"),
+            Self::Search => tr!("settings-search"),
         }
     }
 }
@@ -92,14 +92,14 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-const SECTIONS: [(&str, SettingsTab); 39] = {
+fn sections() -> [(&'static str, SettingsTab); 39] {
     use SettingsTab::*;
     [
-        ("Playback", Playback),
+        (tr!("settings-playback"), Playback),
         ("Audio output", Playback),
         ("Playback speed", Playback),
-        ("Equalizer", Playback),
-        ("Song ratings", Playback),
+        (tr!("settings-equalizer"), Playback),
+        (tr!("settings-song-ratings"), Playback),
         ("Transition", Playback),
         ("Pause, play, forward and backward transitions", Playback),
         ("Music sources", Sources),
@@ -109,33 +109,33 @@ const SECTIONS: [(&str, SettingsTab); 39] = {
         ("Bitchord addons", Sources),
         ("Monochrome servers", Sources),
         ("Lyrics", Lyrics),
-        ("Appearance", Appearance),
+        (tr!("settings-appearance"), Appearance),
         ("Artist pages", Appearance),
-        ("Mini player", Mini),
-        ("Account", Account),
-        ("Connections", Connections),
-        ("Import", Account),
+        (tr!("settings-mini-player"), Mini),
+        (tr!("settings-account"), Account),
+        (tr!("settings-connections"), Connections),
+        (tr!("transfer-import"), Account),
         ("Discord", Discord),
         ("Discord connection", Discord),
-        ("Discord status", Discord),
-        ("Discord card", Discord),
+        (tr!("discord-status"), Discord),
+        (tr!("discord-card"), Discord),
         ("Discord large image", Discord),
         ("Discord small image", Discord),
         ("Discord timestamps", Discord),
-        ("Discord buttons", Discord),
+        (tr!("discord-buttons"), Discord),
         ("Discord advanced", Discord),
-        ("General", General),
+        (tr!("settings-general"), General),
         ("Community", General),
-        ("Window", General),
-        ("Downloads", Downloads),
-        ("Keyboard shortcuts", Shortcuts),
-        ("Advanced", Advanced),
-        ("Network", Advanced),
-        ("Storage", Advanced),
-        ("Updates", About),
-        ("About", About),
+        (tr!("settings-window"), General),
+        (tr!("settings-downloads"), Downloads),
+        (tr!("settings-keyboard-shortcuts"), Shortcuts),
+        (tr!("settings-advanced"), Advanced),
+        (tr!("settings-network"), Advanced),
+        (tr!("settings-storage"), Advanced),
+        (tr!("settings-updates"), About),
+        (tr!("settings-about"), About),
     ]
-};
+}
 
 /// Open the command palette directly (e.g. from the macOS menu bar).
 #[cfg(target_os = "macos")]
@@ -184,19 +184,19 @@ fn entries(app: &App) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut add = |group, cmd, label: &str, detail, glyph| out.push(Entry { cmd, group, label: label.to_owned(), detail, glyph, cover: Vec::new() });
     // The sidebar's own pages, as it lists them.
-    add(Group::Pages, Command::Go(Page::Home), "Home", "", icon::HOUSE);
+    add(Group::Pages, Command::Go(Page::Home), tr!("settings-home"), "", icon::HOUSE);
     add(Group::Pages, Command::Go(Page::New), "New", "", icon::COMPASS);
-    add(Group::Pages, Command::Go(Page::Library(LibTab::Playlists)), "Library", "", icon::LIBRARY);
-    add(Group::Pages, Command::Go(Page::Downloads), "Downloads", "", icon::DOWNLOAD);
-    add(Group::Pages, Command::Go(Page::Jam), "Listen together", "", icon::USERS);
+    add(Group::Pages, Command::Go(Page::Library(LibTab::Playlists)), tr!("nav-library"), "", icon::LIBRARY);
+    add(Group::Pages, Command::Go(Page::Downloads), tr!("settings-downloads"), "", icon::DOWNLOAD);
+    add(Group::Pages, Command::Go(Page::Jam), tr!("nav-listen-together"), "", icon::USERS);
     add(Group::Pages, Command::Go(Page::Connect), "Connect (LAN Remote)", "", icon::LINK);
-    add(Group::Pages, Command::Go(Page::Transfer), "Transfer from Spotify", "", icon::UPLOAD);
-    add(Group::Pages, Command::Go(Page::Settings), "Settings", "", icon::SETTINGS);
+    add(Group::Pages, Command::Go(Page::Transfer), tr!("transfer-title"), "", icon::UPLOAD);
+    add(Group::Pages, Command::Go(Page::Settings), tr!("settings-title"), "", icon::SETTINGS);
     let song = app.current().is_some();
     if song {
-        add(Group::Pages, Command::NowPlaying, "Now playing", "", icon::MUSIC);
+        add(Group::Pages, Command::NowPlaying, tr!("ui-now-playing"), "", icon::MUSIC);
     }
-    for (name, tab) in SECTIONS {
+    for (name, tab) in sections() {
         if name == "Audio output" && !cfg!(windows) {
             continue;
         }
@@ -211,35 +211,35 @@ fn entries(app: &App) -> Vec<Entry> {
     let act = |a| Command::Act(a);
     if song {
         let playing = app.playing();
-        add(Group::Actions, act(Act::TogglePlay), if playing { "Pause" } else { "Play" }, "Space", if playing { icon::PAUSE } else { icon::PLAY });
-        add(Group::Actions, act(Act::Next), "Next song", "Ctrl + →", icon::SKIP_FORWARD);
-        add(Group::Actions, act(Act::Prev), "Previous song", "Ctrl + ←", icon::SKIP_BACK);
+        add(Group::Actions, act(Act::TogglePlay), if playing { tr!("ui-pause") } else { tr!("ui-play") }, tr!("settings-space"), if playing { icon::PAUSE } else { icon::PLAY });
+        add(Group::Actions, act(Act::Next), tr!("player-next-song"), "Ctrl + →", icon::SKIP_FORWARD);
+        add(Group::Actions, act(Act::Prev), tr!("player-previous-song"), "Ctrl + ←", icon::SKIP_BACK);
         add(Group::Actions, act(Act::Shuffle), "Shuffle up next", "", icon::SHUFFLE);
         if let Some(t) = app.current() {
             add(Group::Actions, act(Act::Like), if app.liked.contains(&t.id) { "Remove like" } else { "Like this song" }, "", icon::HEART);
         }
-        add(Group::Actions, act(Act::Lyrics), "Lyrics and now playing", "L", icon::MIC_VOCAL);
-        let (label, glyph) = if app.fullscreen { ("Leave full screen", icon::SHRINK) } else { ("Full screen", icon::EXPAND) };
+        add(Group::Actions, act(Act::Lyrics), tr!("settings-lyrics-and-now-playing"), "L", icon::MIC_VOCAL);
+        let (label, glyph) = if app.fullscreen { ("Leave full screen", icon::SHRINK) } else { (tr!("player-full-screen"), icon::EXPAND) };
         add(Group::Actions, act(Act::FullScreen), label, "F", glyph);
     }
     // What it turns repeat to.
     let (label, glyph) = match app.queue.repeat {
-        Repeat::Off => ("Repeat all", icon::REPEAT),
-        Repeat::All => ("Repeat this song", icon::REPEAT_1),
-        Repeat::One => ("Repeat off", icon::REPEAT),
+        Repeat::Off => (tr!("player-repeat-all"), icon::REPEAT),
+        Repeat::All => (tr!("player-repeat-one"), icon::REPEAT_1),
+        Repeat::One => (tr!("player-repeat-off"), icon::REPEAT),
     };
     add(Group::Actions, act(Act::Repeat), label, "", glyph);
-    add(Group::Actions, act(Act::Queue), if app.queue_shown() { "Hide queue" } else { "Show queue" }, "", icon::LIST_MUSIC);
-    add(Group::Actions, act(Act::Mini), "Mini player", "Ctrl + M", icon::PICTURE_IN_PICTURE);
+    add(Group::Actions, act(Act::Queue), if app.queue_shown() { tr!("player-hide-queue") } else { tr!("player-show-queue") }, "", icon::LIST_MUSIC);
+    add(Group::Actions, act(Act::Mini), tr!("settings-mini-player"), "Ctrl + M", icon::PICTURE_IN_PICTURE);
     let jam = match (app.jam.active(), app.jam.is_host()) {
-        (false, _) => "Start a jam",
-        (true, true) => "End the jam",
-        (true, false) => "Leave the jam",
+        (false, _) => tr!("jam-start"),
+        (true, true) => tr!("jam-end"),
+        (true, false) => tr!("jam-leave"),
     };
     add(Group::Actions, act(Act::Jam), jam, "", icon::USERS);
-    add(Group::Actions, act(Act::Recognize), "Recognize song", "Experimental", icon::HEADPHONES);
+    add(Group::Actions, act(Act::Recognize), tr!("recognize-song"), tr!("recognize-experimental"), icon::HEADPHONES);
     if app.logged_in {
-        add(Group::Actions, act(Act::NewPlaylist), "New playlist", "", icon::LIST_PLUS);
+        add(Group::Actions, act(Act::NewPlaylist), tr!("ui-new-playlist"), "", icon::LIST_PLUS);
     }
     // The playlists' covers, as in the sidebar.
     for (e, c) in out.iter_mut().filter(|e| e.group == Group::Playlists).zip(lists) {
@@ -331,7 +331,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
         let edit = ui.put(
             inner,
             egui::TextEdit::singleline(&mut p.query)
-                .hint_text(RichText::new("Search pages, settings, playlists and actions").color(theme::text_faint()))
+                .hint_text(RichText::new(tr!("palette-search")).color(theme::text_faint()))
                 .font(theme::regular(16.0))
                 .frame(egui::Frame::NONE)
                 .align(Align2::LEFT_CENTER)
@@ -402,7 +402,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     // Screen readers hear the row picked with the arrows, while the text box keeps the focus.
     let (edit, chosen, run) = modal.inner;
     ctx.accesskit_node_builder(edit, |node| {
-        node.set_label("Command palette");
+        node.set_label(tr!("palette-title"));
         if let Some(row) = chosen {
             node.set_active_descendant(row.accesskit_id());
         }
@@ -533,19 +533,35 @@ mod tests {
     fn sections_are_in_settings() {
         // A renamed section would else turn into a plain search for its old name.
         let code = [include_str!("pages.rs"), include_str!("keybinds.rs"), include_str!("presence.rs"), include_str!("storage.rs"), include_str!("transfer.rs"), include_str!("transition.rs")].concat();
+        // The English message of every id the drawn pages ask for, so a section that
+        // reads the picked language is still found by what it says in English.
+        let mut messages = std::collections::HashMap::new();
+        for file in std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales/en-US")).unwrap().flatten() {
+            for line in std::fs::read_to_string(file.path()).unwrap().lines() {
+                if let Some((id, text)) = line.split_once(" =") {
+                    messages.insert(id.trim().to_owned(), text.trim().to_owned());
+                }
+            }
+        }
         // Every tab is listed as itself, so running it opens the tab.
         for tab in SettingsTab::ALL {
-            assert!(SECTIONS.iter().any(|&(name, t)| t == tab && name == tab.label()), "{:?} isn't listed as its own tab", tab.label());
+            assert!(sections().iter().any(|&(name, t)| t == tab && name == tab.label()), "{:?} isn't listed as its own tab", tab.label());
         }
-        for (name, tab) in SECTIONS.into_iter().filter(|(name, tab)| *name != tab.label()) {
-            // A section is drawn as a page's own heading call — `(ui, "Name")` — but a row
+        for (name, tab) in sections().into_iter().filter(|(name, tab)| *name != tab.label()) {
+            // A section is drawn as a page's own heading call — `ui, "Name"` — or as the
+            // message it reads in the picked language (a tr call with the id) — but a row
             // inside one is too (`setting_row(ui, …)`); the row passes a plain contains
             // check while naming no section, so it doesn't count here. The prefix goes
             // without its paren: match_indices hands back the `(`'s own position, so the
             // text before it ends at the row helper's name.
             let drawn = code
                 .match_indices(&format!("(ui, \"{name}\""))
-                .any(|(at, _)| !code[..at].ends_with("setting_row"));
+                .any(|(at, _)| !code[..at].ends_with("setting_row"))
+                || code.match_indices("(ui, tr!(\"").any(|(at, _)| {
+                    let rest = &code[at + 10..];
+                    let id = &rest[..rest.find('"').unwrap()];
+                    messages.get(id).is_some_and(|m| m == name) && !code[..at].ends_with("setting_row")
+                });
             assert!(drawn, "no section titled {name:?} in {:?}", tab.label());
         }
     }
@@ -569,29 +585,29 @@ mod tests {
     fn word_starts_and_runs_count_more() {
         assert!(fuzzy_score("pl", "Playlists") > fuzzy_score("pl", "Apple"), "a word's start over its middle");
         assert!(fuzzy_score("mu", "Music") > fuzzy_score("mu", "Mini player menu"), "together over apart");
-        assert!(fuzzy_score("lib", "Library") > fuzzy_score("lib", "Public library"), "the start of it all over a later word");
+        assert!(fuzzy_score("lib", tr!("nav-library")) > fuzzy_score("lib", "Public library"), "the start of it all over a later word");
         // From the best place, not the first one the letter is at.
         assert_eq!(fuzzy_score("pla", "Apple Playlist"), fuzzy_score("pla", "x Playlist"));
     }
 
     #[test]
     fn groups_go_by_their_best_match() {
-        let list = vec![entry(Group::Pages, "Library › Liked songs"), entry(Group::Settings, "Lyrics"), entry(Group::Actions, "Like this song"), entry(Group::Pages, "Home")];
+        let list = vec![entry(Group::Pages, "Library › Liked songs"), entry(Group::Settings, "Lyrics"), entry(Group::Actions, "Like this song"), entry(Group::Pages, tr!("settings-home"))];
         assert_eq!(labels(&rank(list, "like", &[])), ["Like this song", "Library › Liked songs"]);
     }
 
     #[test]
     fn ties_keep_the_listed_order() {
-        let list = vec![entry(Group::Pages, "Home"), entry(Group::Pages, "Explore"), entry(Group::Actions, "Play"), entry(Group::Pages, "Settings")];
+        let list = vec![entry(Group::Pages, tr!("settings-home")), entry(Group::Pages, tr!("nav-explore")), entry(Group::Actions, tr!("ui-play")), entry(Group::Pages, tr!("settings-title"))];
         assert_eq!(labels(&rank(list, "", &[])), ["Home", "Explore", "Settings", "Play"]);
     }
 
     #[test]
     fn recent_ones_rank_higher() {
-        let list = || vec![entry(Group::Pages, "Home"), entry(Group::Pages, "Explore"), entry(Group::Actions, "Play"), entry(Group::Actions, "Pause")];
-        let recent = [Command::Search("Pause".into()), Command::Search("Explore".into())];
+        let list = || vec![entry(Group::Pages, tr!("settings-home")), entry(Group::Pages, tr!("nav-explore")), entry(Group::Actions, tr!("ui-play")), entry(Group::Actions, tr!("ui-pause"))];
+        let recent = [Command::Search(tr!("ui-pause").into()), Command::Search(tr!("nav-explore").into())];
         assert_eq!(labels(&rank(list(), "", &recent)), ["Pause", "Play", "Explore", "Home"]);
         // A better match still beats one run lately.
-        assert_eq!(labels(&rank(list(), "pla", &recent))[0], "Play");
+        assert_eq!(labels(&rank(list(), "pla", &recent))[0], tr!("ui-play"));
     }
 }
