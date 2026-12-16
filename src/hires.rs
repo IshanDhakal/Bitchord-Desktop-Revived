@@ -259,6 +259,11 @@ struct Manifest {
     name: Option<String>,
     defaults: Vec<(String, String)>,
     quality: String,
+    /// The setting that picks a Dolby Atmos codec, and this client's choice
+    /// from its options: `defaults` carries the setting's own value instead
+    /// (`off`, say, which keeps the stereo mix), so an Atmos request swaps
+    /// this one in.
+    atmos_codec: Option<(String, String)>,
     /// The addon asks for BitChord's Android-only authentication
     /// (`"bitchordAuth": true`), which a desktop client can't provide.
     auth: bool,
@@ -437,7 +442,7 @@ impl Client {
     async fn manifest(&self, http: &reqwest::Client) -> anyhow::Result<Manifest> {
         let mut slot = self.manifest.lock().await;
         if let Some(m) = slot.as_ref() {
-            return Ok(Manifest { name: m.name.clone(), defaults: m.defaults.clone(), quality: m.quality.clone(), auth: m.auth });
+            return Ok(Manifest { name: m.name.clone(), defaults: m.defaults.clone(), quality: m.quality.clone(), atmos_codec: m.atmos_codec.clone(), auth: m.auth });
         }
         let url = self.endpoint(&["manifest.json"], &[])?;
         let json = get_json(http, &url, REQUEST_TIMEOUT, &self.quiet_until).await?;
@@ -446,9 +451,9 @@ impl Client {
         let resources: Vec<&str> = json.get("resources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         anyhow::ensure!(resources.is_empty() || resources.iter().any(|r| r.eq_ignore_ascii_case("search")), "the addon doesn't offer search");
         let name = json.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let (defaults, quality) = settings(json.get("settings"));
-        let manifest = Manifest { name, defaults, quality, auth: manifest_auth(&json) };
-        *slot = Some(Manifest { name: manifest.name.clone(), defaults: manifest.defaults.clone(), quality: manifest.quality.clone(), auth: manifest.auth });
+        let (defaults, quality, atmos_codec) = settings(json.get("settings"));
+        let manifest = Manifest { name, defaults, quality, atmos_codec, auth: manifest_auth(&json) };
+        *slot = Some(Manifest { name: manifest.name.clone(), defaults: manifest.defaults.clone(), quality: manifest.quality.clone(), atmos_codec: manifest.atmos_codec.clone(), auth: manifest.auth });
         Ok(manifest)
     }
 
@@ -460,7 +465,7 @@ impl Client {
         let mut params = manifest.defaults.clone();
         params.push(("quality".to_owned(), manifest.quality.clone()));
         if atmos {
-            params.push(("atmos".to_owned(), "auto".to_owned()));
+            ask_atmos(&mut params, manifest);
         }
         params.push(("q".to_owned(), query.to_owned()));
         let url = self.endpoint(&["search"], &params)?;
@@ -629,7 +634,7 @@ impl Client {
         let mut params = manifest.defaults.clone();
         params.push(("quality".to_owned(), manifest.quality.clone()));
         if atmos {
-            params.push(("atmos".to_owned(), "auto".to_owned()));
+            ask_atmos(&mut params, manifest);
         }
         let url = self.endpoint(&["stream", &candidate.id], &params)?;
         match get_json(http, &url, STREAM_TIMEOUT, &self.quiet_until).await {
@@ -906,10 +911,11 @@ fn manifest_auth(json: &Value) -> bool {
     }
 }
 
-fn settings(value: Option<&Value>) -> (Vec<(String, String)>, String) {
+fn settings(value: Option<&Value>) -> (Vec<(String, String)>, String, Option<(String, String)>) {
     let mut defaults = Vec::new();
     let mut quality = TIER.to_owned();
-    let Some(list) = value.and_then(Value::as_array) else { return (defaults, quality) };
+    let mut atmos_codec = None;
+    let Some(list) = value.and_then(Value::as_array) else { return (defaults, quality, atmos_codec) };
     for entry in list {
         let Some(key) = entry.get("key").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()) else { continue };
         let Some(default) = entry.get("default").and_then(query_value) else { continue };
@@ -917,10 +923,11 @@ fn settings(value: Option<&Value>) -> (Vec<(String, String)>, String) {
             let options: Vec<String> = entry.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(|o| o.get("value").and_then(query_value)).collect()).unwrap_or_default();
             quality = match_tier(&options, Some(&default));
         } else {
+            atmos_codec = atmos_codec.or_else(|| joc_option(key, entry));
             defaults.push((key.to_owned(), default));
         }
     }
-    (defaults, quality)
+    (defaults, quality, atmos_codec)
 }
 
 fn query_value(v: &Value) -> Option<String> {
@@ -960,6 +967,36 @@ fn match_tier(options: &[String], default: Option<&str>) -> String {
 /// to the sources after the addon.
 fn lossless_tier(value: &str) -> bool {
     ["lossless", "flac", "hifi", "hi-res", "hi_res", "hires", "master", "24bit", "24-bit"].iter().any(|w| value.to_ascii_lowercase().contains(w))
+}
+
+/// The E-AC-3 JOC option of a setting that picks a Dolby Atmos codec, held for
+/// the Atmos preference's requests: JOC is the Atmos rendition this client's
+/// DASH decoder plays. AC-4's binaural mixes are left alone — they are for the
+/// apps that decode them — and a setting that names no codec (an `off`-only
+/// stub, serein's) holds none.
+fn joc_option(key: &str, entry: &Value) -> Option<(String, String)> {
+    if !key.to_ascii_lowercase().contains("atmos") {
+        return None;
+    }
+    let options: Vec<String> = entry.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(|o| o.get("value").and_then(query_value)).collect()).unwrap_or_default();
+    let joc = options.iter().find(|o| {
+        let value = o.to_ascii_lowercase();
+        ["eac3", "e-ac-3", "ec-3", "ec3", "joc"].iter().any(|w| value.contains(w))
+    })?;
+    Some((key.to_owned(), joc.clone()))
+}
+
+/// The Atmos ask of a request: `atmos=auto`, and the held codec choice of an
+/// Atmos setting in place of the default its `defaults` entry sends. The
+/// default can keep the stereo mix — `off`, unified's own words — and the
+/// preference's request is for a mix, so the codec this client can decode
+/// takes its place.
+fn ask_atmos(params: &mut Vec<(String, String)>, manifest: &Manifest) {
+    if let Some((key, codec)) = &manifest.atmos_codec {
+        params.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+        params.push((key.clone(), codec.clone()));
+    }
+    params.push(("atmos".to_owned(), "auto".to_owned()));
 }
 
 fn candidate(v: &Value) -> Option<Candidate> {
@@ -2082,7 +2119,7 @@ mod tests {
                 {"value": "HIGH"}]},
             {"key": "atmos", "type": "select", "options": [{"value": "off"}]}
         ]);
-        let (defaults, quality) = settings(Some(&manifest));
+        let (defaults, quality, _) = settings(Some(&manifest));
         assert_eq!(quality, "AUTO_LOSSLESS");
         assert!(defaults.is_empty());
     }
@@ -2094,7 +2131,7 @@ mod tests {
         let manifest = serde_json::json!([
             {"key": "quality", "default": "HIGH", "options": [{"value": "LOSSLESS"}, {"value": "HIGH"}]}
         ]);
-        let (_, quality) = settings(Some(&manifest));
+        let (_, quality, _) = settings(Some(&manifest));
         assert_eq!(quality, "LOSSLESS");
     }
 
@@ -2103,7 +2140,7 @@ mod tests {
         let manifest = serde_json::json!([
             {"key": "quality", "default": "HQ", "options": [{"value": "HQ"}, {"value": "FLAC"}]}
         ]);
-        let (_, quality) = settings(Some(&manifest));
+        let (_, quality, _) = settings(Some(&manifest));
         assert_eq!(quality, "FLAC");
     }
 
@@ -2112,6 +2149,55 @@ mod tests {
         assert_eq!(match_tier(&["LOSSLESS".to_owned(), "HIGH".to_owned()], Some("AUTO_LOSSLESS")), "LOSSLESS");
         assert_eq!(match_tier(&[], Some("AUTO_LOSSLESS")), "LOSSLESS");
         assert_eq!(match_tier(&["HIGH".to_owned()], None), "HIGH");
+    }
+
+    /// Unified's own Atmos codec setting, verbatim from its manifest: the
+    /// decodable choice is held for the Atmos preference's requests, while
+    /// `defaults` still carries the addon's configured `off` for the requests
+    /// that don't ask for a mix. A setting that names no codec holds nothing —
+    /// serein's `off`-only stub, with or without a default of its own.
+    #[test]
+    fn an_atmos_codec_setting_holds_the_decodable_choice() {
+        let manifest = serde_json::json!([
+            {"key": "atmos_codec", "type": "select", "label": "Dolby Atmos", "default": "off",
+             "options": [
+                {"value": "off", "label": "Off (stereo)"},
+                {"value": "eac3_joc", "label": "E-AC-3 JOC (speakers/TV)"},
+                {"value": "ac4", "label": "AC-4 (headphones/binaural)"}]}
+        ]);
+        let (defaults, quality, atmos_codec) = settings(Some(&manifest));
+        assert_eq!(quality, "LOSSLESS");
+        assert_eq!(defaults, vec![("atmos_codec".to_owned(), "off".to_owned())]);
+        assert_eq!(atmos_codec, Some(("atmos_codec".to_owned(), "eac3_joc".to_owned())));
+
+        let stub = serde_json::json!([
+            {"key": "atmos", "type": "select", "label": "Dolby Atmos", "default": "off", "options": [{"value": "off", "label": "Off"}]}
+        ]);
+        assert_eq!(settings(Some(&stub)).2, None);
+    }
+
+    /// The Atmos ask swaps the codec setting's `off` default for the choice it
+    /// held and asks for a mix; an addon that names no codec is asked plainly,
+    /// the way it always was.
+    #[test]
+    fn an_atmos_request_swaps_the_codec_default_for_the_decodable_choice() {
+        let manifest = Manifest {
+            name: None,
+            defaults: vec![("atmos_codec".to_owned(), "off".to_owned())],
+            quality: TIER.to_owned(),
+            atmos_codec: Some(("atmos_codec".to_owned(), "eac3_joc".to_owned())),
+            auth: false,
+        };
+        let mut params = manifest.defaults.clone();
+        ask_atmos(&mut params, &manifest);
+        assert!(params.contains(&("atmos".to_owned(), "auto".to_owned())));
+        assert!(params.contains(&("atmos_codec".to_owned(), "eac3_joc".to_owned())));
+        assert!(!params.contains(&("atmos_codec".to_owned(), "off".to_owned())));
+
+        let plain = Manifest { name: None, defaults: Vec::new(), quality: TIER.to_owned(), atmos_codec: None, auth: false };
+        let mut params = plain.defaults.clone();
+        ask_atmos(&mut params, &plain);
+        assert_eq!(params, vec![("atmos".to_owned(), "auto".to_owned())]);
     }
 
     #[test]
