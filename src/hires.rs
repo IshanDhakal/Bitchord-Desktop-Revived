@@ -915,7 +915,7 @@ fn settings(value: Option<&Value>) -> (Vec<(String, String)>, String) {
         let Some(default) = entry.get("default").and_then(query_value) else { continue };
         if key.eq_ignore_ascii_case("quality") {
             let options: Vec<String> = entry.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(|o| o.get("value").and_then(query_value)).collect()).unwrap_or_default();
-            quality = match_tier(&options);
+            quality = match_tier(&options, Some(&default));
         } else {
             defaults.push((key.to_owned(), default));
         }
@@ -932,8 +932,18 @@ fn query_value(v: &Value) -> Option<String> {
     }
 }
 
-/// The option that best answers a lossless request.
-fn match_tier(options: &[String]) -> String {
+/// The option that best answers a lossless request. The addon's own default
+/// leads when it names a tier of the lossless family the options still hold:
+/// an addon configured to answer its best copy by default (`AUTO_LOSSLESS`,
+/// "Best Available · Auto", or a `HI_RES_LOSSLESS` ceiling) serves hi-res
+/// under it, while the plain rung asked for by name would cap every request
+/// at CD quality — 16-bit from an account that reaches 24-bit. Without such a
+/// default the ladder's own rung is asked for by name, and an option that
+/// sounds lossless stands in when the exact name is absent.
+fn match_tier(options: &[String], default: Option<&str>) -> String {
+    if let Some(default) = default.filter(|d| lossless_tier(d) && options.iter().any(|o| o.eq_ignore_ascii_case(d))) {
+        return default.to_owned();
+    }
     if options.is_empty() {
         return TIER.to_owned();
     }
@@ -942,6 +952,14 @@ fn match_tier(options: &[String]) -> String {
     }
     const WORDS: [&str; 7] = ["lossless", "flac", "hifi", "hi-res", "hires", "max", "best"];
     options.iter().find(|o| WORDS.iter().any(|w| o.to_ascii_lowercase().contains(w))).cloned().unwrap_or_else(|| options[0].clone())
+}
+
+/// Whether a quality setting's value names a tier of the lossless family or
+/// finer. `max` and `best` are left out: without a lossless word they can
+/// name an addon's finest lossy rung, and asking for that would hand playback
+/// to the sources after the addon.
+fn lossless_tier(value: &str) -> bool {
+    ["lossless", "flac", "hifi", "hi-res", "hi_res", "hires", "master", "24bit", "24-bit"].iter().any(|w| value.to_ascii_lowercase().contains(w))
 }
 
 fn candidate(v: &Value) -> Option<Candidate> {
@@ -2046,6 +2064,54 @@ mod tests {
         let mut search = base_url_with(&base, &["search"]).unwrap();
         search.query_pairs_mut().append_pair("quality", "LOSSLESS").append_pair("q", "test");
         assert_eq!(search.as_str(), "https://addon.example/abc/quality/search?sources=tidal&quality=LOSSLESS&q=test");
+    }
+
+    /// An addon whose quality setting defaults to its best tier — serein's
+    /// `AUTO_LOSSLESS`, "Best Available · Auto" — is asked for that default,
+    /// not for the plain rung its options also hold. The default is the tier
+    /// the addon is configured to serve; the plain rung would cap every
+    /// request at 16-bit from an account that reaches 24-bit.
+    #[test]
+    fn tier_prefers_the_addons_lossless_default() {
+        let manifest = serde_json::json!([
+            {"key": "quality", "type": "select", "default": "AUTO_LOSSLESS", "options": [
+                {"value": "AUTO_LOSSLESS"},
+                {"value": "HI_RES_LOSSLESS"},
+                {"value": "DOLBY_ATMOS"},
+                {"value": "LOSSLESS"},
+                {"value": "HIGH"}]},
+            {"key": "atmos", "type": "select", "options": [{"value": "off"}]}
+        ]);
+        let (defaults, quality) = settings(Some(&manifest));
+        assert_eq!(quality, "AUTO_LOSSLESS");
+        assert!(defaults.is_empty());
+    }
+
+    /// A default the lossless chain can't play names no tier to ask for: the
+    /// plain rung is asked for by name instead.
+    #[test]
+    fn tier_stays_the_plain_rung_when_the_default_names_no_lossless_tier() {
+        let manifest = serde_json::json!([
+            {"key": "quality", "default": "HIGH", "options": [{"value": "LOSSLESS"}, {"value": "HIGH"}]}
+        ]);
+        let (_, quality) = settings(Some(&manifest));
+        assert_eq!(quality, "LOSSLESS");
+    }
+
+    #[test]
+    fn tier_stands_a_lossless_word_in_for_the_absent_rung() {
+        let manifest = serde_json::json!([
+            {"key": "quality", "default": "HQ", "options": [{"value": "HQ"}, {"value": "FLAC"}]}
+        ]);
+        let (_, quality) = settings(Some(&manifest));
+        assert_eq!(quality, "FLAC");
+    }
+
+    #[test]
+    fn tier_ignores_a_default_the_options_do_not_hold() {
+        assert_eq!(match_tier(&["LOSSLESS".to_owned(), "HIGH".to_owned()], Some("AUTO_LOSSLESS")), "LOSSLESS");
+        assert_eq!(match_tier(&[], Some("AUTO_LOSSLESS")), "LOSSLESS");
+        assert_eq!(match_tier(&["HIGH".to_owned()], None), "HIGH");
     }
 
     #[test]
