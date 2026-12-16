@@ -621,7 +621,8 @@ fn apply_state(h: &MenuHandle, s: &State) {
         h.sign_in_out.setTitle(ns_string!("Sign In\u{2026}"));
     }
 
-    h.play_pause.setTitle(if s.playing { &*NSString::from_str(tr!("ui-pause")) } else { ns_string!("Play") });
+    let pause_title = if s.playing { NSString::from_str(tr!("ui-pause")) } else { NSString::from_str("Play") };
+    h.play_pause.setTitle(&pause_title);
     set_symbol(&h.play_pause, if s.playing { "pause.fill" } else { "play.fill" });
     h.next.setEnabled(s.has_track);
     h.prev.setEnabled(s.has_track);
