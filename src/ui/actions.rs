@@ -88,7 +88,7 @@ impl App {
             // Kept already: at once. A playlist that isn't starts with its first page.
             Action::PlayCollection(Target::Album(id) | Target::Playlist(id), shuffle) if self.opened(&id).is_some() => self.play_opened(id, shuffle),
             Action::PlayCollection(target, shuffle) => {
-                self.toast("Starting playback…");
+                self.toast(tr!("status-starting-playback"));
                 self.drop_pending_play();
                 self.play_pending = Some((target.clone(), shuffle));
                 match target {
@@ -136,7 +136,7 @@ impl App {
                     return;
                 }
                 let start = self.queue.play_next(t);
-                self.toast("Playing next");
+                self.toast(tr!("status-playing-next"));
                 if start {
                     self.play_current();
                 } else {
@@ -149,7 +149,7 @@ impl App {
                     return;
                 }
                 let start = self.queue.enqueue(t);
-                self.toast("Added to queue");
+                self.toast(tr!("status-added-queue"));
                 if start {
                     self.play_current();
                 }
@@ -172,19 +172,19 @@ impl App {
                     return;
                 }
                 if let Some(saved) = self.queue.remove(i) {
-                    self.toast_undo("Removed from queue", Undo::Queue(saved));
+                    self.toast_undo(tr!("status-removed-queue"), Undo::Queue(saved));
                     self.prefetch_next();
                 }
             }
             Action::QueueClear => {
                 if let Some(saved) = self.queue.clear() {
-                    self.toast_undo("Queue cleared", Undo::Queue(saved));
+                    self.toast_undo(tr!("status-cleared-queue"), Undo::Queue(saved));
                 }
             }
             Action::Undo => self.undo(),
             Action::QueueInsert { gap, track } => {
                 self.queue.insert_at(gap, track);
-                self.toast("Added to queue");
+                self.toast(tr!("status-added-queue"));
                 self.prefetch_next();
             }
             Action::QueueMove { from, gap, id } => {
@@ -229,7 +229,7 @@ impl App {
                     return;
                 }
                 if !self.logged_in {
-                    self.toast("Sign in to like songs");
+                    self.toast(tr!("status-sign-in-like"));
                     return;
                 }
                 // Let the current write answer before sending another for the same song.
@@ -249,7 +249,7 @@ impl App {
             }
             Action::LikeMany(tracks, like) => {
                 if !self.logged_in {
-                    self.toast("Sign in to like songs");
+                    self.toast(tr!("status-sign-in-like"));
                     return;
                 }
                 if like {
@@ -270,7 +270,7 @@ impl App {
             }
             Action::Share(target) => {
                 self.share_pending = Some(share_url(&target));
-                self.toast("Link copied");
+                self.toast(tr!("status-link-copied"));
             }
             Action::Pin(id, on) => {
                 self.pinned.retain(|p| *p != id);
@@ -290,7 +290,7 @@ impl App {
             Action::CancelDownload(key) => self.backend.cancel_downloads(&key),
             Action::AddToPlaylist(tracks) => {
                 if self.logged_in { self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new() }); }
-                else { self.toast("Sign in to edit playlists"); }
+                else { self.toast(tr!("status-sign-in-edit")); }
             }
             Action::RemoveFromPlaylist(mut rows) => {
                 let Some(c) = self.current_collection().filter(|c| c.owned && !c.is_album) else { return };
@@ -314,7 +314,7 @@ impl App {
             }
             Action::NewPlaylist(tracks) => {
                 if self.logged_in { self.dialog = Some(Dialog::NewPlaylist { title: String::new(), tracks }); }
-                else { self.toast("Sign in to create playlists"); }
+                else { self.toast(tr!("status-sign-in-create")); }
             }
             Action::EditPlaylist => {
                 if let Some(c) = self.current_collection().filter(|c| !c.is_album) {
@@ -341,11 +341,11 @@ impl App {
             }
             Action::SaveCollection(id, save) => {
                 if self.logged_in { self.backend.request(Req::SaveCollection { id, save }); }
-                else { self.toast("Sign in to save to library"); }
+                else { self.toast(tr!("status-sign-in-save")); }
             }
             Action::Subscribe(on) => {
                 if !self.logged_in {
-                    self.toast("Sign in to subscribe");
+                    self.toast(tr!("status-sign-in-subscribe"));
                 } else if let Some(a) = self.artist.as_mut().filter(|a| a.subscribed != on)
                     && let Some(channel_id) = a.channel_id.clone()
                     // One at a time, and not queued: the pill is greyed out while one runs.
@@ -428,7 +428,7 @@ impl App {
             (Link::Song { list, .. }, _) => {
                 // A whole playlist takes a moment.
                 if list.is_some() {
-                    self.toast("Starting playback…");
+                    self.toast(tr!("status-starting-playback"));
                 }
                 self.drop_pending_play();
             }

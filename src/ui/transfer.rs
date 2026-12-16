@@ -128,7 +128,7 @@ fn big_button(ui: &mut Ui, label: &str, accent: Color32, enabled: bool, width: f
 fn breadcrumb(app: &mut App, ui: &mut Ui) {
     let g = widgets::galley(ui, "Settings › Account › Transfer from Spotify", theme::regular(13.0), theme::text_dim(), 400.0);
     let (rect, resp) = ui.allocate_exact_size(g.size(), Sense::click());
-    let resp = named(resp, "Back to Settings").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = named(resp, tr!("transfer-back-settings")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let c = if resp.hovered() { theme::text() } else { theme::text_dim() };
     ui.painter().galley(rect.min, g, c);
     if resp.clicked() {
@@ -196,7 +196,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
         badge(ui, r);
         ui.add_space(6.0);
-        ui.label(RichText::new("Transfer from Spotify").font(theme::bold(30.0)).color(theme::text()));
+        ui.label(RichText::new(tr!("transfer-title")).font(theme::bold(30.0)).color(theme::text()));
     });
     ui.add_space(4.0);
     dim(ui, "Copy your Liked Songs or any playlist into YouTube Music. It runs in the background, so you can keep listening.");
@@ -204,8 +204,8 @@ fn setup(app: &mut App, ui: &mut Ui) {
 
     if !app.logged_in {
         settings_card(ui, |ui| {
-            setting_row(ui, "Sign in to YouTube Music first", Some("The songs go into your YouTube Music account."), |ui| {
-                if pill(ui, "Go to Settings", None, true).clicked() {
+            setting_row(ui, tr!("transfer-youtube-sign-in"), Some(tr!("transfer-youtube-account")), |ui| {
+                if pill(ui, tr!("transfer-go-settings"), None, true).clicked() {
                     app.actions.push(Action::Go(Page::Settings));
                 }
             });
@@ -220,11 +220,11 @@ fn setup(app: &mut App, ui: &mut Ui) {
         settings_card(ui, |ui| {
             let desc = format!("{} of {} songs searched. Nothing is searched twice.", fmt_n(r.searched), fmt_n(r.total));
             setting_row(ui, &format!("Pick up \"{}\" where it stopped", r.name), Some(&desc), |ui| {
-                if pill(ui, "Discard", None, false).clicked() {
+                if pill(ui, tr!("transfer-discard"), None, false).clicked() {
                     go = Some(false);
                 }
                 ui.add_space(8.0);
-                if pill(ui, "Resume", None, true).clicked() {
+                if pill(ui, tr!("transfer-resume"), None, true).clicked() {
                     go = Some(true);
                 }
             });
@@ -270,7 +270,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
                 ui.add_space(14.0);
                 small_caps(ui, "1 · WHAT TO COPY");
                 match &account {
-                    Account::SignedIn { .. } if library.is_empty() => dim(ui, "Your Spotify library has no playlists."),
+                    Account::SignedIn { .. } if library.is_empty() => dim(ui, tr!("transfer-empty-library")),
                     Account::SignedIn { .. } => {
                         // Five rows show at a time; the rest scroll, so a big library doesn't
                         // stretch the page.
@@ -290,7 +290,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
                     Account::Unknown | Account::Loading => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            dim(ui, "Reading your Spotify library…");
+                            dim(ui, tr!("transfer-loading-library"));
                         });
                     }
                     Account::SignedOut | Account::Failed(_) => {
@@ -298,7 +298,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 ui.add_space(14.0);
-                dim(ui, "Or paste any playlist link");
+                dim(ui, tr!("transfer-paste-link"));
                 ui.add_space(6.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
                 ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
@@ -320,7 +320,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            dim(ui, "Looking it up…");
+                            dim(ui, tr!("transfer-looking-up"));
                         });
                     }
                     Some((_, Some(Err(e)))) => {
@@ -352,17 +352,17 @@ fn setup(app: &mut App, ui: &mut Ui) {
             // Liked Songs are only readable signed in.
             let needs_sign_in = chosen.as_ref().is_some_and(|c| c.source == Source::Liked) && !matches!(account, Account::SignedIn { .. });
             let ready = chosen.is_some() && !needs_sign_in;
-            if big_button(ui, "Start transfer", accent, ready, ui.available_width()) {
+            if big_button(ui, tr!("transfer-start"), accent, ready, ui.available_width()) {
                 start = true;
             }
             ui.add_space(8.0);
             let estimate = match chosen.as_ref().and_then(|c| c.count) {
-                _ if needs_sign_in => "Sign in to Spotify to copy your Liked Songs.".to_owned(),
+                _ if needs_sign_in => tr!("transfer-sign-in-liked").to_owned(),
                 Some(n) => {
                     let secs = (n as u64 / 20).max(5);
                     format!("About {} to search {} songs. You can keep listening meanwhile.", fmt_secs(secs), fmt_n(n))
                 }
-                None if chosen.is_some() => "You can keep listening while it runs.".to_owned(),
+                None if chosen.is_some() => tr!("transfer-listen-while-running").to_owned(),
                 None => "Pick a playlist to copy.".to_owned(),
             };
             ui.vertical_centered(|ui| dim(ui, &estimate));
@@ -441,7 +441,7 @@ fn source_row(app: &mut App, ui: &mut Ui, e: &Entry, selected: bool, accent: Col
         (_, Some(n)) if !e.owner.is_empty() => format!("Playlist · {} · {} songs", e.owner, fmt_n(n)),
         (_, Some(n)) => format!("Playlist · {} songs", fmt_n(n)),
         _ if !e.owner.is_empty() => format!("Playlist · {}", e.owner),
-        _ => "Playlist".to_owned(),
+        _ => tr!("transfer-playlist").to_owned(),
     };
     text_at(ui, pos2(x, rect.center().y + 2.0), &meta, theme::regular(13.0), theme::text_dim(), tw);
     radio(ui, pos2(rect.right() - 22.0, rect.center().y), s, accent);
@@ -456,30 +456,30 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
     let (mut sign_in, mut sign_out) = (false, false);
     let (title, desc) = match account {
         Account::SignedIn { name, .. } if compact => (
-            if name.is_empty() { "Signed in".to_owned() } else { name.clone() },
-            "Signed in · works with Free and Premium".to_owned(),
+            if name.is_empty() { tr!("status-signed-in").to_owned() } else { name.clone() },
+            tr!("transfer-signed-in-plan").to_owned(),
         ),
         Account::SignedIn { name, .. } => {
-            let who = if name.is_empty() { "Signed in".to_owned() } else { format!("Signed in as {name}") };
-            ("Spotify account".to_owned(), format!("{who}. Saved encrypted in {}.", super::secret_store()))
+            let who = if name.is_empty() { tr!("status-signed-in").to_owned() } else { format!("Signed in as {name}") };
+            (tr!("transfer-spotify-account").to_owned(), format!("{who}. Saved encrypted in {}.", super::secret_store()))
         }
-        Account::Unknown | Account::Loading => ("Spotify account".to_owned(), "Checking your sign-in…".to_owned()),
-        Account::SignedOut if compact => ("Not signed in".to_owned(), "Needed for Liked Songs and private playlists. Public playlists work without it.".to_owned()),
-        Account::SignedOut => ("Spotify account".to_owned(), "Not signed in. Needed for Liked Songs and private playlists; public playlists work without it.".to_owned()),
-        Account::Failed(e) => ("Spotify account".to_owned(), e.clone()),
+        Account::Unknown | Account::Loading => (tr!("transfer-spotify-account").to_owned(), tr!("transfer-checking-sign-in").to_owned()),
+        Account::SignedOut if compact => (tr!("settings-not-signed-in").to_owned(), tr!("transfer-private-sign-in").to_owned()),
+        Account::SignedOut => (tr!("transfer-spotify-account").to_owned(), "Not signed in. Needed for Liked Songs and private playlists; public playlists work without it.".to_owned()),
+        Account::Failed(e) => (tr!("transfer-spotify-account").to_owned(), e.clone()),
     };
     let signed_in = matches!(account, Account::SignedIn { .. } | Account::Unknown | Account::Loading);
     setting_row(ui, &title, Some(&desc), |ui| {
         if busy {
             ui.spinner();
         } else if signed_in {
-            sign_out = pill(ui, if compact { "Change" } else { "Sign out" }, None, false).clicked();
+            sign_out = pill(ui, if compact { tr!("settings-change") } else { tr!("settings-sign-out") }, None, false).clicked();
         } else {
-            sign_in = pill(ui, "Sign in to Spotify", None, true).clicked();
+            sign_in = pill(ui, tr!("transfer-sign-in-spotify"), None, true).clicked();
         }
     });
     if busy {
-        dim(ui, "Finish signing in in the window that opened.");
+        dim(ui, tr!("settings-sign-in-finish"));
     }
     if sign_out {
         xfer.set_cookie(None, &app.backend);
@@ -508,8 +508,8 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
     if liked_offer {
         small_caps(ui, "3 · WHERE SHOULD THEY GO?");
         for (to_liked, title, desc) in [
-            (true, "Add to your Liked Music", "Likes each song on YouTube Music, in Spotify's order. Songs you already like stay as they are."),
-            (false, "Make a new playlist", "A private playlist with these songs."),
+            (true, tr!("transfer-dest-liked"), "Likes each song on YouTube Music, in Spotify's order. Songs you already like stay as they are."),
+            (false, tr!("transfer-dest-new"), tr!("transfer-private-playlist")),
         ] {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
             let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -533,7 +533,7 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
     } else {
         small_caps(ui, "3 · NEW YOUTUBE MUSIC PLAYLIST");
     }
-    dim(ui, "Name");
+    dim(ui, tr!("dialog-name"));
     ui.add_space(6.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
     ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
@@ -541,14 +541,14 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
     ui.put(
         inner,
         egui::TextEdit::singleline(&mut app.xfer.name)
-            .hint_text(RichText::new("Same as on Spotify").color(theme::text_faint()))
+            .hint_text(RichText::new(tr!("transfer-name-hint")).color(theme::text_faint()))
             .font(theme::regular(14.0))
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(inner.width()),
     );
     ui.add_space(10.0);
-    dim(ui, "Private · only you can see it");
+    dim(ui, tr!("dialog-private-desc"));
 }
 
 // ------------------------------------------------------------------- 2. running
@@ -562,11 +562,11 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     ui.add_space(6.0);
     breadcrumb(app, ui);
     let title = match job.phase {
-        Phase::Reading if job.name.is_empty() => "Reading from Spotify".to_owned(),
+        Phase::Reading if job.name.is_empty() => tr!("transfer-reading-spotify").to_owned(),
         Phase::Reading => format!("Reading {}", job.name),
         Phase::Saving => match &job.dest {
-            Dest::Liked => "Adding to your Liked Music".to_owned(),
-            Dest::Playlist(_) => "Creating the playlist".to_owned(),
+            Dest::Liked => tr!("transfer-adding-liked").to_owned(),
+            Dest::Playlist(_) => tr!("transfer-creating-playlist").to_owned(),
         },
         _ => format!("Copying {}", job.name),
     };
@@ -590,14 +590,14 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            cancel = pill(ui, "Cancel", None, false).clicked();
+            cancel = pill(ui, tr!("ui-cancel"), None, false).clicked();
             ui.add_space(8.0);
             match to_check {
                 Some(n) => {
                     let label = if n == 1 { "Check 1 song".to_owned() } else { format!("Check {} songs", fmt_n(n)) };
                     check = big_button(ui, &label, accent, true, 220.0);
                 }
-                None => pause = pill(ui, if paused { "Resume" } else { "Pause" }, None, false).clicked(),
+                None => pause = pill(ui, if paused { tr!("transfer-resume") } else { tr!("ui-pause") }, None, false).clicked(),
             }
         });
     });
@@ -608,12 +608,12 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     let searched = job.searched();
     let (big, of, frac, eta) = match job.phase {
         Phase::Reading => (fmt_n(job.read.0), format!("of {} songs read from Spotify", fmt_n(job.read.1)), job.read.0 as f32 / job.read.1.max(1) as f32, None),
-        Phase::Saving if job.waiting => ("…".to_owned(), "waiting for the likes being changed in the app to finish".to_owned(), 0.0, None),
+        Phase::Saving if job.waiting => ("…".to_owned(), tr!("transfer-waiting-for-likes").to_owned(), 0.0, None),
         Phase::Saving if let Some((done, of)) = job.redo => (
             fmt_n(done),
             format!("of {} songs liked again: YouTube Music dropped them", fmt_n(of)),
             done as f32 / of.max(1) as f32,
-            Some("checking Liked Music".to_owned()),
+            Some(tr!("transfer-checking-liked").to_owned()),
         ),
         Phase::Saving => (
             fmt_n(job.saving.0),
@@ -624,7 +624,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
             job.saving.0 as f32 / job.saving.1.max(1) as f32,
             None,
         ),
-        Phase::Checking => (fmt_n(searched), format!("of {} songs searched", fmt_n(total)), 1.0, Some("checking the doubtful ones".to_owned())),
+        Phase::Checking => (fmt_n(searched), format!("of {} songs searched", fmt_n(total)), 1.0, Some(tr!("transfer-reviewing-doubtful").to_owned())),
         Phase::Review => (fmt_n(searched), format!("of {} songs searched", fmt_n(total)), 1.0, None),
         _ => (fmt_n(searched), format!("of {} songs searched", fmt_n(total)), searched as f32 / total.max(1) as f32, job.eta().map(|s| format!("about {} left", fmt_secs(s)))),
     };
@@ -633,7 +633,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
         Some("paused".to_owned())
     } else if limited && job.phase.running() {
         // YouTube Music refused requests: everything waits a little, then carries on.
-        Some("YouTube Music is limiting requests; carrying on in a moment".to_owned())
+        Some(tr!("transfer-rate-limited").to_owned())
     } else {
         eta
     };
@@ -660,13 +660,13 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
         let steps = [
             (Phase::Reading, match job.read_secs {
                 Some(s) => format!("Read from Spotify · {s:.1} s"),
-                None => "Read from Spotify".to_owned(),
+                None => tr!("transfer-read-from-spotify").to_owned(),
             }),
-            (Phase::Searching, "Search YouTube Music".to_owned()),
-            (Phase::Checking, "Check doubtful songs".to_owned()),
+            (Phase::Searching, tr!("transfer-search-youtube").to_owned()),
+            (Phase::Checking, tr!("transfer-check-doubtful").to_owned()),
             (Phase::Saving, match &job.dest {
                 Dest::Liked => "Add to Liked Music".to_owned(),
-                Dest::Playlist(_) => "Create playlist".to_owned(),
+                Dest::Playlist(_) => tr!("transfer-create-playlist").to_owned(),
             }),
         ];
         let order = |p: &Phase| match p {
@@ -702,10 +702,10 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     let missing = job.count(|r| *r == Search::Missing);
     let dups = duplicates(job);
     let stats = [
-        (fmt_n(found), "Matched", false),
+        (fmt_n(found), tr!("transfer-matched"), false),
         (fmt_n(unsure), "Need a look at the end", unsure > 0),
-        (fmt_n(missing), "Not found yet", false),
-        (fmt_n(dups), "Duplicates, added once", false),
+        (fmt_n(missing), tr!("transfer-not-found-yet"), false),
+        (fmt_n(dups), tr!("transfer-duplicates"), false),
     ];
     stat_row(ui, &stats, accent);
     ui.add_space(16.0);
@@ -722,7 +722,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     let mut tab = app.xfer.tab;
     ui.horizontal(|ui| {
         for (t, label) in [
-            (Tab::All, "All".to_owned()),
+            (Tab::All, tr!("transfer-all").to_owned()),
             (Tab::Matched, format!("Matched {}", fmt_n(found))),
             (Tab::Look, format!("Needs a look {}", fmt_n(unsure))),
             (Tab::Missing, format!("Not found {}", fmt_n(missing))),
@@ -834,18 +834,18 @@ fn song_row(ui: &mut Ui, i: usize, sp: &Track, result: &Search, accent: Color32,
     icon_at(ui, pos2(arrow + 10.0, rect.center().y), icon::CHEVRON_RIGHT, 16.0, theme::text_faint());
     let yw = status - ytx - 16.0;
     let (label, dot, fg) = match result {
-        Search::Pending => ("Searching…", theme::glass(0.2), theme::text_dim()),
-        Search::Found(_) => ("Matched", theme::text(), theme::text()),
+        Search::Pending => (tr!("transfer-searching"), theme::glass(0.2), theme::text_dim()),
+        Search::Found(_) => (tr!("transfer-matched"), theme::text(), theme::text()),
         Search::Unsure(_) => ("Needs a look", accent, accent),
-        Search::Missing => ("Not found", theme::text_faint(), theme::text_dim()),
-        Search::Skipped => ("Skipped", theme::text_faint(), theme::text_dim()),
+        Search::Missing => (tr!("transfer-not-found"), theme::text_faint(), theme::text_dim()),
+        Search::Skipped => (tr!("transfer-skipped"), theme::text_faint(), theme::text_dim()),
     };
     match result.track() {
         Some(t) => {
             let img = Rect::from_min_size(pos2(ytx, rect.center().y - 19.0), vec2(38.0, 38.0));
             paint_cover(ui, img, &t.thumbs, theme::thumb_radius(), 1.0);
             let r = ui.interact(img, ui.scope_id().with(("prev", i)), Sense::click());
-            if named(r.clone(), "Play this match").on_hover_text("Play").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if named(r.clone(), tr!("transfer-play-match")).on_hover_text(tr!("ui-play")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 acts.push(Action::Play(vec![t.clone()], 0));
             }
             if r.hovered() {
@@ -904,7 +904,7 @@ fn review(app: &mut App, ui: &mut Ui) {
             ui.set_width((ui.available_width() - 300.0).max(200.0));
             ui.add_space(4.0);
             let title = match left {
-                0 => "Everything's checked".to_owned(),
+                0 => tr!("transfer-reviewed").to_owned(),
                 1 => "Check 1 song".to_owned(),
                 n => format!("Check {} songs", fmt_n(n)),
             };
@@ -913,9 +913,9 @@ fn review(app: &mut App, ui: &mut Ui) {
             dim(ui, "These didn't match cleanly. Pick the right one, skip it, or keep the current pick. Click a cover to play it.");
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            finish = pill(ui, "Keep current picks for the rest", None, false).clicked();
+            finish = pill(ui, tr!("transfer-keep-rest"), None, false).clicked();
             ui.add_space(8.0);
-            if pill(ui, "All songs", Some(icon::CHEVRON_LEFT), false).on_hover_text("Back to the full list of matches").clicked() {
+            if pill(ui, tr!("transfer-all-songs"), Some(icon::CHEVRON_LEFT), false).on_hover_text(tr!("transfer-back-matches")).clicked() {
                 list = true;
             }
         });
@@ -969,7 +969,7 @@ fn review(app: &mut App, ui: &mut Ui) {
                                 (i, "", job.doubts.get(at).is_some_and(|d| d.index == i))
                             } else {
                                 let mark = match job.doubts[r].decision {
-                                    Some(Decision::Skip) => "Skipped",
+                                    Some(Decision::Skip) => tr!("transfer-skipped"),
                                     Some(_) => "✓",
                                     None => "",
                                 };
@@ -1031,7 +1031,7 @@ fn review(app: &mut App, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("PICK THE RIGHT ONE ON YOUTUBE MUSIC").font(theme::bold(11.5)).color(theme::text_faint()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        search = pill(ui, "Search YouTube Music", Some(icon::SEARCH), false).on_hover_text("Not in the list? Find it yourself").clicked();
+                        search = pill(ui, tr!("transfer-search-youtube"), Some(icon::SEARCH), false).on_hover_text(tr!("transfer-find-yourself")).clicked();
                     });
                 });
                 ui.add_space(8.0);
@@ -1052,10 +1052,10 @@ fn review(app: &mut App, ui: &mut Ui) {
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                dim(ui, "Finding other versions…");
+                                dim(ui, tr!("transfer-searching-versions"));
                             });
                         } else if d.candidates.is_empty() && current_label.is_none() {
-                            dim(ui, "Nothing on YouTube Music looks like this song.");
+                            dim(ui, tr!("transfer-no-match"));
                         }
                         for (k, c) in d.candidates.iter().enumerate() {
                             if candidate_row(ui, c, d.videos[k], current == Some(k), picked == Some(k), accent, &mut acts) {
@@ -1065,19 +1065,19 @@ fn review(app: &mut App, ui: &mut Ui) {
                     });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if pill(ui, "Skip this song", None, false).on_hover_text("Skipped songs are listed at the end").clicked() {
+                    if pill(ui, tr!("transfer-skip-song"), None, false).on_hover_text(tr!("transfer-skip-tip")).clicked() {
                         decision = Some(Decision::Skip);
                     }
                     ui.add_space(4.0);
-                    if at > 0 && pill(ui, "Previous song", Some(icon::CHEVRON_LEFT), false).clicked() {
+                    if at > 0 && pill(ui, tr!("player-previous-song"), Some(icon::CHEVRON_LEFT), false).clicked() {
                         back = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let has_current = current.is_some() || current_label.is_some();
                         let (label, choice) = match picked {
                             Some(k) if Some(k) != current => ("Use selected", Decision::Pick(k)),
-                            _ if has_current => ("Keep current pick", Decision::Keep),
-                            _ => ("Leave it out", Decision::Skip),
+                            _ if has_current => (tr!("transfer-keep-current"), Decision::Keep),
+                            _ => (tr!("transfer-leave-out"), Decision::Skip),
                         };
                         if big_button(ui, label, accent, true, 200.0) {
                             decision = Some(choice);
@@ -1167,10 +1167,10 @@ pub fn pick_banner(app: &mut App, ui: &mut Ui) -> bool {
                     ui.set_width(text_w);
                     ui.label(RichText::new("CHOOSING A MATCH FOR").font(theme::bold(11.5)).color(theme::text_faint()));
                     ui.add(egui::Label::new(RichText::new(format!("{} · {}", sp.name, sp.artist_line())).font(theme::semibold(15.0)).color(theme::text())).truncate());
-                    dim(ui, "Click a song to use it. Click a cover to play it.");
+                    dim(ui, tr!("transfer-pick-or-play"));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    back = pill(ui, "Back to transfer", Some(icon::CHEVRON_LEFT), false).clicked();
+                    back = pill(ui, tr!("transfer-back"), Some(icon::CHEVRON_LEFT), false).clicked();
                 });
             });
         });
@@ -1212,7 +1212,7 @@ fn candidate_row(ui: &mut Ui, t: &YtTrack, video: bool, current: bool, selected:
         ui.painter().rect_filled(img, theme::thumb_radius(), theme::shade(0.45));
         widgets::play_triangle(ui, img.center(), 8.0, Color32::WHITE);
     }
-    let play = named(play, "Play").on_hover_text("Play").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let play = named(play, tr!("ui-play")).on_hover_text(tr!("ui-play")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let mut right = rect.right() - 12.0;
     if let Some(d) = t.duration {
         ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, format!("{}:{:02}", d / 60, d % 60), theme::regular(13.0), theme::text_dim());
@@ -1229,7 +1229,7 @@ fn candidate_row(ui: &mut Ui, t: &YtTrack, video: bool, current: bool, selected:
     if let Some(a) = &t.album {
         meta = format!("{meta} • {}", a.name);
     } else if let Some(p) = t.plays {
-        meta = format!("{meta} • {} views", crate::backend::compact(p));
+        meta = format!("{meta} • {}", tr!("transfer-views", count = crate::i18n::count(p)));
     }
     text_at(ui, pos2(x, rect.top() + 28.0), &meta, theme::regular(13.0), theme::text_dim(), tw);
     if play.clicked() {
@@ -1283,7 +1283,7 @@ fn done(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new(&line).font(theme::regular(14.0)).color(theme::text_dim()));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            another = pill(ui, "Transfer another", None, false).clicked();
+            another = pill(ui, tr!("transfer-another"), None, false).clicked();
             ui.add_space(8.0);
             open = pill(ui, if job.dest == Dest::Liked { "Open Liked Music" } else { "Open playlist" }, Some(icon::PLAY), true).clicked();
         });
@@ -1293,9 +1293,9 @@ fn done(app: &mut App, ui: &mut Ui) {
     let missing = job.count(|r| *r == Search::Missing);
     let mut stats = vec![(fmt_n(sum.added), if job.dest == Dest::Liked { "Liked" } else { "Added" }, false)];
     if job.dest == Dest::Liked {
-        stats.push((fmt_n(sum.already), "Already liked", false));
+        stats.push((fmt_n(sum.already), tr!("transfer-already-liked"), false));
     }
-    stats.extend([(fmt_n(sum.duplicates), "Duplicates, added once", false), (fmt_n(skipped), "Skipped in review", false), (fmt_n(missing), "Not on YouTube Music", false)]);
+    stats.extend([(fmt_n(sum.duplicates), tr!("transfer-duplicates"), false), (fmt_n(skipped), tr!("transfer-skipped-review"), false), (fmt_n(missing), tr!("transfer-not-on-youtube"), false)]);
     stat_row(ui, &stats, accent);
     ui.add_space(20.0);
 
@@ -1304,8 +1304,8 @@ fn done(app: &mut App, ui: &mut Ui) {
         .iter()
         .zip(&job.results)
         .filter_map(|(t, r)| match r {
-            Search::Missing => Some((t, "Not on YouTube Music")),
-            Search::Skipped => Some((t, "Skipped in review")),
+            Search::Missing => Some((t, tr!("transfer-not-on-youtube"))),
+            Search::Skipped => Some((t, tr!("transfer-skipped-review"))),
             _ => None,
         })
         .collect();
@@ -1317,7 +1317,7 @@ fn done(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("NOT ADDED ({})", fmt_n(missed.len()))).font(theme::bold(11.5)).color(theme::text_faint()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill(ui, "Copy list", None, false).clicked() {
+                    if pill(ui, tr!("transfer-copy-list"), None, false).clicked() {
                         copy = Some(missed.iter().map(|(t, _)| format!("{} - {}", t.name, t.artist_line())).collect::<Vec<_>>().join("\n"));
                     }
                 });
@@ -1332,7 +1332,7 @@ fn done(app: &mut App, ui: &mut Ui) {
                 text_at(ui, pos2(img.right() + 12.0, rect.top() + 9.0), &t.name, theme::semibold(13.5), theme::text(), tw);
                 text_at(ui, pos2(img.right() + 12.0, rect.top() + 29.0), &t.artist_line(), theme::regular(12.0), theme::text_dim(), tw);
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-                if pill(&mut child, "Search", Some(icon::SEARCH), false).clicked() {
+                if pill(&mut child, tr!("settings-search"), Some(icon::SEARCH), false).clicked() {
                     search = Some(format!("{} {}", t.name, t.artist_line()));
                 }
                 child.add_space(14.0);
@@ -1345,7 +1345,7 @@ fn done(app: &mut App, ui: &mut Ui) {
     drop(guard);
     if let Some(text) = copy {
         ui.ctx().copy_text(text);
-        app.toast("Copied the list");
+        app.toast(tr!("transfer-list-copied"));
     }
     if let Some(q) = search {
         app.actions.push(Action::Go(Page::Search(q)));
@@ -1369,18 +1369,18 @@ fn failed(app: &mut App, ui: &mut Ui, e: &str) {
     let xfer = app.transfer.clone();
     ui.add_space(6.0);
     breadcrumb(app, ui);
-    page_title(ui, "Transfer stopped");
+    page_title(ui, tr!("transfer-stopped"));
     ui.add_space(10.0);
     // Only this transfer's own progress (one that failed before saving any has none).
     let source = xfer.job.lock().unwrap().as_ref().map(|j| j.source.clone());
     let resumable = xfer.resumable.lock().unwrap().clone().filter(|r| Some(&r.source) == source.as_ref());
     let (mut retry, mut close) = (false, false);
     settings_card(ui, |ui| {
-        setting_row(ui, "Something went wrong", Some(e), |ui| {
-            close = pill(ui, "Start over", None, false).clicked();
+        setting_row(ui, tr!("transfer-error"), Some(e), |ui| {
+            close = pill(ui, tr!("transfer-start-over"), None, false).clicked();
             if resumable.is_some() {
                 ui.add_space(8.0);
-                retry = pill(ui, "Try again", None, true).clicked();
+                retry = pill(ui, tr!("ui-try-again"), None, true).clicked();
             }
         });
     });
@@ -1398,7 +1398,7 @@ fn failed(app: &mut App, ui: &mut Ui, e: &str) {
 pub fn settings_section(app: &mut App, ui: &mut Ui) {
     let xfer = app.transfer.clone();
     xfer.ensure_account(&app.backend);
-    section_label(ui, "Import", None);
+    section_label(ui, tr!("transfer-import"), None);
     let account = xfer.account.lock().unwrap().clone();
     let mut open = false;
     settings_card(ui, |ui| {
@@ -1408,13 +1408,13 @@ pub fn settings_section(app: &mut App, ui: &mut Ui) {
         badge(ui, b);
         let x = b.right() + 16.0;
         let tw = rect.right() - x - 120.0;
-        ui.painter().text(pos2(x, rect.center().y - 10.0), Align2::LEFT_CENTER, "Transfer from Spotify", theme::semibold(14.5), theme::text());
+        ui.painter().text(pos2(x, rect.center().y - 10.0), Align2::LEFT_CENTER, tr!("transfer-title"), theme::semibold(14.5), theme::text());
         let intro = "Copy your Liked Songs or any playlist into YouTube Music. It runs in the background, so you can keep listening.";
         let g = widgets::galley_wrapped(ui, intro, theme::regular(12.5), theme::text_dim(), tw, 2);
         let pos = pos2(x, rect.center().y + 2.0);
         widgets::galley_tipped(ui, pos, g, theme::text_dim(), intro);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        open = pill(&mut child, "Open", None, true).clicked();
+        open = pill(&mut child, tr!("settings-open"), None, true).clicked();
         super::pages::divider(ui);
         spotify_account_row(app, ui, &account, false);
     });
@@ -1442,29 +1442,29 @@ pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon
         let guard = app.transfer.job.lock().unwrap();
         let Some(job) = guard.as_ref() else { return };
         match &job.phase {
-            Phase::Reading => (0.0, "Reading".to_owned()),
+            Phase::Reading => (0.0, tr!("transfer-reading").to_owned()),
             Phase::Searching => {
                 let f = job.searched() as f32 / job.tracks.len().max(1) as f32;
-                (f, if job.paused { "Paused".to_owned() } else { format!("{}%", (f * 100.0) as u32) })
+                (f, if job.paused { tr!("transfer-paused").to_owned() } else { format!("{}%", (f * 100.0) as u32) })
             }
-            Phase::Checking => (1.0, "Checking".to_owned()),
+            Phase::Checking => (1.0, tr!("transfer-checking").to_owned()),
             Phase::Review => (1.0, "Review".to_owned()),
             Phase::Saving => match job.redo {
-                Some((done, of)) => (done as f32 / of.max(1) as f32, "Re-adding".to_owned()),
-                None => (job.saving.0 as f32 / job.saving.1.max(1) as f32, "Adding".to_owned()),
+                Some((done, of)) => (done as f32 / of.max(1) as f32, tr!("transfer-readding").to_owned()),
+                None => (job.saving.0 as f32 / job.saving.1.max(1) as f32, tr!("transfer-adding").to_owned()),
             },
-            Phase::Done => (1.0, "Done".to_owned()),
-            Phase::Failed(_) => (0.0, "Stopped".to_owned()),
+            Phase::Done => (1.0, tr!("ui-done").to_owned()),
+            Phase::Failed(_) => (0.0, tr!("transfer-stopped-status").to_owned()),
         }
     };
     let accent = app.accent_color();
     ui.add_space(6.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
-    let mut resp = named(resp, "Spotify transfer").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut resp = named(resp, tr!("transfer-short-title")).on_hover_cursor(egui::CursorIcon::PointingHand);
     if collapsed {
         resp = resp.on_hover_text(format!("Spotify transfer: {status}"));
     } else if status == "Review" {
-        resp = resp.on_hover_text("Some songs need a look before they're added");
+        resp = resp.on_hover_text(tr!("transfer-sidebar-review-tip"));
     }
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     ui.painter().rect_filled(rect, 12.0, theme::glass(0.06 + 0.04 * h));
@@ -1474,7 +1474,7 @@ pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon
     if fade > 0.0 {
         let c = theme::with_alpha(theme::text(), fade);
         let st = ui.painter().text(pos2(rect.right() - 12.0, rect.top() + 22.0), Align2::RIGHT_CENTER, &status, theme::regular(12.0), theme::with_alpha(if status == "Review" { accent } else { theme::text_dim() }, fade));
-        text_at(ui, pos2(rect.left() + 48.0, rect.top() + 14.0), "Spotify transfer", theme::semibold(13.0), c, st.left() - rect.left() - 56.0);
+        text_at(ui, pos2(rect.left() + 48.0, rect.top() + 14.0), tr!("transfer-short-title"), theme::semibold(13.0), c, st.left() - rect.left() - 56.0);
     }
     let bar = Rect::from_min_max(pos2(rect.left() + 12.0, rect.bottom() - 14.0), pos2(rect.right() - 12.0, rect.bottom() - 10.0));
     ui.painter().rect_filled(bar, 2.0, theme::glass(0.14));
@@ -1524,7 +1524,7 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
                 app.toast(format!("Finished copying {name} from Spotify"));
             }
         }
-        Some(Phase::Failed(_)) if !on_page => app.toast("The Spotify transfer stopped. Open it to try again"),
+        Some(Phase::Failed(_)) if !on_page => app.toast(tr!("transfer-failed-notice")),
         _ => {}
     }
     app.xfer.seen = phase;

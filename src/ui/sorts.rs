@@ -163,18 +163,18 @@ pub fn options(page: &Page) -> Vec<(Sort, &'static str)> {
     // playlists use its menu instead, which saves the order: see the collection page.)
     let (own, newest_first) = match page {
         Page::Playlist(id) if id == super::LIKED_MUSIC => ("Recently liked", true),
-        Page::Playlist(_) => ("Custom order", false),
-        Page::Library(LibTab::Songs) => ("Recently liked", true),
-        Page::Library(LibTab::Saved) => ("Recently added", true),
-        Page::Library(LibTab::History) => ("Recently played", true),
-        Page::Library(LibTab::Uploads) => ("Recently added", true),
-        Page::Downloads => ("Newest first", true),
-        Page::Library(LibTab::Playlists | LibTab::Albums | LibTab::Artists | LibTab::Podcasts) => return vec![(Sort::Default, "Recent"), (Sort::Title, "A–Z"), (Sort::TitleDesc, "Z–A")],
+        Page::Playlist(_) => (tr!("ui-custom-order"), false),
+        Page::Library(LibTab::Songs) => (tr!("ui-recently-liked"), true),
+        Page::Library(LibTab::Saved) => (tr!("ui-recently-added"), true),
+        Page::Library(LibTab::History) => (tr!("ui-recently-played"), true),
+        Page::Library(LibTab::Uploads) => (tr!("ui-recently-added"), true),
+        Page::Downloads => (tr!("ui-newest-first"), true),
+        Page::Library(LibTab::Playlists | LibTab::Albums | LibTab::Artists | LibTab::Podcasts) => return vec![(Sort::Default, tr!("ui-recent")), (Sort::Title, "A–Z"), (Sort::TitleDesc, "Z–A")],
         _ => return Vec::new(),
     };
     let mut options = vec![(Sort::Default, own)];
     if newest_first {
-        options.push((Sort::Reversed, "Oldest first"));
+        options.push((Sort::Reversed, tr!("ui-oldest-first")));
     }
     options.extend([(Sort::Title, "Title"), (Sort::Artist, "Artist"), (Sort::Album, "Album"), (Sort::Duration, "Duration")]);
     options

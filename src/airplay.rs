@@ -275,7 +275,7 @@ impl std::error::Error for Failure {}
 /// What to tell the listener about `e`, from the `Failure` in it if any.
 pub fn describe(e: &anyhow::Error) -> String {
     // Through `.context(Failure::…)` too, which `chain()` holds wrapped.
-    e.downcast_ref::<Failure>().map_or_else(|| "something went wrong".to_owned(), Failure::message)
+    e.downcast_ref::<Failure>().map_or_else(|| tr!("airplay-failed").to_owned(), Failure::message)
 }
 
 /// A thread with a stop flag, which dropping it raises and then waits for the thread.

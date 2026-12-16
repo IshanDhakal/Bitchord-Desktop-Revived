@@ -364,7 +364,7 @@ impl App {
                     if none {
                         // Not the picture from before a change of quality, frozen.
                         self.video_frame = None;
-                        self.toast("This video can't be shown");
+                        self.toast(tr!("status-video-unavailable"));
                     }
                 }
             }
@@ -746,7 +746,7 @@ impl App {
             Resp::LikeProgress { done, total, like } => {
                 if done == 0 {
                     // A Spotify transfer is adding to Liked Music (maybe paused): this waits for it.
-                    self.toast("Waiting for the transfer to finish adding to Liked Music…");
+                    self.toast(tr!("status-waiting-transfer"));
                 } else if total > 1 && done < total && (like || self.rating_settings.unlike_notices) {
                     let note = if self.backend.api().limited() { " (YouTube Music is limiting requests; waiting)" } else { "" };
                     self.toast(format!("{} {done} of {total} songs…{note}", if like { "Liking" } else { "Removing likes:" }));
@@ -756,7 +756,7 @@ impl App {
             Resp::PlaylistCreated { id, songs } => {
                 self.request_library();
                 self.toast(match songs {
-                    0 => "Playlist created".to_owned(),
+                    0 => tr!("status-playlist-created").to_owned(),
                     1 => "Song added to new playlist".to_owned(),
                     n => format!("{n} songs added to new playlist"),
                 });
@@ -780,10 +780,10 @@ impl App {
                     self.request_library();
                 }
                 self.toast(match (ok, on) {
-                    (true, true) => "Subscribed",
-                    (true, false) => "Unsubscribed",
-                    (false, true) => "Couldn't subscribe",
-                    (false, false) => "Couldn't unsubscribe",
+                    (true, true) => tr!("ui-subscribed"),
+                    (true, false) => tr!("status-unsubscribed"),
+                    (false, true) => tr!("status-subscribe-failed"),
+                    (false, false) => tr!("status-unsubscribe-failed"),
                 });
             }
             Resp::Collaboration(c) => {
@@ -852,7 +852,7 @@ impl App {
             }
             Resp::Channels(c) => self.channels = Some(c),
             Resp::SwitchedChannel { page_id, epoch, error } => {
-                let name = self.switching_to.take().unwrap_or_else(|| "another channel".to_owned());
+                let name = self.switching_to.take().unwrap_or_else(|| tr!("status-another-channel").to_owned());
                 match error {
                     Some(e) => self.toast(e),
                     None => {
@@ -1142,17 +1142,18 @@ impl App {
         self.toast(msg);
     }
 
-    /// A playlist was edited, added to, removed from, saved or deleted; `message` says which.
+    /// A playlist was edited, added to, removed from, saved or deleted; `message` is the
+    /// locale id that says which.
     fn on_playlist_changed(&mut self, id: String, message: &'static str) {
         self.request_library();
         // A sort taken waits on, for the reload in its order; anything else ends it.
         match self.sorting.get_mut(&id) {
-            Some(w) if message == "Playlist sorted" => w.taken(),
+            Some(w) if message == "status-playlist-sorted" => w.taken(),
             _ => {
                 self.sorting.remove(&id);
             }
         }
-        if message == "Playlist deleted" {
+        if message == "status-playlist-deleted" {
             // Its load is dropped too, and the queue stops waiting for it.
             self.lists.forget(&id);
             if self.queue.fill.as_ref().is_some_and(|f| f.id == id) {
@@ -1160,7 +1161,7 @@ impl App {
             }
             self.leave_playlist(&id);
         } else {
-            if message == "Removed from playlist" {
+            if message == "status-removed-playlist" {
                 self.lists.edits.confirm_removal(&id);
             }
             // Kept for going back (or playing): reload it. What YouTube Music still
@@ -1170,8 +1171,8 @@ impl App {
             }
         }
         // These the toast said when they were made (and another now would take an Undo's place).
-        if !matches!(message, "Removed from playlist" | "Playlist deleted") {
-            self.toast(message);
+        if !matches!(message, "status-removed-playlist" | "status-playlist-deleted") {
+            self.toast(crate::i18n::text(message));
         }
     }
 
@@ -1190,7 +1191,7 @@ impl App {
             }
             let title = self.current().map(|t| t.title.clone()).unwrap_or_default();
             let reason = if msg.contains("age-restricted") || msg.contains("confirm your age") {
-                "it's age-restricted".to_owned()
+                tr!("status-age-restricted").to_owned()
             } else {
                 msg
             };
@@ -1295,7 +1296,7 @@ impl App {
                 self.request_for_listening(Req::SeedTaste);
             }
         }
-        self.toast(if v { "Signed in" } else { "Signed out" });
+        self.toast(if v { tr!("status-signed-in") } else { tr!("status-signed-out") });
     }
 
     /// A request failed: pages waiting for it stop waiting, and the error shows.
@@ -1387,7 +1388,7 @@ fn download_summary(r: &crate::backend::DownloadRun, name: &str) -> String {
     let mut msg = if r.cancelled {
         format!("Stopped downloading{name}: {} saved", songs(r.saved))
     } else if r.saved == 0 && r.failed.is_empty() {
-        return if name.is_empty() { "Downloaded already".to_owned() } else { format!("{} is downloaded already", name.trim_start()) };
+        return if name.is_empty() { tr!("status-download-already").to_owned() } else { format!("{} is downloaded already", name.trim_start()) };
     } else {
         format!("Downloaded{name}: {}", songs(r.saved))
     };
@@ -1467,14 +1468,14 @@ mod drop_banned_shelves_tests {
         let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, kind };
         let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![] };
         let shelves = vec![
-            shelf("Listen again", ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2 }),
+            shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2 }),
             shelf("For you", ShelfKind::Cards(vec![card("stay"), card("gone")])),
             shelf("Only the one", ShelfKind::Songs { tracks: vec![song("gone")], rows: 1 }),
-            shelf("Albums", ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![] }])),
+            shelf(tr!("nav-albums"), ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![] }])),
         ];
         let out = drop_banned_shelves(shelves, &["gone".to_owned()]);
         // the emptied shelf left the page; the others kept what wasn't banned
-        assert_eq!(out.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Listen again", "For you", "Albums"]);
+        assert_eq!(out.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), [tr!("nav-listen-again"), "For you", tr!("nav-albums")]);
         assert!(matches!(&out[0].kind, ShelfKind::Songs { tracks, .. } if tracks.iter().all(|t| t.id == "keep")));
         assert!(matches!(&out[1].kind, ShelfKind::Cards(c) if c.iter().all(|c| !matches!(&c.target, Target::Song(t) if t.id == "gone"))));
         // an album card isn't a song target: the ban doesn't touch it

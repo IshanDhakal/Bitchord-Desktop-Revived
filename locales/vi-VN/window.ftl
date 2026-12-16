@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = Tắt
+ui-none = Không có
+ui-normal = Bình thường
+ui-quiet = Yên tĩnh
+ui-mode-light = Ánh sáng
+ui-mode-dark = Tối
+ui-system = Hệ thống
+ui-automatic = Tự động
+window-system-titlebar = Hệ thống
+window-minimize = Giảm thiểu
+window-maximize = Tối đa hóa
+window-restore = Khôi phục
+window-quit = Thoát
+window-update-available = Đã có bản cập nhật
+window-release-notes-github = Ghi chú phát hành đầy đủ trên GitHub
+window-current-version = Phiên bản bạn đang chạy.
+window-loading-notes = Đang tải ghi chú phát hành…
+window-later = Sau này
+window-what-changed = Đây là những gì đã thay đổi.
+window-dismiss = Loại bỏ
+window-all-notes = Xem tất cả ghi chú
+window-got-it = Hiểu rồi
+window-package-download = Tải xuống .deb mới và mở nó để cài đặt nó qua cái này.
+window-package-appimage = Tải AppImage mới và dùng nó thay cho cái này.
+widget-pin-playlist = Ghim danh sách phát
+widget-unpin-playlist = Bỏ ghim danh sách phát
+widget-show-in-folder = Hiển thị trong thư mục
+palette-pages = Trang
+palette-actions = Hành động
+palette-title = Bảng lệnh
+palette-search = Trang tìm kiếm, cài đặt, danh sách phát và hành động

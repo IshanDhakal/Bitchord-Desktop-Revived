@@ -272,7 +272,7 @@ fn read_tags(path: &Path, ext: &str) -> (Track, Option<u32>, Option<Picture>) {
         }
     }
     if track.title.is_empty() {
-        track.title = path.file_name().and_then(|s| s.to_str()).unwrap_or("Local file").to_owned();
+        track.title = path.file_name().and_then(|s| s.to_str()).unwrap_or(tr!("lyrics-source-local-file")).to_owned();
     }
     // Nothing in the tags: the folder's own picture stands in, the way music is
     // usually filed — one cover beside the songs it belongs to.

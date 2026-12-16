@@ -56,7 +56,7 @@ pub(super) fn settings(app: &mut App, ui: &mut Ui) {
         });
         divider(ui);
         let (label, detail) = if bp || app.transition.mode == Mode::Off {
-            ("Gapless playback", "Play consecutive songs without a pause between them.")
+            (tr!("settings-gapless-playback"), "Play consecutive songs without a pause between them.")
         } else {
             ("Keep gapless albums intact", "With a blend on, one album's songs chain into each other with no pause rather than running into each other, the way live sets and gapless albums were pressed.")
         };

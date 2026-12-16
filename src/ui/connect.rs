@@ -977,12 +977,12 @@ fn render_main(app: &mut App, ui: &mut Ui) {
 
     // This computer, all of it: one name for every end, the Android companion's
     // switch, and whether its song files are offered to phones.
-    section_label_devices(ui, "Options");
+    section_label_devices(ui, tr!("ui-options"));
     settings_card(ui, |ui| {
         let link_name = app.connect.link.name();
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("This computer").font(theme::semibold(13.5)).color(theme::text()));
+            ui.label(RichText::new(tr!("settings-this-computer")).font(theme::semibold(13.5)).color(theme::text()));
             ui.add_space(6.0);
             input_box(ui, &mut app.connect.device_name_draft, &link_name, 40, ui.available_width() - 150.0);
             let changed = app.connect.device_name_draft.trim() != link_name.trim()
@@ -991,7 +991,7 @@ fn render_main(app: &mut App, ui: &mut Ui) {
                 // stays up, so the fix is a click and not a different name
                 // first.
                 || app.connect.device_name_owed;
-            if action_pill(ui, egui::Id::new("dev-name-save"), "Save", false, changed).clicked() && changed {
+            if action_pill(ui, egui::Id::new("dev-name-save"), tr!("settings-save"), false, changed).clicked() && changed {
                 let name = app.connect.device_name_draft.trim().to_owned();
                 match app.connect.host.set_device_name(&name) {
                     // The host's own saved name is what both integrations then
@@ -1245,7 +1245,7 @@ fn render_add(app: &mut App, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     input_box(ui, &mut app.connect.pin_input, "4–6 digit PIN", 6, 120.0);
                     let dirty = app.connect.pin_input.trim() != snap.pin;
-                    if pill(ui, "Save", None, dirty).clicked() {
+                    if pill(ui, tr!("settings-save"), None, dirty).clicked() {
                         let raw = app.connect.pin_input.clone();
                         match app.connect.host.set_custom_pin(&raw) {
                             Ok(saved) => {
@@ -1294,7 +1294,7 @@ fn render_add(app: &mut App, ui: &mut Ui) {
                         let full = format!("{addr}:{}", snap.port);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&full).font(theme::semibold(13.5)).color(theme::text()));
-                            if pill(ui, "Copy", Some(icon::COPY), false).clicked() {
+                            if pill(ui, tr!("settings-copy"), Some(icon::COPY), false).clicked() {
                                 ui.ctx().copy_text(full);
                                 app.toast("Copied address");
                             }

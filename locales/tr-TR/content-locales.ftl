@@ -1,0 +1,21 @@
+### Names in the Song info language and country pickers.
+content-language-ar = Arapça
+content-language-de = Almanca
+content-language-en = İngilizce (Amerika Birleşik Devletleri)
+content-language-es = İspanyolca (İspanya)
+content-language-fr = Fransızca
+content-language-hi = Hintçe
+content-language-id = Endonezce
+content-language-it = İtalyanca
+content-language-ja = Japonca
+content-language-ko = Korece
+content-language-nl = Felemenkçe
+content-language-pl = Lehçe
+content-language-pt = Portekizce (Brezilya)
+content-language-ru = Rusça
+content-language-th = Tayca
+content-language-tr = Türkçe
+content-language-uk = Ukraynaca
+content-language-vi = Vietnamca
+content-language-zh-cn = Çince (Basitleştirilmiş)
+content-language-zh-tw = Çince (Geleneksel)

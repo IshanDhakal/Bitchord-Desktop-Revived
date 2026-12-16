@@ -1,0 +1,19 @@
+### App interface.
+
+jam-start = セッションを開始
+jam-end = セッションを終了
+jam-leave = セッションから退出
+jam-guest = ゲスト
+jam-start-button = 開始
+jam-join-desc = ホストから届いたコードを入力するか、共有リンクを開いてください。
+jam-join-button = 参加
+jam-connecting = 接続中…
+jam-reconnecting = 接続が切れました。再接続中…
+jam-share-code = コードまたはリンクを友達に共有
+jam-copy-code = コードをコピー
+jam-code-copied = コードをコピーしました
+jam-leave-desc = 自分のプレーヤーで再生を続けます。
+jam-leave-button = 退出
+jam-people = 参加者
+jam-host = ホスト
+jam-became-host = あなたがホストになりました

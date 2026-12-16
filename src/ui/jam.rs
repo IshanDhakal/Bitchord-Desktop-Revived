@@ -193,7 +193,7 @@ fn my_name(app: &App) -> String {
         .flatten()
         .map(|n| n.trim().to_owned())
         .find(|n| !n.is_empty())
-        .unwrap_or_else(|| "Guest".to_owned())
+        .unwrap_or_else(|| tr!("jam-guest").to_owned())
 }
 
 /// A new session, keeping what the page holds: the typed code, the name, and what we've
@@ -398,7 +398,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
     if promoted {
         // The queue is ours now: hidden explicit songs leave it.
         app.queue.drop_explicit();
-        app.toast("You're the host now");
+        app.toast(tr!("jam-became-host"));
     }
     app.jam.party = party.clone();
     if !app.jam.ready || app.jam.reconnecting {
@@ -835,7 +835,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
         ui.add_space(((avail - w) / 2.0).max(0.0));
         ui.vertical(|ui| {
             ui.set_width(w);
-            page_title(ui, "Listen together");
+            page_title(ui, tr!("nav-listen-together"));
             ui.add_space(6.0);
             if app.jam.active() {
                 room(app, ui);
@@ -876,7 +876,7 @@ fn lobby(app: &mut App, ui: &mut Ui) {
     section_label(ui, "Start a party", None);
     settings_card(ui, |ui| {
         setting_row(ui, "Whatever you're playing comes with you", Some("You get a code and a link to share."), |ui| {
-            if pill(ui, "Start", Some(icon::USERS), true).clicked() {
+            if pill(ui, tr!("jam-start-button"), Some(icon::USERS), true).clicked() {
                 start(app);
             }
         });
@@ -886,12 +886,12 @@ fn lobby(app: &mut App, ui: &mut Ui) {
         ui.add_space(12.0);
         ui.label(RichText::new("Party code").font(theme::semibold(14.5)).color(theme::text()));
         ui.add_space(3.0);
-        dim(ui, "Type the code from the host, or open the link they shared.");
+        dim(ui, tr!("jam-join-desc"));
         ui.add_space(10.0);
         let mut join_now = false;
         // Button on the right edge, the field filling the rest, both one height.
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 42.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            join_now |= pill(ui, "Join", None, true).clicked();
+            join_now |= pill(ui, tr!("jam-join-button"), None, true).clicked();
             ui.add_space(10.0);
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
             ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
@@ -923,7 +923,7 @@ fn lobby(app: &mut App, ui: &mut Ui) {
     });
     section_label(ui, "You", None);
     settings_card(ui, |ui| {
-        let hint = app.account_name.clone().unwrap_or_else(|| "Guest".to_owned());
+        let hint = app.account_name.clone().unwrap_or_else(|| tr!("jam-guest").to_owned());
         setting_row(ui, "Name in parties", Some("What others see. Empty uses your account name."), |ui| {
             settings_field(ui, &mut app.jam.name, &hint, 32);
         });
@@ -937,16 +937,16 @@ fn lobby(app: &mut App, ui: &mut Ui) {
 fn room(app: &mut App, ui: &mut Ui) {
     let (code, host, max, people) = (app.jam.party.code.clone(), app.jam.is_host(), app.jam.party.max_members.max(2), app.jam.party.members.len());
     let status = if !app.jam.ready {
-        Some("Connecting…")
+        Some(tr!("jam-connecting"))
     } else if app.jam.reconnecting {
-        Some("Connection lost, reconnecting…")
+        Some(tr!("jam-reconnecting"))
     } else {
         None
     };
     let (song, started_by, mine) = (app.jam.party.title.clone(), app.jam.party.who.clone(), app.jam.party.my_name.clone());
     settings_card(ui, |ui| {
         ui.add_space(16.0);
-        dim(ui, if host { "Share this code or link with friends" } else { "You're in the party" });
+        dim(ui, if host { tr!("jam-share-code") } else { "You're in the party" });
         ui.add_space(6.0);
         let spaced: String = code.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
         ui.label(RichText::new(if spaced.is_empty() { "…".to_owned() } else { spaced }).font(theme::bold(40.0)).color(theme::text()));
@@ -964,14 +964,14 @@ fn room(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(10.0);
         let link = crate::jam::share_link(&app.jam_server, &code);
-        if pill(ui, "Copy link", Some(icon::LINK), true).clicked() {
+        if pill(ui, tr!("ui-copy-link"), Some(icon::LINK), true).clicked() {
             app.share_pending = Some(link.clone());
-            app.toast("Link copied");
+            app.toast(tr!("status-link-copied"));
         }
         ui.add_space(8.0);
-        if pill(ui, "Copy code", Some(icon::COPY), false).clicked() {
+        if pill(ui, tr!("jam-copy-code"), Some(icon::COPY), false).clicked() {
             app.share_pending = Some(code.clone());
-            app.toast("Code copied");
+            app.toast(tr!("jam-code-copied"));
         }
         ui.add_space(8.0);
         dim(ui, &link);
@@ -992,14 +992,14 @@ fn room(app: &mut App, ui: &mut Ui) {
             setting_row(ui, "Following the party", Some(desc), |_| {});
         }
         divider(ui);
-        setting_row(ui, "Leave the party", Some("The music keeps playing here, on your own."), |ui| {
-            if pill(ui, "Leave", Some(icon::LOG_OUT), false).clicked() {
+        setting_row(ui, "Leave the party", Some(tr!("jam-leave-desc")), |ui| {
+            if pill(ui, tr!("jam-leave-button"), Some(icon::LOG_OUT), false).clicked() {
                 leave(app);
             }
         });
     });
 
-    section_label(ui, "People", Some(&format!("{people} of {max} listening")));
+    section_label(ui, tr!("jam-people"), Some(&format!("{people} of {max} listening")));
     settings_card(ui, |ui| {
         ui.add_space(6.0);
         let (members, you, host_id) = (app.jam.party.members.clone(), app.jam.party.you.clone(), app.jam.party.host.clone());
@@ -1010,7 +1010,7 @@ fn room(app: &mut App, ui: &mut Ui) {
             let name = format!("{}{}{}", m.name, if m.id == you { " (you)" } else { "" }, if m.connected { "" } else { " · away" });
             ui.painter().text(pos2(rect.left() + 34.0, rect.center().y), Align2::LEFT_CENTER, name, theme::semibold(14.5), if m.connected { theme::text() } else { theme::text_dim() });
             if is_host {
-                ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), Align2::RIGHT_CENTER, "Host", theme::regular(12.5), theme::text_dim());
+                ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), Align2::RIGHT_CENTER, tr!("jam-host"), theme::regular(12.5), theme::text_dim());
             } else if host && m.id != you {
                 let btn = egui::Rect::from_min_max(
                     pos2(rect.right() - 60.0, rect.center().y - 13.0),

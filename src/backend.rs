@@ -193,7 +193,7 @@ impl Req {
             Req::ArtistVideos(_) => "Finding live shows and videos",
             Req::Explore(_) => "Loading new",
             Req::Mood(_) => "Loading the category",
-            Req::Search(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => "Search",
+            Req::Search(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => tr!("settings-search"),
             Req::Suggest { .. } => "Suggest",
             Req::ForgetSearch(_) => "Removing the search",
             Req::Album { .. } => "Loading album",
@@ -203,40 +203,40 @@ impl Req {
             Req::Library => "Loading library",
             Req::History => "Loading history",
             Req::Uploads => "Loading uploads",
-            Req::Account => "Account",
+            Req::Account => tr!("settings-account"),
             Req::Channels => "Channels",
-            Req::SwitchChannel { .. } => "Switching channel",
+            Req::SwitchChannel { .. } => tr!("backend-channel-switch"),
             Req::ServerQueue => "Queue from other devices",
-            Req::SongRating { .. } => "Song rating",
+            Req::SongRating { .. } => tr!("backend-rating"),
             Req::Upload(_) => "Upload",
-            Req::Download { .. } | Req::DownloadMany { .. } => "Download",
-            Req::Lyrics(_) => "Lyrics",
+            Req::Download { .. } | Req::DownloadMany { .. } => tr!("settings-download"),
+            Req::Lyrics(_) => tr!("settings-lyrics"),
             Req::Segments { .. } => "SponsorBlock",
-            Req::LyricsExtras { .. } => "Translation",
+            Req::LyricsExtras { .. } => tr!("settings-translation"),
             Req::Art { .. } => "Art",
             Req::Canvas { .. } => "Animated cover",
             Req::SpotifyCanvas { .. } => "Spotify canvas",
             Req::ArtistSignature { .. } => "Artist signature",
             Req::Radio { .. } | Req::AutoRadio { .. } => "Loading radio",
-            Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } => "Comments",
-            Req::Link { .. } => "Open link",
-            Req::PlayCollection { .. } => "Playback",
-            Req::Play { .. } => "Playback",
+            Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } => tr!("player-comments"),
+            Req::Link { .. } => tr!("link-open"),
+            Req::PlayCollection { .. } => tr!("settings-playback"),
+            Req::Play { .. } => tr!("settings-playback"),
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => "Prefetch",
-            Req::VideoStream { .. } | Req::MusicVideo(_) => "Video",
-            Req::Like { .. } | Req::LikeMany { .. } | Req::Unlike(_) => "Like",
-            Req::CreatePlaylist { .. } => "Create playlist",
-            Req::EditPlaylist { .. } => "Edit playlist",
-            Req::AddToPlaylist { .. } => "Add to playlist",
-            Req::RemoveFromPlaylist { .. } => "Remove from playlist",
-            Req::DeletePlaylist(_) => "Delete playlist",
+            Req::VideoStream { .. } | Req::MusicVideo(_) => tr!("ui-video"),
+            Req::Like { .. } | Req::LikeMany { .. } | Req::Unlike(_) => tr!("ui-like"),
+            Req::CreatePlaylist { .. } => tr!("transfer-create-playlist"),
+            Req::EditPlaylist { .. } => tr!("dialog-edit-playlist"),
+            Req::AddToPlaylist { .. } => tr!("ui-add-playlist"),
+            Req::RemoveFromPlaylist { .. } => tr!("ui-remove-playlist"),
+            Req::DeletePlaylist(_) => tr!("dialog-delete-playlist"),
             Req::Collaboration(_) => "Loading collaboration",
             Req::SetCollaboration { .. } => "Collaboration",
-            Req::SaveCollection { .. } => "Save to library",
+            Req::SaveCollection { .. } => tr!("ui-save-library"),
             Req::SortPlaylist { .. } => "Sort playlist",
-            Req::Subscribe { .. } => "Subscribe",
-            Req::SetCookie(_) => "Sign in",
-            Req::Logout => "Sign out",
+            Req::Subscribe { .. } => tr!("ui-subscribe"),
+            Req::SetCookie(_) => tr!("nav-sign-in"),
+            Req::Logout => tr!("settings-sign-out"),
         }
     }
 
@@ -1140,7 +1140,7 @@ impl Backend {
     /// Act as another of the account's channels. Not while likes of a selection or a
     /// transfer are running: they'd go on as the new channel.
     async fn switch_channel(&self, page_id: Option<String>, epoch: u64) -> anyhow::Result<u64> {
-        let _likes = LIKES.try_lock().map_err(|_| anyhow::anyhow!("Wait until the likes going through are done"))?;
+        let _likes = LIKES.try_lock().map_err(|_| anyhow::anyhow!(tr!("backend-channel-wait-likes")))?;
         // A Premium check running now is for the old channel: let it finish, then forget it.
         let mut premium = self.premium.lock().await;
         let epoch = self.api.switch_channel(page_id, epoch)?;
@@ -1279,7 +1279,7 @@ impl Backend {
                 Err(e) if e.is_panic() => {
                     log::error!("{what}: request panicked");
                     match (play_gen, subscribe) {
-                        (Some(generation), _) => Some(Resp::PlayError { generation, msg: "YouTube didn't respond properly".into(), offer_backup_at: None }),
+                        (Some(generation), _) => Some(Resp::PlayError { generation, msg: tr!("backend-unexpected-reply").into(), offer_backup_at: None }),
                         (_, Some((channel_id, on))) => Some(Resp::Subscribed { channel_id, on, ok: false }),
                         _ => (!quiet).then(|| Resp::Error(format!("{what} failed: YouTube didn't respond properly"))),
                     }
@@ -1695,7 +1695,7 @@ impl Backend {
                 Req::Link { link, to } => {
                     let found = match self.follow(&link, to, me).await {
                         Ok(Some(to)) => Ok(to),
-                        Ok(None) => Err("Nothing was found behind that link".to_owned()),
+                        Ok(None) => Err(tr!("link-not-found").to_owned()),
                         Err(e) => {
                             log::warn!("Open link failed: {e:#}");
                             Err(format!("Open link failed: {e}"))
@@ -1774,26 +1774,26 @@ impl Backend {
                         };
                         if let Err(e) = changed.await {
                             log::warn!("playlist picture failed: {e:#}");
-                            let _ = self.tx.send(Resp::PlaylistChanged { id, message: "Playlist updated" });
+                            let _ = self.tx.send(Resp::PlaylistChanged { id, message: "status-playlist-updated" });
                             return Ok(Some(Resp::Error(format!("Change picture failed: {e}"))));
                         }
                     }
-                    Resp::PlaylistChanged { id, message: "Playlist updated" }
+                    Resp::PlaylistChanged { id, message: "status-playlist-updated" }
                 }
                 Req::AddToPlaylist { playlist_id, tracks, duplicates } => {
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
                     match ytm::add_videos(api, &playlist_id, &video_ids, duplicates).await {
-                        Ok(true) => Resp::PlaylistChanged { id: playlist_id, message: "Added to playlist" },
+                        Ok(true) => Resp::PlaylistChanged { id: playlist_id, message: "status-playlist-added" },
                         Ok(false) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
                         Err(e) => return Err(e.context("Adding to the playlist failed")),
                     }
                 }
                 Req::RemoveFromPlaylist { playlist_id, items } => {
                     ytm::remove_videos(api, &playlist_id, &items).await?;
-                    Resp::PlaylistChanged { id: playlist_id, message: "Removed from playlist" }
+                    Resp::PlaylistChanged { id: playlist_id, message: "status-removed-playlist" }
                 }
                 Req::DeletePlaylist(id) => match ytm::delete_playlist(api, &id).await {
-                    Ok(_) => Resp::PlaylistChanged { id, message: "Playlist deleted" },
+                    Ok(_) => Resp::PlaylistChanged { id, message: "status-playlist-deleted" },
                     Err(e) => {
                         log::warn!("deleting playlist {id}: {e:#}");
                         Resp::DeleteFailed { error: format!("Couldn't delete the playlist: {e}") }
@@ -1806,14 +1806,14 @@ impl Backend {
                 }
                 Req::SaveCollection { id, save } => {
                     ytm::save_collection(api, &id, save).await?;
-                    Resp::PlaylistChanged { id, message: if save { "Saved to library" } else { "Removed from library" } }
+                    Resp::PlaylistChanged { id, message: if save { "status-library-saved" } else { "status-library-removed" } }
                 }
                 // A failure is answered too, so the Sort button comes back.
                 Req::SortPlaylist { id, actions } => match ytm::sort_playlist(api, &id, actions).await {
-                    Ok(()) => Resp::PlaylistChanged { id, message: "Playlist sorted" },
+                    Ok(()) => Resp::PlaylistChanged { id, message: "status-playlist-sorted" },
                     Err(e) => {
                         log::warn!("sort playlist failed: {e:#}");
-                        Resp::PlaylistChanged { id, message: "Couldn't sort the playlist" }
+                        Resp::PlaylistChanged { id, message: "status-playlist-sort-failed" }
                     }
                 },
                 Req::MusicVideo(song) => Resp::MusicVideo { video: self.music_video(&song).await?, song: song.id },
@@ -4208,30 +4208,6 @@ fn saved_playlist_visible(card: &Card) -> bool {
     card.target != Target::Playlist("SE".into()) || card.subtitle.split_whitespace().any(|w| w.parse::<u64>().is_ok_and(|n| n > 0))
 }
 
-pub fn compact(n: u64) -> String {
-    if n < 1_000 {
-        return n.to_string();
-    }
-    let units = [(1e3, "K"), (1e6, "M"), (1e9, "B")];
-    // The unit the number rounds into: 999,950 is "1M", not "1000K".
-    let mut at = match n {
-        1_000..1_000_000 => 0,
-        1_000_000..1_000_000_000 => 1,
-        _ => 2,
-    };
-    let rounded = |at: usize| {
-        let v = n as f64 / units[at].0;
-        // "6M", not "6.0M"; three significant figures and up need no decimal.
-        if v >= 99.95 { format!("{v:.0}") } else { format!("{v:.1}") }
-    };
-    let mut s = rounded(at);
-    if at + 1 < units.len() && s.parse::<f64>().is_ok_and(|v| v >= 1000.0) {
-        at += 1;
-        s = rounded(at);
-    }
-    format!("{}{}", s.strip_suffix(".0").unwrap_or(&s), units[at].1)
-}
-
 // Larger art URL for the background / now-playing view. Only what can be fetched:
 // Discord and the OS's own fetchers take a URL, and a local song's cover isn't one.
 pub fn art_url(t: &Track) -> Option<String> {
@@ -4468,26 +4444,5 @@ mod download_queue_tests {
         assert_eq!(q.more_workers(), 0);
         while q.next().is_some() {}
         assert_eq!(q.workers, DOWNLOADS_AT_ONCE.min(3) - 1);
-    }
-}
-
-#[cfg(test)]
-mod compact_tests {
-    use super::compact;
-
-    #[test]
-    fn counts_round_into_the_next_unit() {
-        assert_eq!(compact(999), "999");
-        assert_eq!(compact(1_000), "1K");
-        assert_eq!(compact(1_260), "1.3K");
-        assert_eq!(compact(99_960), "100K");
-        assert_eq!(compact(123_456), "123K");
-        assert_eq!(compact(999_499), "999K");
-        assert_eq!(compact(999_500), "1M");
-        assert_eq!(compact(999_950), "1M");
-        assert_eq!(compact(6_000_000), "6M");
-        assert_eq!(compact(999_960_000), "1B");
-        assert_eq!(compact(3_600_000_000), "3.6B");
-        assert_eq!(compact(1_234_000_000_000), "1234B");
     }
 }

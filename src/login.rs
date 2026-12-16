@@ -39,9 +39,9 @@ impl Site {
 
     fn title(self) -> &'static str {
         match self {
-            Site::Google => "Sign in to YouTube Music",
-            Site::Spotify => "Sign in to Spotify",
-            Site::Discord => "Connect Discord",
+            Site::Google => tr!("login-youtube"),
+            Site::Spotify => tr!("transfer-sign-in-spotify"),
+            Site::Discord => tr!("login-discord"),
         }
     }
 
@@ -108,6 +108,8 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
                 }
                 cmd.arg(site.flag())
                     .arg(&profile_dir)
+                    // The language picked in Settings, so the child's own words come in it.
+                    .arg(crate::i18n::current())
                     .stdin(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .output()

@@ -2156,7 +2156,7 @@ impl LinkHub {
         for f in list {
             let Some(fid) = f.get("id").and_then(|v| v.as_str()).map(str::to_string) else { continue };
             files.push(RemoteFile {
-                song: Track { id: fid, title: f.get("title").and_then(|v| v.as_str()).unwrap_or("Song").to_owned(), ..Track::default() },
+                song: Track { id: fid, title: f.get("title").and_then(|v| v.as_str()).unwrap_or(tr!("ui-song")).to_owned(), ..Track::default() },
                 bytes: f.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
                 mime: f.get("mime").and_then(|v| v.as_str()).unwrap_or("audio/mp4").to_string(),
                 local: f.get("local").and_then(|v| v.as_bool()).unwrap_or(false),

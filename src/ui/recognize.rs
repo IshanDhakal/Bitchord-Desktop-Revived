@@ -178,7 +178,7 @@ pub(super) fn popout(app: &mut App, ctx: &egui::Context) {
     }
     let Some(v) = view(app) else { return };
     let mut builder = ViewportBuilder::default()
-        .with_title("Recognize song · Experimental")
+        .with_title(tr!("recognize-overline"))
         .with_inner_size(SIZE)
         .with_resizable(false)
         .with_decorations(false)
@@ -258,11 +258,11 @@ fn view(app: &App) -> Option<View> {
         // What Play and Add to playlist would take, not what Shazam named.
         (_, Some(t)) => (t.title.clone(), t.artist_line()),
         (Phase::Unsure(h, _), _) => (h.title.clone(), h.artist.clone()),
-        (Phase::Listening { hearing: false }, _) => ("Waiting for sound…".into(), "Play the song in another app".into()),
-        (Phase::Listening { hearing: true }, _) => ("Listening…".into(), "Hearing it, keep it playing".into()),
-        (Phase::Identifying, _) => ("Identifying…".into(), "Asking Shazam".into()),
-        (Phase::Failed(p), _) => ("Couldn't recognize it".into(), problem(p)),
-        _ => ("No match".into(), "Shazam doesn't know this one".into()),
+        (Phase::Listening { hearing: false }, _) => (tr!("recognize-waiting").into(), tr!("recognize-waiting-line").into()),
+        (Phase::Listening { hearing: true }, _) => (tr!("recognize-listening").into(), tr!("recognize-listening-line").into()),
+        (Phase::Identifying, _) => (tr!("recognize-identifying").into(), tr!("recognize-identifying-line").into()),
+        (Phase::Failed(p), _) => (tr!("recognize-failed").into(), problem(p)),
+        _ => (tr!("recognize-no-match").into(), tr!("recognize-no-match-line").into()),
     };
     let pulse = match phase {
         Phase::Listening { hearing: true } => Some(1.1),
@@ -340,10 +340,10 @@ fn card(app: &App, ui: &mut Ui, r: Rect, v: &View, radius: f32) -> Out {
         let row = Rect::from_min_max(pos2(x0, cy - 18.0), pos2(x1, cy + 18.0));
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row.spacing_mut().item_spacing.x = 8.0;
-        out.play = v.playable && widgets::pill(&mut row, "Play", Some(icon::PLAY), true).clicked();
-        out.playlist = widgets::pill(&mut row, "Add to playlist", Some(icon::LIST_PLUS), false).clicked();
+        out.play = v.playable && widgets::pill(&mut row, tr!("recognize-play"), Some(icon::PLAY), true).clicked();
+        out.playlist = widgets::pill(&mut row, tr!("recognize-playlist"), Some(icon::LIST_PLUS), false).clicked();
     } else if v.played {
-        widgets::text_at(ui, pos2(x0, cy - 7.0), "Now playing", theme::semibold(11.5), accent, w);
+        widgets::text_at(ui, pos2(x0, cy - 7.0), tr!("recognize-playing"), theme::semibold(11.5), accent, w);
     } else {
         meter(ui, Rect::from_min_max(pos2(x0, cy - 12.0), pos2(x1, cy + 12.0)), &v.bars, if v.failed { None } else { Some(accent) });
         if v.busy {
@@ -353,7 +353,7 @@ fn card(app: &App, ui: &mut Ui, r: Rect, v: &View, radius: f32) -> Out {
 
     // Close, as the strip's: on hover, over a backdrop so the title goes under it.
     let b = Rect::from_min_size(pos2(r.right() - 34.0, r.top() + 6.0), Vec2::splat(28.0));
-    let name = if v.busy { "Cancel" } else { "Dismiss" };
+    let name = if v.busy { tr!("recognize-cancel") } else { tr!("recognize-dismiss") };
     let resp = named(ui.interact(b, egui::Id::unique("recognize-close"), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let over = ctx.pointer_hover_pos().is_some_and(|p| r.contains(p));
     let reveal = theme::anim_bool(&ctx, "recognize-close-reveal", over || resp.has_focus(), 0.15);
@@ -449,13 +449,13 @@ fn place(app: &App, ctx: &egui::Context) -> Option<Pos2> {
 
 fn problem(p: &Problem) -> String {
     match p {
-        Problem::Unsupported => "This computer can't record what it plays".into(),
+        Problem::Unsupported => tr!("recognize-unsupported").into(),
         Problem::HeadsetOutput => "It can't listen to a headset. Switch the sound output to your speakers and try again.".into(),
-        Problem::NoDevice => "There's no sound output to listen to".into(),
-        Problem::NothingPlaying => "Nothing is playing".into(),
-        Problem::DeviceChanged => "The sound output changed. Try again.".into(),
-        Problem::Offline => "Couldn't reach Shazam. Check your connection.".into(),
-        Problem::NoAnswer => "Shazam didn't answer. Try again in a moment.".into(),
+        Problem::NoDevice => tr!("recognize-no-device").into(),
+        Problem::NothingPlaying => tr!("recognize-nothing-playing").into(),
+        Problem::DeviceChanged => tr!("recognize-device-changed").into(),
+        Problem::Offline => tr!("recognize-offline").into(),
+        Problem::NoAnswer => tr!("recognize-no-answer").into(),
         Problem::RateLimited(until) => {
             let secs = until.saturating_duration_since(std::time::Instant::now()).as_secs().max(1);
             if secs == 1 { "Shazam needs a break. Try again in 1 second.".into() } else { format!("Shazam needs a break. Try again in {secs} seconds.") }

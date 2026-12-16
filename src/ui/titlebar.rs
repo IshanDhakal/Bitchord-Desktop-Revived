@@ -53,9 +53,9 @@ impl Choice {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Automatic",
+            Self::Auto => tr!("ui-automatic"),
             Self::Own => "Bitchord's",
-            Self::System => "System's",
+            Self::System => tr!("window-system-titlebar"),
         }
     }
 
@@ -481,7 +481,7 @@ pub fn window_buttons(ctx: &egui::Context) {
             let mid = screen.top() + NOTCH_TOP + NOTCH_BUTTON.y / 2.0;
             ui.painter().vline(x, mid - 7.0..=mid + 7.0, Stroke::new(1.0, theme::glass(0.18)));
         }
-        let kinds = [(Kind::Minimize, "Minimize"), (if max { Kind::Restore } else { Kind::Maximize }, if max { "Restore" } else { "Maximize" }), (Kind::Close, "Close")];
+        let kinds = [(Kind::Minimize, tr!("window-minimize")), (if max { Kind::Restore } else { Kind::Maximize }, if max { tr!("window-restore") } else { tr!("window-maximize") }), (Kind::Close, tr!("ui-close"))];
         let left = screen.right() - NOTCH_PAD_EDGE - BUTTONS_W;
         for (i, (kind, name)) in kinds.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(left + i as f32 * (NOTCH_BUTTON.x + NOTCH_GAP), screen.top() + NOTCH_TOP), NOTCH_BUTTON);

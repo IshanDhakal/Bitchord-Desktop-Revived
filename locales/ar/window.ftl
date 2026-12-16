@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = متوقف
+ui-none = لا شيء
+ui-normal = عادي
+ui-quiet = هادئ
+ui-mode-light = فاتح
+ui-mode-dark = داكن
+ui-system = النظام
+ui-automatic = تلقائي
+window-system-titlebar = شريط النظام
+window-minimize = تصغير
+window-maximize = تكبير
+window-restore = استعادة
+window-quit = إنهاء
+window-update-available = يتوفّر تحديث
+window-release-notes-github = ملاحظات الإصدار الكاملة على GitHub
+window-current-version = الإصدار الذي تستخدمه حالياً.
+window-loading-notes = جارٍ تحميل ملاحظات الإصدار…
+window-later = لاحقاً
+window-what-changed = إليك ما تغيّر.
+window-dismiss = تجاهل
+window-all-notes = عرض كل الملاحظات
+window-got-it = حسناً
+window-package-download = نزّل ملف ‎.deb الجديد وافتحه لتثبيته فوق الإصدار الحالي.
+window-package-appimage = نزّل ملف AppImage الجديد واستخدمه بدل هذا.
+widget-pin-playlist = تثبيت قائمة التشغيل
+widget-unpin-playlist = إلغاء تثبيت قائمة التشغيل
+widget-show-in-folder = إظهار في المجلد
+palette-pages = الصفحات
+palette-actions = الإجراءات
+palette-title = لوحة الأوامر
+palette-search = البحث في الصفحات والإعدادات وقوائم التشغيل والإجراءات

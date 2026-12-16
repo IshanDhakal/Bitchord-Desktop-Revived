@@ -1,0 +1,21 @@
+### Names in the Song info language and country pickers.
+content-language-ar = Arab
+content-language-de = Jerman
+content-language-en = Inggris (AS)
+content-language-es = Spanyol (Spanyol)
+content-language-fr = Prancis
+content-language-hi = Hindi
+content-language-id = Indonesia
+content-language-it = Italia
+content-language-ja = Jepang
+content-language-ko = Korea
+content-language-nl = Belanda
+content-language-pl = Polandia
+content-language-pt = Portugis (Brasil)
+content-language-ru = Rusia
+content-language-th = Thai
+content-language-tr = Turki
+content-language-uk = Ukraina
+content-language-vi = Vietnam
+content-language-zh-cn = Tionghoa (Sederhana)
+content-language-zh-tw = Tionghoa (Tradisional)

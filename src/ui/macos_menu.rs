@@ -282,13 +282,13 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     let settings_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Settings"));
     settings_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Settings\u{2026}"), Cmd::Settings, ns_string!(","), None, Some("gearshape")));
     settings_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    settings_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Account"), Cmd::SettingsAccount, ns_string!(""), None, Some("person.crop.circle")));
-    settings_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Playback"), Cmd::SettingsPlayback, ns_string!(""), None, Some("play.circle")));
+    settings_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("settings-account")), Cmd::SettingsAccount, ns_string!(""), None, Some("person.crop.circle")));
+    settings_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("settings-playback")), Cmd::SettingsPlayback, ns_string!(""), None, Some("play.circle")));
     settings_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Music sources"), Cmd::SettingsSources, ns_string!(""), None, Some("music.note.list")));
     settings_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Lyrics"), Cmd::SettingsLyrics, ns_string!(""), None, Some("quote.bubble")));
-    settings_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Appearance"), Cmd::SettingsAppearance, ns_string!(""), None, Some("paintbrush")));
-    settings_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("General"), Cmd::SettingsGeneral, ns_string!(""), None, Some("gear")));
-    settings_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Keyboard shortcuts"), Cmd::SettingsShortcuts, ns_string!(""), None, Some("keyboard")));
+    settings_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("settings-appearance")), Cmd::SettingsAppearance, ns_string!(""), None, Some("paintbrush")));
+    settings_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("settings-general")), Cmd::SettingsGeneral, ns_string!(""), None, Some("gear")));
+    settings_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("settings-keyboard-shortcuts")), Cmd::SettingsShortcuts, ns_string!(""), None, Some("keyboard")));
     let settings_item = std_item(mtm, ns_string!("Settings"), None, ns_string!(""), None);
     set_symbol(&settings_item, "gearshape");
     settings_item.setSubmenu(Some(&settings_menu));
@@ -351,8 +351,8 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     // 3. Edit
     // Standard responder actions let native controls handle them while staying disabled
     // over winit's view so Cmd+Z/X/C/V/A pass straight through to egui's text inputs.
-    let edit_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Edit"));
-    edit_menu.addItem(&std_item(mtm, ns_string!("Undo"), Some(sel!(undo:)), ns_string!("z"), None));
+    let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(tr!("ui-edit")));
+    edit_menu.addItem(&std_item(mtm, &NSString::from_str(tr!("ui-undo")), Some(sel!(undo:)), ns_string!("z"), None));
     edit_menu.addItem(&std_item(
         mtm,
         ns_string!("Redo"),
@@ -362,15 +362,15 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     ));
     edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
     edit_menu.addItem(&std_item(mtm, ns_string!("Cut"), Some(sel!(cut:)), ns_string!("x"), None));
-    edit_menu.addItem(&std_item(mtm, ns_string!("Copy"), Some(sel!(copy:)), ns_string!("c"), None));
+    edit_menu.addItem(&std_item(mtm, &NSString::from_str(tr!("settings-copy")), Some(sel!(copy:)), ns_string!("c"), None));
     edit_menu.addItem(&std_item(mtm, ns_string!("Paste"), Some(sel!(paste:)), ns_string!("v"), None));
     edit_menu.addItem(&std_item(mtm, ns_string!("Select All"), Some(sel!(selectAll:)), ns_string!("a"), None));
     edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
     edit_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Find\u{2026}"), Cmd::Search, ns_string!(""), None, Some("magnifyingglass")));
-    add_submenu(mtm, &menubar, ns_string!("Edit"), &edit_menu);
+    add_submenu(mtm, &menubar, &NSString::from_str(tr!("ui-edit")), &edit_menu);
 
     // 4. Song
-    let song_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Song"));
+    let song_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(tr!("ui-song")));
     song_menu.setAutoenablesItems(false);
     let like = cmd_item(mtm, target_obj, ns_string!("Like Song"), Cmd::Like, ns_string!(""), None, Some("heart"));
     let add_to_playlist = cmd_item(mtm, target_obj, ns_string!("Add to Playlist\u{2026}"), Cmd::AddToPlaylist, ns_string!(""), None, Some("text.badge.plus"));
@@ -385,31 +385,31 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     song_menu.addItem(&share_song);
     song_menu.addItem(&NSMenuItem::separatorItem(mtm));
     song_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Recognize Song"), Cmd::Recognize, ns_string!(""), None, Some("waveform.badge.magnifyingglass")));
-    add_submenu(mtm, &menubar, ns_string!("Song"), &song_menu);
+    add_submenu(mtm, &menubar, &NSString::from_str(tr!("ui-song")), &song_menu);
 
     // 5. View
     let view_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("View"));
     view_menu.setAutoenablesItems(false);
-    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Home"), Cmd::Home, ns_string!(""), None, Some("house")));
-    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Explore"), Cmd::Explore, ns_string!(""), None, Some("safari")));
+    view_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("settings-home")), Cmd::Home, ns_string!(""), None, Some("house")));
+    view_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("nav-explore")), Cmd::Explore, ns_string!(""), None, Some("safari")));
 
-    let lib_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Library"));
-    lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Playlists"), Cmd::LibPlaylists, ns_string!(""), None, Some("music.note.list")));
-    lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Liked Songs"), Cmd::LibLiked, ns_string!(""), None, Some("heart")));
+    let lib_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(tr!("nav-library")));
+    lib_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("nav-playlists")), Cmd::LibPlaylists, ns_string!(""), None, Some("music.note.list")));
+    lib_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("transfer-liked-songs")), Cmd::LibLiked, ns_string!(""), None, Some("heart")));
     lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Saved Songs"), Cmd::LibSaved, ns_string!(""), None, Some("music.note")));
-    lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Albums"), Cmd::LibAlbums, ns_string!(""), None, Some("square.stack")));
-    lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Artists"), Cmd::LibArtists, ns_string!(""), None, Some("music.mic")));
-    lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("History"), Cmd::LibHistory, ns_string!(""), None, Some("clock")));
-    lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Uploads"), Cmd::LibUploads, ns_string!(""), None, Some("icloud")));
-    let lib_item = std_item(mtm, ns_string!("Library"), None, ns_string!(""), None);
+    lib_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("nav-albums")), Cmd::LibAlbums, ns_string!(""), None, Some("square.stack")));
+    lib_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("nav-artists")), Cmd::LibArtists, ns_string!(""), None, Some("music.mic")));
+    lib_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("nav-history")), Cmd::LibHistory, ns_string!(""), None, Some("clock")));
+    lib_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("nav-uploads")), Cmd::LibUploads, ns_string!(""), None, Some("icloud")));
+    let lib_item = std_item(mtm, &NSString::from_str(tr!("nav-library")), None, ns_string!(""), None);
     set_symbol(&lib_item, "books.vertical");
     lib_item.setSubmenu(Some(&lib_menu));
     view_menu.addItem(&lib_item);
 
-    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Downloads"), Cmd::Downloads, ns_string!(""), None, Some("arrow.down.circle")));
+    view_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("settings-downloads")), Cmd::Downloads, ns_string!(""), None, Some("arrow.down.circle")));
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Back"), Cmd::Back, ns_string!(""), None, Some("chevron.left")));
-    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Forward"), Cmd::Forward, ns_string!(""), None, Some("chevron.right")));
+    view_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("nav-back")), Cmd::Back, ns_string!(""), None, Some("chevron.left")));
+    view_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("nav-forward")), Cmd::Forward, ns_string!(""), None, Some("chevron.right")));
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     let queue = cmd_item(mtm, target_obj, ns_string!("Show Playing Next"), Cmd::Queue, ns_string!(""), None, Some("list.bullet"));
@@ -437,30 +437,30 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     let seek_fwd = cmd_item(mtm, target_obj, ns_string!("Seek Forward"), Cmd::SeekForward, ns_string!(""), None, Some("goforward.5"));
     let seek_bwd = cmd_item(mtm, target_obj, ns_string!("Seek Backward"), Cmd::SeekBackward, ns_string!(""), None, Some("gobackward.5"));
 
-    let shuffle_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Shuffle"));
+    let shuffle_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(tr!("ui-shuffle")));
     let shuffle_on = cmd_item(mtm, target_obj, ns_string!("On"), Cmd::ShuffleOn, ns_string!(""), None, None);
     let shuffle_off = cmd_item(mtm, target_obj, ns_string!("Off"), Cmd::ShuffleOff, ns_string!(""), None, None);
     shuffle_menu.addItem(&shuffle_on);
     shuffle_menu.addItem(&shuffle_off);
-    let shuffle_item = std_item(mtm, ns_string!("Shuffle"), None, ns_string!(""), None);
+    let shuffle_item = std_item(mtm, &NSString::from_str(tr!("ui-shuffle")), None, ns_string!(""), None);
     set_symbol(&shuffle_item, "shuffle");
     shuffle_item.setSubmenu(Some(&shuffle_menu));
 
-    let repeat_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Repeat"));
+    let repeat_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(tr!("ui-repeat")));
     let repeat_off = cmd_item(mtm, target_obj, ns_string!("Off"), Cmd::RepeatOff, ns_string!(""), None, None);
     let repeat_all = cmd_item(mtm, target_obj, ns_string!("All"), Cmd::RepeatAll, ns_string!(""), None, None);
     let repeat_one = cmd_item(mtm, target_obj, ns_string!("One"), Cmd::RepeatOne, ns_string!(""), None, None);
     repeat_menu.addItem(&repeat_off);
     repeat_menu.addItem(&repeat_all);
     repeat_menu.addItem(&repeat_one);
-    let repeat_item = std_item(mtm, ns_string!("Repeat"), None, ns_string!(""), None);
+    let repeat_item = std_item(mtm, &NSString::from_str(tr!("ui-repeat")), None, ns_string!(""), None);
     set_symbol(&repeat_item, "repeat");
     repeat_item.setSubmenu(Some(&repeat_menu));
 
     let clear_queue = cmd_item(mtm, target_obj, ns_string!("Clear Queue"), Cmd::ClearQueue, ns_string!(""), None, Some("trash"));
     let vol_up = cmd_item(mtm, target_obj, ns_string!("Increase Volume"), Cmd::VolumeUp, ns_string!(""), None, Some("speaker.plus"));
     let vol_down = cmd_item(mtm, target_obj, ns_string!("Decrease Volume"), Cmd::VolumeDown, ns_string!(""), None, Some("speaker.minus"));
-    let mute = cmd_item(mtm, target_obj, ns_string!("Mute"), Cmd::Mute, ns_string!(""), None, Some("speaker.slash"));
+    let mute = cmd_item(mtm, target_obj, &NSString::from_str(tr!("ui-mute")), Cmd::Mute, ns_string!(""), None, Some("speaker.slash"));
 
     controls_menu.addItem(&play_pause);
     controls_menu.addItem(&next);
@@ -479,7 +479,7 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     add_submenu(mtm, &menubar, ns_string!("Controls"), &controls_menu);
 
     // 7. Account
-    let account_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Account"));
+    let account_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(tr!("settings-account")));
     account_menu.setAutoenablesItems(false);
     let account_header = std_item(mtm, ns_string!("Not Signed In"), None, ns_string!(""), None);
     account_header.setEnabled(false);
@@ -498,18 +498,18 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     account_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Discord Settings\u{2026}"), Cmd::SettingsDiscord, ns_string!(""), None, Some("bubble.left.and.bubble.right")));
     account_menu.addItem(&NSMenuItem::separatorItem(mtm));
     account_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Transfer from Spotify\u{2026}"), Cmd::Transfer, ns_string!(""), None, Some("arrow.left.arrow.right")));
-    add_submenu(mtm, &menubar, ns_string!("Account"), &account_menu);
+    add_submenu(mtm, &menubar, &NSString::from_str(tr!("settings-account")), &account_menu);
 
     // 8. Window
     let window_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Window"));
     window_menu.setAutoenablesItems(false);
-    window_menu.addItem(&std_item(mtm, ns_string!("Minimize"), Some(sel!(performMiniaturize:)), ns_string!("m"), None));
-    window_menu.addItem(&std_item(mtm, ns_string!("Zoom"), Some(sel!(performZoom:)), ns_string!(""), None));
+    window_menu.addItem(&std_item(mtm, &NSString::from_str(tr!("window-minimize")), Some(sel!(performMiniaturize:)), ns_string!("m"), None));
+    window_menu.addItem(&std_item(mtm, &NSString::from_str(tr!("settings-zoom")), Some(sel!(performZoom:)), ns_string!(""), None));
     window_menu.addItem(&NSMenuItem::separatorItem(mtm));
     window_menu.addItem(&cmd_item(
         mtm,
         target_obj,
-        ns_string!("Equalizer"),
+        &NSString::from_str(tr!("settings-equalizer")),
         Cmd::SettingsEqualizer,
         ns_string!("e"),
         Some(NSEventModifierFlags::Option | NSEventModifierFlags::Command),
@@ -621,7 +621,8 @@ fn apply_state(h: &MenuHandle, s: &State) {
         h.sign_in_out.setTitle(ns_string!("Sign In\u{2026}"));
     }
 
-    h.play_pause.setTitle(if s.playing { ns_string!("Pause") } else { ns_string!("Play") });
+    let pause_title = if s.playing { NSString::from_str(tr!("ui-pause")) } else { NSString::from_str("Play") };
+    h.play_pause.setTitle(&pause_title);
     set_symbol(&h.play_pause, if s.playing { "pause.fill" } else { "play.fill" });
     h.next.setEnabled(s.has_track);
     h.prev.setEnabled(s.has_track);

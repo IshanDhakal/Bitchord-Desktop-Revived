@@ -322,7 +322,7 @@ impl App {
         // shuffle is the host's.
         let played = if self.jam.follows() { self.queue.replace(tracks, start, fill) } else { self.queue.replace_keeping_shuffle(tracks, start, fill) };
         if hidden {
-            self.toast(if played { "Skipped an explicit song" } else { "Nothing to play that isn't explicit" });
+            self.toast(if played { tr!("status-explicit-skipped") } else { tr!("status-no-clean-tracks") });
         }
         if !played {
             return;
@@ -1028,7 +1028,7 @@ impl App {
     pub(super) fn explicit_hidden(&mut self, t: &Track) -> bool {
         let hidden = self.hide_explicit && t.explicit;
         if hidden {
-            self.toast("Skipped an explicit song");
+            self.toast(tr!("status-explicit-skipped"));
         }
         hidden
     }

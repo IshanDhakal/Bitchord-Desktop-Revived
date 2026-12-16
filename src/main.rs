@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// First: its tr! is used everywhere after.
+#[macro_use]
+mod i18n;
 mod appicon;
 mod artist_signature;
 mod autostart;
@@ -106,7 +109,12 @@ fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
         if flag == login::FLAG || flag == login::SPOTIFY_FLAG || flag == login::DISCORD_FLAG || flag == turnstile::FLAG {
-            // The parent hands its proxy setting down through the environment.
+            // The parent hands its language as the argument after the profile dir, so
+            // the child's own words come in the language picked in Settings — set
+            // before the proxy's label can read one.
+            let language = args.next().and_then(|arg| arg.into_string().ok());
+            i18n::init(language.as_deref());
+            // And its proxy setting down through the environment.
             proxy::init(std::path::Path::new(""));
         }
         // Children are separate processes: their warnings and panics land in their
@@ -240,6 +248,9 @@ fn main() -> eframe::Result {
                 log::info!("renderer: {} works where OpenGL didn't; keeping it", renderer::api_name());
                 let _ = renderer::save(&data_dir(), renderer::Renderer::Wgpu);
             }
+            let language = cc.storage.and_then(|s| s.get_string("language")).filter(|l| !l.is_empty());
+            // Set the locale before any background work can format its first message.
+            i18n::init(language.as_deref());
             let ctx = cc.egui_ctx.clone();
             theme::install_style(&ctx);
             theme::install_fonts(&ctx, "inter");

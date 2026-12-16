@@ -1,0 +1,21 @@
+### Names in the Song info language and country pickers.
+content-language-ar = アラビア語
+content-language-de = ドイツ語
+content-language-en = 英語 (アメリカ合衆国)
+content-language-es = スペイン語 (スペイン)
+content-language-fr = フランス語
+content-language-hi = ヒンディー語
+content-language-id = インドネシア語
+content-language-it = イタリア語
+content-language-ja = 日本語
+content-language-ko = 韓国語
+content-language-nl = オランダ語
+content-language-pl = ポーランド語
+content-language-pt = ポルトガル語 (ブラジル)
+content-language-ru = ロシア語
+content-language-th = タイ語
+content-language-tr = トルコ語
+content-language-uk = ウクライナ語
+content-language-vi = ベトナム語
+content-language-zh-cn = 中国語 (簡体字)
+content-language-zh-tw = 中国語 (繁体字)

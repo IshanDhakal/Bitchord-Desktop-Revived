@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = Выкл.
+ui-none = Нет
+ui-normal = Обычный
+ui-quiet = Тихий
+ui-mode-light = Светлый
+ui-mode-dark = Тёмный
+ui-system = Из системы
+ui-automatic = Автоматически
+window-system-titlebar = Системная
+window-minimize = Свернуть
+window-maximize = Развернуть
+window-restore = Восстановить размер
+window-quit = Выход
+window-update-available = Доступно обновление
+window-release-notes-github = Полный список изменений на GitHub
+window-current-version = Текущая версия.
+window-loading-notes = Загрузка списка изменений…
+window-later = Позже
+window-what-changed = Что изменилось в этой версии.
+window-dismiss = Закрыть
+window-all-notes = Все изменения
+window-got-it = Понятно
+window-package-download = Скачайте и откройте новый файл .deb для установки.
+window-package-appimage = Скачайте новый AppImage и используйте его вместо этого.
+widget-pin-playlist = Закрепить плейлист
+widget-unpin-playlist = Открепить плейлист
+widget-show-in-folder = Показать в папке
+palette-pages = Страницы
+palette-actions = Действия
+palette-title = Палитра команд
+palette-search = Поиск страниц, настроек, плейлистов и действий
