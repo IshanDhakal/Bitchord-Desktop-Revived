@@ -1994,10 +1994,12 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         // the framebuffer blur, handed over from the card's fill as it goes —
         // riding the header's own fade, with the lyrics area left transparent.
         if bg_alpha < 0.999 {
-            let band = Rect::from_min_max(cr.min, pos2(cr.right(), cr.top() + HEADER_H * chrome));
+            let band = Rect::from_min_max(cr.min, pos2(cr.right(), cr.top() + HEADER_H))
+                .translate(vec2(0.0, -(1.0 - chrome) * HEADER_H));
             let mat = glass::Material::island(app.accent_color(), CARD_RADIUS).without_blur();
             let share = 1.0 - bg_alpha;
-            let mut band_ui = ui.new_child(egui::UiBuilder::new().max_rect(band));
+            let mut band_ui = ui.new_child(egui::UiBuilder::new().max_rect(cr));
+            band_ui.set_clip_rect(cr.intersect(ui.clip_rect()));
             band_ui.multiply_opacity(share * chrome);
             glass::paint(&band_ui, band, &mat);
         }
@@ -2016,8 +2018,11 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
             resp.clicked()
         };
         // Where it's playing from (its name opens it in the full window); keep on top, the full
-        // window and back to the pill beside it.
-        let head = top + 30.0 - (1.0 - chrome) * HEADER_H;
+        // window and back to the pill beside it. Centre inside `HEADER_H` in lyrics mode and on
+        // the transparent header capsule so the two-line source label sits evenly between the
+        // capsule edges; the opaque non-lyrics card keeps its 30 px centre over the 60 px art top.
+        let head_offset = if lyrics_mode || bg_alpha < 0.999 { HEADER_H * 0.5 } else { 30.0 };
+        let head = top + head_offset - (1.0 - chrome) * HEADER_H;
         if header_button(ui, pos2(rt - 8.0, head), if app.mini.up { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, 16.0, tr!("player-less"), false) {
             app.mini.set_card(&ctx, false);
         }
@@ -2057,7 +2062,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
             let ui = &mut from_ui;
             match app.playing_from() {
                 Some((label, name, target)) => {
-                    text_at(ui, pos2(l, head - 16.0), label, theme::regular(11.0), theme::text_faint(), head_w);
+                    text_at(ui, pos2(l, head - 15.0), label, theme::regular(11.0), theme::text_faint(), head_w);
                     let (nr, elided) = widgets::text_at_elided(ui, pos2(l, head - 1.0), &name, theme::semibold(13.0), theme::text(), head_w);
                     let sense = if live { Sense::click() } else { Sense::hover() };
                     let resp = named(ui.interact(nr, ui.scope_id().with("card-from"), sense), &name);
