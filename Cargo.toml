@@ -15,6 +15,8 @@ crossbeam-channel = "0.5.17"
 directories = "6.0.0"
 # How full the disks are (Settings › Storage's overall cards).
 fs4 = "1.1.0"
+# The interface in the listener's language, from locales/, built in (i18n.rs).
+fluent-templates = "0.15.1"
 discord-rich-presence = "1.1.0"
 eframe = { version = "0.37", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts", "links", "clipboard", "accesskit", "persistence", "wayland", "x11"] }
 egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
@@ -50,6 +52,9 @@ rquickjs = "0.14.0"
 roxmltree = "0.21.1"
 serde = { version = "1.0.229", features = ["derive"] }
 skrifa = "0.44.0"
+# The language a run starts in: the one picked in Settings, else the system's nearest
+# (i18n.rs).
+sys-locale = "0.3.2"
 # Node.js for yt-dlp, fetched when a song first needs it (node.rs): the binary out of
 # nodejs.org's .zip (Windows) or .tar.xz (macOS, Linux).
 zip = { version = "9.8.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

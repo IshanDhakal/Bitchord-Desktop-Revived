@@ -108,6 +108,8 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
                 }
                 cmd.arg(site.flag())
                     .arg(&profile_dir)
+                    // The language picked in Settings, so the child's own words come in it.
+                    .arg(crate::i18n::current())
                     .stdin(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .output()

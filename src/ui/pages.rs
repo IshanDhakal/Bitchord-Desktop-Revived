@@ -2430,6 +2430,9 @@ fn restart_reasons(app: &App) -> Vec<&'static str> {
     let dir = app.backend.data_dir();
     let opengl = renderer::active() == Renderer::OpenGl;
     let mut why = Vec::new();
+    if crate::i18n::resolve(app.language.as_deref()) != crate::i18n::current() {
+        why.push(tr!("settings-language-restart-desc"));
+    }
     // A Wayland window can only be minimized, and can't bring itself back: from the next
     // start the app opens an X11 window instead while this is on.
     if app.close_to_tray && crate::wayland_window() {
@@ -2569,6 +2572,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::Connections => {},
         SettingsTab::Discord => super::presence::settings(app, ui),
         SettingsTab::General => {
+            settings_language(app, ui);
             settings_community(ui);
             settings_window(app, ui);
         }
@@ -4380,6 +4384,48 @@ fn settings_community(ui: &mut Ui) {
         setting_row(ui, "Join the Discord server", Some("Release news as it happens, help with the app, and the talk the project runs on."), |ui| {
             if pill(ui, "Join server", Some(icon::USERS), true).clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(crate::discord::DISCORD_INVITE));
+            }
+        });
+    });
+}
+
+/// Settings › General › Language: the app's own text, from the next start. The pickers in
+/// the lyrics translation and Now playing name languages in it too.
+fn settings_language(app: &mut App, ui: &mut Ui) {
+    use crate::i18n;
+    let system = tr!("settings-language-system", language = i18n::name(i18n::resolve(None)));
+    settings_section(ui, tr!("settings-language"), None, None, |ui| {
+        setting_row(ui, tr!("settings-language"), Some(tr!("settings-language-desc")), |ui| {
+            let current = app.language.as_deref().map_or_else(|| system.clone(), i18n::name);
+            let btn = dropdown_button(ui, &current, 210.0, tr!("settings-language"));
+            let mut pick = None;
+            glass::popup(egui::Popup::menu(&btn), |ui| {
+                ui.set_width(260.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    ui.add_space(4.0);
+                    if option_row(ui, &system, app.language.is_none()).clicked() {
+                        pick = Some(None);
+                        ui.close();
+                    }
+                    for lang in i18n::LANGUAGES {
+                        let checked = app.language.as_deref() == Some(lang.locale);
+                        let row = option_row(ui, &i18n::name(lang.locale), checked);
+                        // The checked row is already in view when the menu opens from the
+                        // button; scroll it to the middle of the list otherwise.
+                        if checked && btn.clicked() {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() {
+                            pick = Some(Some(lang.locale));
+                            ui.close();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+            if let Some(l) = pick {
+                app.language = l.map(str::to_owned);
             }
         });
     });

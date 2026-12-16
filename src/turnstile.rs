@@ -59,6 +59,8 @@ pub fn obtain(profile_dir: PathBuf) -> anyhow::Result<String> {
     let out = cmd
         .arg(FLAG)
         .arg(&profile_dir)
+        // The language picked in Settings, so the child's own words come in it.
+        .arg(crate::i18n::current())
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()?;
