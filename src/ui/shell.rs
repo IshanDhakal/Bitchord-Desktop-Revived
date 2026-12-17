@@ -1708,6 +1708,19 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
             app.actions.push(Action::Seek(at(p)));
         }
     }
+    // A drag here whose target went away under it (the island's hold moving its strip,
+    // as the pill grows) ends with no drag stopped: seek to where it got to, rather than
+    // leave the line there. Only this line's drag: now playing's and the mini player's set the same.
+    let dragging = sresp.dragged_by(egui::PointerButton::Primary);
+    // A literal id, not the scope's: the bar is drawn from two places (the island's Area,
+    // and the panel under Now playing), and the drag must carry across the swap.
+    let was_id = egui::Id::new("bar-seek-was-dragged");
+    if ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(was_id), dragging))
+        && !dragging
+        && let Some(t) = app.seek_drag.take()
+    {
+        app.actions.push(Action::Seek(t));
+    }
 }
 
 /// The player bar's speed button: the speed it's at, lit (with the dot under it) when
