@@ -2821,6 +2821,8 @@ impl eframe::App for App {
         }
         // Mid-switch to or from the mini player, the frame stays as it is.
         titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));
+        // Before the mini player's early returns: its card's menu copies links too.
+        if let Some(url) = self.share_pending.take() { ctx.copy_text(url); }
         // Picture in picture comes before the rest: the video fills the window, and the
         // window keeps square corners.
         if layout == mini::Layout::Mini && mini::video_active() {
@@ -2985,7 +2987,6 @@ impl eframe::App for App {
         palette::show(self, &ctx);
         notes::card(self, &ctx);
         notes::dialog(self, &ctx);
-        if let Some(url) = self.share_pending.take() { ctx.copy_text(url); }
         shell::suggestions(self, &ctx);
         recognize::inline(self, &ctx);
         shell::toast(self, &ctx, now);
