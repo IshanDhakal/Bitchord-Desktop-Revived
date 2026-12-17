@@ -474,8 +474,9 @@ impl App {
     fn tray_single_click(&mut self, ctx: &egui::Context, frame: &eframe::Frame, assumed: &mut Option<bool>) {
         if self.queue.index.is_some() {
             let playing = assumed.unwrap_or_else(|| self.playing());
-            self.toggle_from(playing);
-            *assumed = Some(!playing);
+            if self.toggle_from(playing) {
+                *assumed = Some(!playing);
+            }
         } else {
             self.bring_back(ctx, is_wayland(frame));
         }
@@ -599,11 +600,20 @@ impl App {
                 crate::tray::Cmd::Show => self.bring_back(ctx, is_wayland(frame)),
                 crate::tray::Cmd::PlayPause => {
                     let playing = assumed_playing.unwrap_or_else(|| self.playing());
-                    self.toggle_from(playing);
-                    assumed_playing = Some(!playing);
+                    if self.toggle_from(playing) {
+                        assumed_playing = Some(!playing);
+                    }
                 }
-                crate::tray::Cmd::Next => self.next(),
-                crate::tray::Cmd::Prev => self.prev(),
+                // A track change starts the successor playing whatever the assumption
+                // about this track was: the next toggle reads the state fresh.
+                crate::tray::Cmd::Next => {
+                    self.next();
+                    assumed_playing = None;
+                }
+                crate::tray::Cmd::Prev => {
+                    self.prev();
+                    assumed_playing = None;
+                }
                 crate::tray::Cmd::Recognize => super::recognize::toggle(self),
                 crate::tray::Cmd::Autostart => {
                     let on = crate::autostart::toggle();

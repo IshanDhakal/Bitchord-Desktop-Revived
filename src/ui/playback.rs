@@ -1212,25 +1212,26 @@ impl App {
 
     pub(super) fn toggle(&mut self) {
         let playing = self.playing();
-        self.toggle_from(playing);
+        let _ = self.toggle_from(playing);
     }
 
     /// `toggle` against an assumed playing state: a pass that settles two toggles
     /// before the audio thread moves reads the same state twice, and unstaged
-    /// relative toggles need the first one's intent accounted for.
-    pub(super) fn toggle_from(&mut self, playing: bool) {
+    /// relative toggles need the first one's intent accounted for. Returns whether
+    /// the toggle accepted a state change, so the caller advances its assumption
+    /// only then (a locked jam's rejoin that resumes nothing accepted nothing).
+    pub(super) fn toggle_from(&mut self, playing: bool) -> bool {
         // While steering, play and pause are the phone's.
         if self.steered().is_some() {
             self.connect.link.remote_command(serde_json::json!({ "action": "toggle" }));
-            return;
+            return true;
         }
         if self.queue.index.is_none() {
-            return;
+            return false;
         }
         if self.jam.active() {
             if self.jam.locked() && !playing {
-                super::jam::rejoin(self);
-                return;
+                return super::jam::rejoin(self);
             }
             // Play and pause are the room's to know, so say so here first: that keeps the
             // sync from walking us straight back to the room's still-unmoved state while
@@ -1243,13 +1244,14 @@ impl App {
             // another device's).
             let report = std::mem::take(&mut self.resume_counts);
             self.start_current(at, report, false, true);
-            return;
+            return true;
         }
         if !playing && self.sleep_blocked_generation == Some(self.generation) {
             self.sleep_blocked_generation = None;
         }
         // The media controls catch up in `logic` once the player has switched.
         self.audio.send(if playing { AudioCmd::Pause } else { AudioCmd::Resume });
+        true
     }
 
     /// Shuffle up next, or back to the original order: a toggle, so a playlist or album
