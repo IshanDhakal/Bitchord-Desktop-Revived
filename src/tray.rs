@@ -28,6 +28,11 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
+    /// A left click on the icon, stamped when it was queued: brings the window back, or
+    /// plays/pauses if the setting says so. A double-click is two of these close together
+    /// (on Windows, its own event between them is ignored).
+    Click(std::time::Instant),
+    /// The menu's "Show" item: brings the window back.
     Show,
     PlayPause,
     Next,
@@ -38,6 +43,15 @@ pub enum Cmd {
 }
 
 static PENDING: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
+
+/// How soon a second click makes a double-click: the system's on Windows, macOS's default there.
+pub fn double_click_time() -> std::time::Duration {
+    #[cfg(windows)]
+    // SAFETY: no arguments; it only reads a setting.
+    return std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }.into());
+    #[cfg(not(windows))]
+    std::time::Duration::from_millis(500)
+}
 
 /// The tray can't work on this system (no AppIndicator library, or GTK won't start):
 /// shown under the setting, which says why it's needed.
@@ -91,7 +105,7 @@ impl Tray {
             let w = wake.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                    push(Cmd::Show, &w);
+                    push(Cmd::Click(std::time::Instant::now()), &w);
                 }
             }));
             MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {

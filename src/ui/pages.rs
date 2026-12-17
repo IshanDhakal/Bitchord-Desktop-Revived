@@ -4450,6 +4450,14 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut app.mini_x11, tr!("settings-keep-on-top-wayland"));
             });
         }
+        // Linux tray icons can't tell a click from a menu request. The icon itself
+        // doesn't depend on Close to tray, so the row gates on it existing at all.
+        if !app.tray_off && !cfg!(target_os = "linux") {
+            divider(ui);
+            setting_row(ui, tr!("window-tray-click-plays"), Some("A click on the icon plays or pauses, a moment later, instead of bringing the window back. A double-click brings it back, as does a click with nothing to play."), |ui| {
+                toggle(ui, &mut app.tray_click_plays, tr!("window-tray-click-plays"));
+            });
+        }
         if let Some(e) = &app.tray_error {
             ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
             ui.add_space(8.0);

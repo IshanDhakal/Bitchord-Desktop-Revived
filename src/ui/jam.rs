@@ -158,11 +158,12 @@ pub fn hand_picked(app: &mut App) {
 
 /// Rejoin the room after a local pause in a locked party: clear the pause intent and,
 /// if the room is playing the same song, jump straight to its playhead and resume.
-pub fn rejoin(app: &mut App) {
+/// Whether it resumed anything, for a caller chaining toggles on assumed state.
+pub fn rejoin(app: &mut App) -> bool {
     app.jam.intent = None;
-    let Some(head) = app.jam.conn.as_ref().and_then(|c| c.position()) else { return };
+    let Some(head) = app.jam.conn.as_ref().and_then(|c| c.position()) else { return false };
     if !head.playing || app.current_id() != Some(head.vid.as_str()) {
-        return;
+        return false;
     }
     if app.resume_at.is_some() {
         let report = std::mem::take(&mut app.resume_counts);
@@ -171,6 +172,7 @@ pub fn rejoin(app: &mut App) {
         app.audio.send(AudioCmd::SeekLive { pos: Duration::from_millis(head.ms), at: Instant::now() });
         app.audio.send(AudioCmd::Resume);
     }
+    true
 }
 
 /// Who this device is to the relay. Both ids are stable, which is how a reconnecting

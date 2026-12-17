@@ -13,6 +13,7 @@ window-minimize = Minimize
 window-maximize = Maximize
 window-restore = Restore
 window-tray-show = Open BitChord
+window-tray-click-plays = Click the tray icon to play or pause
 window-quit = Quit BitChord
 window-update-available = Update available
 window-release-notes-github = Full release notes on GitHub
