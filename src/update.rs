@@ -4,7 +4,7 @@
 //! it only when the user selects "Restart to update". Ordinary quit and restart
 //! leave it pending. Dev builds never update themselves.
 //!
-//! Linux .deb and Arch packages link to the new package, and Flatpak updates
+//! Linux .deb, .rpm and Arch packages link to the new package, and Flatpak updates
 //! through Flatpak. AppImages link to the new image for manual replacement,
 //! or to the release page if it was published without an image for this system.
 //!
@@ -114,6 +114,13 @@ pub fn pacman() -> bool {
     *PACMAN.get_or_init(|| cfg!(target_os = "linux") && std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("pacman.txt").exists())).unwrap_or(false))
 }
 
+/// Whether this copy was installed from the .rpm, which marks it with `rpm.txt` beside
+/// the binary. Dnf or zypper owns it, so like the .deb it never replaces itself.
+pub fn rpm() -> bool {
+    static RPM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RPM.get_or_init(|| cfg!(target_os = "linux") && std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("rpm.txt").exists())).unwrap_or(false))
+}
+
 /// Whether this copy runs from the AppImage, which marks it with `appimage.txt` beside
 /// the binary inside it.
 pub fn appimage() -> bool {
@@ -138,7 +145,7 @@ fn in_flatpak(info: &Path, pretend: bool) -> bool {
 /// Whether a package manager owns this copy (the .deb, the Arch package or a Flatpak),
 /// or it's an AppImage: it only says a new version is out.
 pub fn packaged() -> bool {
-    flatpak() || deb() || pacman() || appimage()
+    flatpak() || deb() || pacman() || rpm() || appimage()
 }
 
 /// What to do with the new version, for a copy a package manager owns. A Flatpak
@@ -148,6 +155,8 @@ pub fn package_step() -> &'static str {
         "This copy updates through Flatpak: run flatpak update, or check your software store."
     } else if pacman() {
         "Download the new package and install it over this one with sudo pacman -U."
+    } else if rpm() {
+        tr!("window-package-rpm")
     } else if appimage() {
         tr!("window-package-appimage")
     } else {
@@ -175,11 +184,18 @@ fn pacman_package(version: &str, arch: &str) -> String {
     format!("bitchord-{}-1-{arch}.pkg.tar.zst", version.replace('-', "."))
 }
 
+/// The .rpm's file, as linux/rpm.sh names it: a nightly (`2.0.4-nightly.20261216`) as
+/// `2.0.4.nightly.20261216`, as the Arch package's. Inside, its version is
+/// `2.0.4~nightly.20261216`, which rpm puts before 2.0.4.
+fn rpm_package(version: &str, arch: &str) -> String {
+    format!("bitchord-{}-1.{arch}.rpm", version.replace('-', "."))
+}
+
 /// The release asset this copy updates from. The release workflow names them all
 /// after the app: on Windows a setup exe and a portable zip (x64, plus `-arm64` builds
 /// cross-compiled on the x64 runner), on macOS a per-architecture dmg and portable
 /// zip, and on Linux an installer tarball (installed by `install.sh`), a `-portable-`
-/// one, a .deb and an Arch package; a copy a package manager owns instead points at
+/// one, a .deb, an .rpm and an Arch package; a copy a package manager owns instead points at
 /// the new package, which installs over it. A release without this asset yet reads as
 /// up to date except for supported AppImages, whose release can be published
 /// even when their build failed.
@@ -188,6 +204,9 @@ fn asset_name(version: &str) -> String {
     let arch = std::env::consts::ARCH;
     if cfg!(target_os = "linux") && pacman() {
         return pacman_package(version, arch);
+    }
+    if cfg!(target_os = "linux") && rpm() {
+        return rpm_package(version, arch);
     }
     if cfg!(target_os = "linux") && appimage() {
         return format!("bitchord-{version}-linux-{arch}.AppImage");
@@ -812,7 +831,7 @@ fn client() -> anyhow::Result<reqwest::Client> {
 
 #[cfg(test)]
 mod tests {
-    use super::{asset_sha256, deb_version, file_sha256, in_flatpak, newer, pacman_package};
+    use super::{asset_sha256, deb_version, file_sha256, in_flatpak, newer, pacman_package, rpm_package};
 
     #[test]
     fn appimage_release_without_asset_notifies_both_modes_and_recovers() {
@@ -948,6 +967,9 @@ mod tests {
         assert_eq!(pacman_package("2.0.2", "x86_64"), "bitchord-2.0.2-1-x86_64.pkg.tar.zst");
         assert_eq!(pacman_package("2.0.3-nightly.20261203", "x86_64"), "bitchord-2.0.3.nightly.20261203-1-x86_64.pkg.tar.zst");
         assert_eq!(pacman_package("2.0.3-nightly.20261203.2", "x86_64"), "bitchord-2.0.3.nightly.20261203.2-1-x86_64.pkg.tar.zst");
+        assert_eq!(rpm_package("2.0.4", "x86_64"), "bitchord-2.0.4-1.x86_64.rpm");
+        assert_eq!(rpm_package("2.0.4-nightly.20261216", "x86_64"), "bitchord-2.0.4.nightly.20261216-1.x86_64.rpm");
+        assert_eq!(rpm_package("2.0.4-nightly.20261216.2", "x86_64"), "bitchord-2.0.4.nightly.20261216.2-1.x86_64.rpm");
     }
 
     #[test]
