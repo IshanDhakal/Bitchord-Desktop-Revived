@@ -325,6 +325,9 @@ impl App {
             self.toast(if played { tr!("status-explicit-skipped") } else { tr!("status-no-clean-tracks") });
         }
         if !played {
+            // The ask is answered even though nothing plays: its pending is spent, so a
+            // queue ask behind it still gets its own answer.
+            self.drop_pending_play();
             return;
         }
         self.drop_pending_play();

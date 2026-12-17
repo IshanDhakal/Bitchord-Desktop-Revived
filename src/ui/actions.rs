@@ -88,6 +88,8 @@ impl App {
             // Kept already: at once. A playlist that isn't starts with its first page.
             Action::PlayCollection(Target::Album(id) | Target::Playlist(id), shuffle) if self.opened(&id).is_some() => self.play_opened(id, shuffle),
             Action::PlayCollection(target, shuffle) => {
+                // Its answer plays it, and doesn't also queue it for a request of before that failed.
+                self.queue_pending.retain(|(p, _)| *p != target);
                 self.toast(tr!("status-starting-playback"));
                 self.drop_pending_play();
                 self.play_pending = Some((target.clone(), shuffle));
@@ -95,6 +97,17 @@ impl App {
                     Target::Playlist(id) => self.load_list(&id, false, false),
                     target => self.backend.request(Req::PlayCollection { target }),
                 }
+            }
+            // All of it here already: at once. Otherwise its songs are fetched in full first.
+            Action::QueueCollection(Target::Album(id) | Target::Playlist(id), next) if self.opened(&id).is_some_and(|_| !self.receiving(&id)) => {
+                let tracks = self.opened(&id).map(|o| o.c.tracks.clone()).unwrap_or_default();
+                self.queue_tracks(tracks, next);
+            }
+            Action::QueueCollection(target, next) => {
+                // One answer each: an ask whose answer never came (it failed) gives way.
+                self.queue_pending.retain(|(p, _)| *p != target);
+                self.queue_pending.push((target.clone(), next));
+                self.backend.request(Req::PlayCollection { target });
             }
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.explicit_hidden(&t) => {}
             // The player shows a phone: a picked song or a radio seed plays there,
@@ -406,6 +419,28 @@ impl App {
                     self.play_current_at(at, false);
                 }
             }
+        }
+    }
+
+    /// An album's or playlist's songs after the current one (`next`), in their order, or at
+    /// the end of the queue. Nothing playing, they start. A phone steering takes them, as a
+    /// song's Play next and Add to queue do.
+    pub(super) fn queue_tracks(&mut self, tracks: Vec<Track>, next: bool) {
+        let hidden = self.hide_explicit;
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !(hidden && t.explicit)).collect();
+        if tracks.is_empty() {
+            return;
+        }
+        if self.steered().is_some() {
+            self.connect.link.remote_play_async(tracks, 0, 0.0, if next { "next" } else { "queue" });
+            return;
+        }
+        let start = self.queue.add_many(tracks, next);
+        self.toast(if next { tr!("status-playing-next") } else { tr!("status-added-queue") });
+        if start {
+            self.play_current();
+        } else if next {
+            self.prefetch_next();
         }
     }
 

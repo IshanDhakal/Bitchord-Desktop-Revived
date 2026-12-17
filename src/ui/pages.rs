@@ -1333,6 +1333,14 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     {
                         acts.push(Action::Radio(first.clone()));
                     }
+                    if !tracks.is_empty() {
+                        if widgets::menu_action(ui, Some(icon::SKIP_FORWARD), tr!("player-play-next")) {
+                            acts.push(Action::QueueCollection(target.clone(), true));
+                        }
+                        if widgets::menu_action(ui, Some(icon::LIST_MUSIC), tr!("ui-add-queue")) {
+                            acts.push(Action::QueueCollection(target.clone(), false));
+                        }
+                    }
                     if let Some(save_id) = save_id.clone()
                         && widgets::menu_action(ui, Some(icon::LIBRARY), if saved { tr!("ui-remove-library") } else { tr!("ui-save-library") })
                     {

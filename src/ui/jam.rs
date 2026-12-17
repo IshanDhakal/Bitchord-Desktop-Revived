@@ -663,6 +663,7 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
             app.queue_source = None;
             app.queue.fill = None;
             app.play_pending = None;
+            app.queue_pending.clear();
             app.queue.tracks = party.queue[i..].iter().take(1 + MAX_UPCOMING).cloned().collect();
             app.queue.index = Some(0);
         }
@@ -814,6 +815,7 @@ pub fn refused(app: &App, a: &Action) -> bool {
         // The song already playing is a pause, and pausing is ours to do here.
         Action::Play(tracks, i) => !tracks.get(*i).is_some_and(|t| app.current_id() == Some(t.id.as_str())),
         Action::PlayCollection(..)
+        | Action::QueueCollection(..)
         | Action::PlayFound(_)
         | Action::PlayNext(_)
         | Action::Enqueue(_)

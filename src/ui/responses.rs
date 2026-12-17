@@ -717,6 +717,10 @@ impl App {
                         self.queue_source = Some(target);
                         self.play_list(tracks, 0);
                     }
+                } else if let Some(i) = self.queue_pending.iter().position(|(p, _)| *p == target) {
+                    // A Play asked first takes the first answer, and a queue ask after it the next.
+                    let (_, next) = self.queue_pending.remove(i);
+                    self.queue_tracks(tracks, next);
                 }
             }
             Resp::Liked { video_id, like } => {
@@ -1276,6 +1280,7 @@ impl App {
         // this one's, which has the same id.
         self.queue_source = None;
         self.play_pending = None;
+        self.queue_pending.clear();
         (self.link_pending, self.link_preview) = (None, None);
         if self.page_list().is_some() || matches!(self.page, Page::Artist(_)) {
             self.refresh();
