@@ -58,15 +58,19 @@ sed "s|^Exec=bitchord|Exec=$lib/bitchord|" "$here/bitchord.desktop" > "$desktop"
 cp "$here/bitchord.png" "$icon"
 refresh
 
-# Libraries: WebKitGTK (sign-in, lyrics), GTK, the tray's appindicator and ALSA. And
-# desktop-file-utils: browsers find the app for `bitchord://` links in its MIME cache.
+# Libraries: WebKitGTK (sign-in, lyrics), GTK, the tray's appindicator, ALSA and
+# libxkbcommon-x11 (without it the window can't open on X11). And desktop-file-utils:
+# browsers find the app for `bitchord://` links in its MIME cache.
 missing=$(ldd "$lib/bitchord" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
 command -v update-desktop-database >/dev/null || missing="${missing}desktop-file-utils "
-# (Loaded at run time, so ldd doesn't list it. ldconfig is in /sbin, off a user's PATH on Debian.)
+# (Loaded at run time, so ldd doesn't list them. ldconfig is in /sbin, off a user's PATH on Debian.)
 ldconfig=$(command -v ldconfig || echo /sbin/ldconfig)
 appindicator=$("$ldconfig" -p 2>/dev/null | grep -c 'libayatana-appindicator3\|libappindicator3' || true)
 if [ "$appindicator" = 0 ]; then
     missing="${missing}libayatana-appindicator3.so.1 (the tray icon) "
+fi
+if ! "$ldconfig" -p 2>/dev/null | grep -q 'libxkbcommon-x11\.so\.0'; then
+    missing="${missing}libxkbcommon-x11.so.0 (the window, on X11) "
 fi
 if [ -n "$missing" ]; then
     sudo=""
@@ -76,17 +80,17 @@ if [ -n "$missing" ]; then
     if [ -e /run/ostree-booted ] && command -v rpm-ostree >/dev/null; then
         # Fedora Atomic (Silverblue, Kinoite, Bazzite...): dnf can't change the system,
         # packages are layered on it with rpm-ostree, which takes a restart.
-        echo "On this system they're added with rpm-ostree, then a restart: for the tray icon,"
-        echo "  rpm-ostree install libayatana-appindicator-gtk3"
+        echo "On this system they're added with rpm-ostree, then a restart: for the tray icon and the window's keyboard library,"
+        echo "  rpm-ostree install libayatana-appindicator-gtk3 libxkbcommon-x11"
         echo "(The others come from webkit2gtk4.1, gtk3, alsa-lib and desktop-file-utils.)"
     elif command -v apt-get >/dev/null; then
-        $sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libasound2 desktop-file-utils || installed=0
+        $sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libasound2 libxkbcommon-x11-0 desktop-file-utils || installed=0
     elif command -v dnf >/dev/null; then
-        $sudo dnf install -y webkit2gtk4.1 gtk3 libayatana-appindicator-gtk3 alsa-lib desktop-file-utils || installed=0
+        $sudo dnf install -y webkit2gtk4.1 gtk3 libayatana-appindicator-gtk3 alsa-lib libxkbcommon-x11 desktop-file-utils || installed=0
     elif command -v pacman >/dev/null; then
-        $sudo pacman -S --needed --noconfirm webkit2gtk-4.1 gtk3 libayatana-appindicator alsa-lib desktop-file-utils || installed=0
+        $sudo pacman -S --needed --noconfirm webkit2gtk-4.1 gtk3 libayatana-appindicator alsa-lib libxkbcommon-x11 desktop-file-utils || installed=0
     elif command -v zypper >/dev/null; then
-        $sudo zypper --non-interactive install libwebkit2gtk-4_1-0 libgtk-3-0 libayatana-appindicator3-1 alsa desktop-file-utils || installed=0
+        $sudo zypper --non-interactive install libwebkit2gtk-4_1-0 libgtk-3-0 libayatana-appindicator3-1 alsa libxkbcommon-x11-0 desktop-file-utils || installed=0
     else
         installed=0
     fi
