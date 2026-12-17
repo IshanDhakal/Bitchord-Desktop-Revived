@@ -237,6 +237,16 @@ impl Queue {
         }
     }
 
+    /// Shuffle off without restoring the original order — the tail keeps the order it
+    /// has now, which a phone's Up next edit has just defined. A playlist still filling
+    /// must not shuffle its next pages in behind that order, so its flag goes too.
+    pub fn shuffle_off(&mut self) {
+        self.shuffle_original = None;
+        if let Some(fill) = &mut self.fill {
+            fill.shuffled = false;
+        }
+    }
+
     /// Restore the tail's original order: the songs still there from it, in it, then any
     /// that joined while it was shuffled (queued by hand, or a radio that went on) in
     /// their order now. The song playing never moves.
@@ -325,8 +335,27 @@ impl Queue {
             return None;
         }
         let waiting = self.fill.as_ref().is_some_and(|f| f.ran_out) || s.fill.as_ref().is_some_and(|f| f.ran_out);
+        // A shuffle say changed since the snapshot — a phone's Up next edit turns it
+        // off behind the same songs — is the newer one; restoring the saved flags would
+        // shuffle later playlist pages in behind the order that edit defined. A fill
+        // the snapshot's own change took out (a clear) is an absence, not a say, so
+        // its flag comes back with it.
+        let was_tail_on = s.shuffle_original.is_some();
+        let (shuffle_now, fill_flag_now, fill_stands) =
+            (self.shuffle_original.take(), self.fill.as_ref().is_some_and(|f| f.shuffled), self.fill.is_some());
         (self.tracks, self.elsewhere, self.index, self.fill, self.shuffle_original) =
             (s.tracks, s.elsewhere, s.index, s.fill, s.shuffle_original);
+        // The tail's say: the current flag wins when it and the snapshot's disagree.
+        if shuffle_now.is_some() != was_tail_on {
+            self.shuffle_original = shuffle_now;
+        }
+        // The fill's say: while a fill still stands its flag is the current one; only
+        // a change that took the fill out falls back to the snapshot's.
+        if fill_stands
+            && let Some(f) = &mut self.fill
+        {
+            f.shuffled = fill_flag_now;
+        }
         for (tracks, more) in s.pages {
             let Some(f) = &self.fill else { break };
             let (id, load) = (f.id.clone(), f.load);
@@ -595,6 +624,33 @@ mod tests {
         // "e" still counts as added, not as what the queue was started from.
         q.index = Some(4);
         assert!(q.plays_elsewhere());
+    }
+
+    #[test]
+    fn a_shuffle_turned_off_since_a_snapshot_beats_undos_restore() {
+        // A phone's Up next edit turns shuffle off behind the same songs: Undo brings
+        // the song back, without restoring the shuffle that edit said off — or a
+        // playlist still loading behind would shuffle its next pages in again.
+        let mut q = queue(&["a", "b", "c", "d"], 0, Repeat::Off);
+        q.shuffle_toggle();
+        q.fill = filling("PL1", 7, true);
+        let saved = q.remove(3).unwrap();
+        q.shuffle_off();
+        assert!(q.restore(saved, |_| true).is_some());
+        let mut tail = ids(&q)[1..].to_vec();
+        tail.sort_unstable();
+        assert_eq!(tail, ["b", "c", "d"], "the removed song came back");
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("a"));
+        assert!(!q.shuffled());
+        assert!(!q.fill.as_ref().unwrap().shuffled);
+        // Nothing said shuffle in between: the snapshot's own say comes back.
+        let mut q = queue(&["a", "b", "c", "d"], 0, Repeat::Off);
+        q.shuffle_toggle();
+        q.fill = filling("PL1", 7, true);
+        let saved = q.remove(3).unwrap();
+        assert!(q.restore(saved, |_| true).is_some());
+        assert!(q.shuffled());
+        assert!(q.fill.as_ref().unwrap().shuffled);
     }
 
     #[test]

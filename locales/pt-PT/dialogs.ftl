@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Eliminar lista de reprodução?
+dialog-delete-playlist = Eliminar lista de reprodução
+dialog-name = Nome
+dialog-my-playlist = Minha lista de reprodução
+dialog-private-desc = Privada · só pode ver
+dialog-playlist-name = Nome da lista de reprodução
+dialog-description = Descrição
+dialog-optional-description = Adicione uma descrição opcional
+dialog-visibility = Visibilidade
+dialog-private = Privada
+dialog-unlisted = Não listada
+dialog-public = Pública
+dialog-visibility-prompt = Sem alterações. Escolha quem pode ver a lista de reprodução.
+dialog-turn-off = Desativar
+dialog-stop-collaboration = Desativar colaboração?
+dialog-stop-collaboration-desc = Os colaboradores serão removidos da lista de reprodução. As faixas que adicionaram ficam.
+dialog-collaboration-allow = Colaboradores podem adicionar faixas.
+dialog-collaboration-allow-private = Colaboradores podem adicionar faixas. A lista de reprodução privada se torna não listada.
+dialog-new-collaborators = Permitir novos colaboradores
+dialog-new-collaborators-desc = Desative para impedir novas entradas pela ligação.
+dialog-copy-invite = Copiar ligação de convite
+dialog-invite-copied = Ligação copiado. Quem abrir pode adicionar faixas.
+dialog-invite-instructions = Envie a ligação a quem quer convidar. A pessoa entra pelo YouTube Music.
+dialog-collaborators = Colaboradores
+dialog-no-collaborators = Ninguém entrou ainda.
+dialog-edit-playlist = Editar lista de reprodução
+dialog-picture = Imagem
+dialog-change-picture = Alterar imagem
+dialog-remove-picture = Remover
+dialog-add-duplicates-title = Já está na lista de reprodução
+dialog-add-anyway = Adicionar mesmo assim
+dialog-skip-duplicates = Ignorar repetidas

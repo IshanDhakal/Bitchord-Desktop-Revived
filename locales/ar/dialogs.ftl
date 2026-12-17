@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = حذف قائمة التشغيل؟
+dialog-delete-playlist = حذف قائمة التشغيل
+dialog-name = الاسم
+dialog-my-playlist = قائمتي
+dialog-private-desc = خاصة · يمكن لك وحدك رؤيتها
+dialog-playlist-name = اسم قائمة التشغيل
+dialog-description = الوصف
+dialog-optional-description = إضافة وصف اختياري
+dialog-visibility = الرؤية
+dialog-private = خاصة
+dialog-unlisted = غير مدرجة
+dialog-public = عامة
+dialog-visibility-prompt = لم تتغير. اختر خياراً لتغيير من يمكنه رؤيتها.
+dialog-turn-off = إيقاف
+dialog-stop-collaboration = إيقاف التعاون؟
+dialog-stop-collaboration-desc = ستتم إزالة المساهمين من قائمة التشغيل، بينما تبقى الأغاني التي أضافوها.
+dialog-collaboration-allow = يمكن للمساهمين إضافة أغانٍ.
+dialog-collaboration-allow-private = يمكن للمساهمين إضافة أغانٍ، مما يجعل قائمة التشغيل الخاصة هذه غير مدرجة.
+dialog-new-collaborators = السماح بمساهمين جدد
+dialog-new-collaborators-desc = أوقف هذا الخيار لمنع انضمام أشخاص جدد عبر الرابط.
+dialog-copy-invite = نسخ رابط الدعوة
+dialog-invite-copied = تم نسخ رابط الدعوة. يمكن لأي شخص يفتحه إضافة أغانٍ.
+dialog-invite-instructions = أرسل الرابط إلى الأشخاص الذين تريد إضافتهم. سينضمون عبر YouTube Music.
+dialog-collaborators = المساهمون
+dialog-no-collaborators = لم ينضم أحد بعد.
+dialog-edit-playlist = تعديل قائمة التشغيل
+dialog-picture = الصورة
+dialog-change-picture = تغيير الصورة
+dialog-remove-picture = إزالة
+dialog-add-duplicates-title = موجودة بالفعل في قائمة التشغيل
+dialog-add-anyway = أضف على أي حال
+dialog-skip-duplicates = تخطّ التكرارات

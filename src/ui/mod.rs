@@ -16,11 +16,12 @@ pub(crate) mod glass;
 mod glyphs;
 mod hero;
 mod integrations;
+mod island_glass;
 mod jam;
 mod karaoke;
 mod keybinds;
 mod lists;
-mod lyric_prefs;
+pub(crate) mod lyric_prefs;
 mod mini;
 mod notes;
 mod nowplaying;
@@ -37,10 +38,11 @@ mod row_drag;
 mod seek_wheel;
 mod shell;
 mod sorts;
+mod steer;
 mod storage;
 mod titlebar;
 pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
-pub use titlebar::{custom as custom_titlebar, drop_caption, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
+pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
 #[cfg(target_os = "macos")]
 mod macos_menu;
 #[cfg(target_os = "macos")]
@@ -153,7 +155,7 @@ pub(super) const SINGLES_SHELF: &str = "Singles";
 /// one, else the key.
 fn shelf_title(key: &str) -> String {
     match key {
-        SONGS_SHELF => "Songs".to_owned(),
+        SONGS_SHELF => tr!("nav-songs").to_owned(),
         SINGLES_SHELF => "Singles & EPs".to_owned(),
         other => other.to_owned(),
     }
@@ -544,6 +546,8 @@ pub struct App {
     /// The glass surfaces' blur backend, for its GPU resources' teardown and the cover
     /// feed (glass.rs).
     glass: glass::Glass,
+    /// The player island's own glass: the page blurred under the pill (island_glass.rs).
+    island_glass: island_glass::Glass,
 
     // navigation
     page: Page,
@@ -586,14 +590,9 @@ pub struct App {
     reco_asked: Option<f64>,
     /// Home's local rows, off the same listening (rebuilt with the asks).
     home_rows: HomeRows,
-    /// The hero pager: which card is showing, and when it was switched to.
-    hero_page: usize,
-    hero_at: f64,
-    /// A gacha roll under way (see `hero::Gacha`).
-    gacha: Option<hero::Gacha>,
-    /// The song the last gacha roll landed on: the card's cover between rolls, so it
-    /// keeps saying what played instead of showing the pool's first song.
-    last_roll: Option<Track>,
+    /// The hero pager: which card is showing, the slide under way, the swipe, and the
+    /// gacha's reel (see `hero::Hero`).
+    hero: hero::Hero,
     /// The songs a gacha rolls from, rebuilt with the local rows.
     gacha_pool: Vec<Track>,
     /// The hero's discoveries: what each grew from and what it found.
@@ -611,6 +610,9 @@ pub struct App {
     search: Option<SearchResults>,
     /// Where a search looks: all of YouTube Music, or just your library or your uploads.
     search_scope: crate::ytm::Scope,
+    /// A search's Show all, and the search it was opened on: its full song or video list,
+    /// loading more as it's scrolled. Back closes it; another search starts without it.
+    search_all: Option<(String, crate::ytm::Scope, crate::backend::SearchSection)>,
     /// Albums and playlists opened lately, so going back to one shows it at once (and
     /// refreshes it quietly), and their loads under way.
     lists: Lists,
@@ -749,6 +751,15 @@ pub struct App {
     destination: crate::destination::Destination,
     destination_name: String,
     output_devices: Vec<crate::audio::OutputDevice>,
+    output_mode: crate::audio::OutputMode,
+    asio_device: Option<String>,
+    asio_device_name: String,
+    asio_devices: Vec<crate::audio::OutputDevice>,
+    /// Whether the ASIO driver list has been enumerated, empty result included: an
+    /// empty registry would otherwise re-enumerate on every filtered frame.
+    asio_enumerated: bool,
+    bit_perfect: bool,
+    lock_volume: bool,
     radio_pending: bool,
     /// Radio seeds this session's autoplay has already grown from, so the queue
     /// drifts forward rather than orbiting one station (not kept: a fresh session
@@ -861,6 +872,29 @@ pub struct App {
     /// The still cover of the song playing, as the accent and background were last set
     /// from it (`art_key` says whose it is).
     track_art: Option<crate::art::Art>,
+    /// Settings › Appearance: pages take their background and accent colours from
+    /// artwork. Off (the default) nothing adapts; on, an artist, album or playlist
+    /// page wears its own artwork's colours, and every other page stays as it stands.
+    dynamic_colours: bool,
+    /// With `dynamic_colours` on, the playing song's artwork colours stand in for the
+    /// page's own, so an artist page wears them even while another artist's plays.
+    dynamic_playing: bool,
+    /// The pages' artwork colours (the palette pass's `Art`) and the cover they were
+    /// taken from, by the page's id, kept once a fetch lands while `dynamic_colours`
+    /// shows them. The cover is the revision: a page that changed its art asks again.
+    page_arts: HashMap<String, (String, crate::art::Art)>,
+    /// The cover each page's artwork colours were asked for already this visit, by the
+    /// page's id, so a miss isn't asked again every frame; a new visit clears it so a
+    /// failure can retry, and a page whose art changed asks under its new cover.
+    page_art_asked: HashMap<String, String>,
+    /// The latest cover each page's artwork colours are for, whether asked for or
+    /// already cached, by the page's id. Unlike `page_art_asked` it survives a visit,
+    /// so a late answer for a cover the page has since replaced is told apart.
+    page_art_want: HashMap<String, String>,
+    /// What the background's colours wear: the source's key and its art, so the shader
+    /// is fed once per change (`set_art` starts a crossfade) and the pages' full-bleed
+    /// headers melt into the same colours.
+    worn: Option<(String, crate::art::Art)>,
     /// First-frame colours by song, kept when a decoder goes away.
     clip_art: std::collections::HashMap<String, crate::art::Art>,
     /// The frame just drawn had the playing song's animated cover up.
@@ -1003,8 +1037,11 @@ pub struct App {
     wayland: bool,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
-    /// BitChord LAN Connect host & UI state.
+    /// BitChord LAN Connect host & UI state, and the Mochy Link hub.
     connect: connect::ConnectUi,
+    /// The phone this computer steers, and this computer's own queue set aside
+    /// while the player shows the phone's (mochy_link).
+    steer: Option<steer::Steer>,
     /// Listen together: the relay to use; empty for the app's own.
     jam_server: String,
     /// This device's ids on the relay. They are derived from the data directory the first
@@ -1049,6 +1086,9 @@ pub struct App {
     media_cover: Arc<std::sync::Mutex<Option<(String, String)>>>,
 
     // window
+    /// The language picked in Settings (`None`: the system's), saved; this run shows
+    /// [`crate::i18n::current`] until the next start.
+    language: Option<String>,
     /// Clicking × hides the window to the tray instead of quitting.
     close_to_tray: bool,
     /// A left click on the tray icon plays or pauses instead of bringing the window back
@@ -1112,8 +1152,12 @@ pub struct App {
     /// What's typed into Settings' own search box, which hides the rows it doesn't
     /// match. Session-only: a new visit starts clean.
     settings_search: String,
-    /// The category Settings shows, one at a time (a search shows them all).
+    /// Settings: open (a sheet over the page), the category on show, and what its search
+    /// box is looking for.
+    settings_open: bool,
     settings_tab: pages::SettingsTab,
+    /// In a narrow window, a category rather than the list of them.
+    settings_page: bool,
     /// The command palette (Ctrl+K).
     palette: palette::Palette,
     actions: Vec<Action>,
@@ -1301,6 +1345,7 @@ impl App {
             link_preview: None,
             bg,
             glass,
+            island_glass: island_glass::Glass::new(crate::renderer::active() == crate::renderer::Renderer::OpenGl),
             page: Page::Home,
             back: Vec::new(),
             forward: Vec::new(),
@@ -1323,10 +1368,7 @@ impl App {
             reco: Default::default(),
             reco_asked: None,
             home_rows: Default::default(),
-            hero_page: 0,
-            hero_at: 0.0,
-            gacha: None,
-            last_roll: None,
+            hero: hero::Hero::default(),
             gacha_pool: Vec::new(),
             discover: Vec::new(),
             all_time_hits: Vec::new(),
@@ -1338,6 +1380,7 @@ impl App {
             mood: None,
             search: None,
             search_scope: Default::default(),
+            search_all: None,
             lists: Lists::default(),
             sorts: sorts::ListSorts::default(),
             sorting: HashMap::new(),
@@ -1412,11 +1455,19 @@ impl App {
             destination: crate::destination::Destination::parse(&get("output_device").unwrap_or_default()),
             destination_name: get("output_device_name").unwrap_or_default(),
             output_devices: Vec::new(),
+            output_mode: crate::audio::OutputMode::from_key(&get("output_mode").unwrap_or_default()),
+            asio_device: get("asio_device").filter(|v| !v.is_empty()),
+            asio_device_name: get("asio_device_name").unwrap_or_default(),
+            asio_devices: Vec::new(),
+            asio_enumerated: false,
+            bit_perfect: get("bit_perfect").is_none_or(|v| v == "1"),
+            lock_volume: get("lock_volume").is_some_and(|v| v == "1"),
             updater: None,
             storage: Default::default(),
             close_to_tray: !no_tray && get("close_to_tray").is_none_or(|v| v == "1"),
             tray_click_plays: get("tray_click_plays").is_some_and(|v| v == "1"),
             tray_click: None,
+            language: get("language").filter(|l| !l.is_empty()),
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
             wgpu_renderer,
@@ -1478,6 +1529,12 @@ impl App {
             art_key: None,
             art_uncovered: false,
             track_art: None,
+            dynamic_colours: get("dynamic_colours").map_or(true, |v| v == "1"),
+            dynamic_playing: get("dynamic_playing").is_some_and(|v| v == "1"),
+            page_arts: HashMap::new(),
+            page_art_asked: HashMap::new(),
+            page_art_want: HashMap::new(),
+            worn: None,
             clip_art: Default::default(),
             clip_shown: false,
             clip_leads: None,
@@ -1595,13 +1652,16 @@ impl App {
             wayland: false,
             jam: Default::default(),
             connect,
+            steer: None,
             jam_server: String::new(),
             jam_user: String::new(),
             jam_device: String::new(),
             toast: None,
             undo: None,
             settings_search: String::new(),
+            settings_open: false,
             settings_tab: Default::default(),
+            settings_page: false,
             palette: Default::default(),
             actions: Vec::new(),
             dialog: None,
@@ -1745,6 +1805,16 @@ impl App {
             p => p,
         };
         self.np_open = false;
+        // Settings opens over the page, which stays where it is.
+        if page == Page::Settings {
+            self.settings_open = true;
+            self.settings_search.clear();
+            return;
+        }
+        self.settings_open = false;
+        if matches!(page, Page::Search(_)) {
+            self.search_all = None;
+        }
         if page == self.page {
             // Clicking the page you're on refreshes it.
             self.refresh();
@@ -1752,10 +1822,6 @@ impl App {
         }
         // Leaving a page deloads its motion clips: no decoder keeps running unseen.
         self.motion_views.clear();
-        // A settings search is for the session there: a new visit starts clean.
-        if self.page == Page::Settings {
-            self.settings_search.clear();
-        }
         let prev = std::mem::replace(&mut self.page, page);
         self.back.push(prev);
         self.forward.clear();
@@ -1768,6 +1834,10 @@ impl App {
             self.set_fullscreen(ctx, false);
         } else if self.np_open {
             self.np_open = false;
+        } else if self.settings_open {
+            self.settings_open = false;
+        } else if self.search_all_shown().is_some() {
+            self.show_search_all(None);
         } else if let Some(p) = self.back.pop() {
             self.motion_views.clear();
             self.forward.push(std::mem::replace(&mut self.page, p));
@@ -1781,6 +1851,32 @@ impl App {
             self.back.push(std::mem::replace(&mut self.page, p));
             self.page_loaded();
         }
+    }
+
+    /// The Show all open on the search page shown.
+    fn search_all_shown(&self) -> Option<crate::backend::SearchSection> {
+        match (&self.page, &self.search_all) {
+            // Not once the tab it was opened on is gone (signed out), or its videos are hidden.
+            (Page::Search(q), Some((on, scope, section)))
+                if on == q && *scope == self.search_scope && !(*section == crate::backend::SearchSection::Videos && self.hide_search_videos) =>
+            {
+                Some(*section)
+            }
+            _ => None,
+        }
+    }
+
+    /// Open a Show all on the search page shown, or close it, as a page of its own arrives.
+    fn show_search_all(&mut self, section: Option<crate::backend::SearchSection>) {
+        self.search_all = match (&self.page, section) {
+            (Page::Search(q), Some(section)) => {
+                // Like going to a page: what was ahead of it isn't any more.
+                self.forward.clear();
+                Some((q.clone(), self.search_scope, section))
+            }
+            _ => None,
+        };
+        self.page_changed = -1.0;
     }
 
     /// Reload the current page's data in place: no page transition, the page stays as
@@ -1807,6 +1903,9 @@ impl App {
     /// showing the cached copy meanwhile.
     fn page_loaded(&mut self) {
         self.page_changed = -1.0; // stamped with the frame time on the next pass
+        // A new visit may ask again for colours a fetch missed last time; within the
+        // visit the set still dedupes, so a failure isn't a request a frame.
+        self.page_art_asked.clear();
         self.reset_search();
         // A page still looked up from a link isn't the newest place to go any more.
         self.link_pending.take_if(|l| matches!(l, Link::Resolve(_)));
@@ -2085,16 +2184,16 @@ impl App {
         Some(widgets::MotionSprite { id: tex.id(), size: tex.size_vec2() })
     }
 
-    /// The accent and background to [`Self::cover_colours`], crossfading there.
+    /// The playing cover's colours arrived: the accent wears them (now playing reads
+    /// it from here), and the background follows where [`Self::worn_source`] says
+    /// they're wanted.
     fn show_cover_colours(&mut self, now: f64) {
         let Some(art) = self.cover_colours().cloned() else { return };
         self.accent = art.accent;
-        if let Some(bg) = &self.bg {
-            bg.set_art(art.clone());
-        }
-        // The wgpu blur frosts this cover, so its glass surfaces change with the track.
-        self.glass.feed_art(&art);
-        self.art_changed = now;
+        // The background and the pages' accent follow [`Self::worn_source`]: now
+        // playing keeps this cover's colours, the pages wear them only where Settings
+        // › Appearance says (`sync_colours`, run every frame).
+        self.sync_colours(now);
     }
 
     /// The playing song's cover colours, preferring its visible animated cover.
@@ -2106,6 +2205,133 @@ impl App {
             .or_else(|| self.track_art.as_ref().filter(|_| self.art_key.as_deref() == Some(id)))
     }
 
+    /// What the background and the pages' accent wear: the source's key, naming where
+    /// the colours came from so a change feeds the shader once, and the art itself.
+    /// Now playing keeps the playing cover's colours whatever the switches say — the
+    /// overlay paints over this same background and with this same accent; its art
+    /// still arriving keeps the song before's palette up (the idle backdrop when
+    /// there is none), so the two never mix songs. The pages follow Settings ›
+    /// Appearance: with dynamic colours
+    /// on, an artist, album or playlist page wears artwork colours — the playing
+    /// song's with the override on, else the page's own — and every other page (and
+    /// the feature off, its default) wears the idle backdrop, the app as it stands
+    /// with nothing playing. The accent's side of this decision, read per widget
+    /// draw, is [`Self::worn_accent`].
+    fn worn_source(&self) -> Option<(String, &crate::art::Art)> {
+        if self.np_open {
+            if let Some(id) = self.current_id()
+                && let Some(art) = self.cover_colours()
+            {
+                // A clip's colours stand in for the still cover's while it leads, and the
+                // key says which, so the handover between the two refeeds.
+                let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
+                return Some((format!("{kind}:{id}"), art));
+            }
+            // The song's cover is still on its way: the song before's palette stays up,
+            // background and accent alike, rather than a page's colours under another
+            // song's accent. With no song before to keep, the idle backdrop.
+            return Some(self.track_art.as_ref().map_or_else(
+                || ("idle".into(), crate::art::idle()),
+                |art| (format!("track:{}", self.art_key.as_deref().unwrap_or("wait")), art),
+            ));
+        }
+        if !self.dynamic_colours {
+            return Some(("idle".into(), crate::art::idle()));
+        }
+        let (id, key) = match &self.page {
+            Page::Artist(id) => (id, format!("artist:{id}")),
+            Page::Album(id) | Page::Playlist(id) => (id, format!("list:{id}")),
+            _ => return Some(("idle".into(), crate::art::idle())),
+        };
+        // The playing song stands in only on the pages that wear artwork at all:
+        // Home, Search and the rest keep the idle backdrop even with this on.
+        if self.dynamic_playing && let Some(art) = self.cover_colours() {
+            let id = self.current_id().unwrap_or_default();
+            let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
+            return Some((format!("{kind}:{id}"), art));
+        }
+        // A cached palette wears only the cover the page shows now. A playlist that
+        // changed its art, a refresh that dropped its thumbnails, or a fetch that
+        // failed leaves no usable cover — the last palette standing (the page's old
+        // one, or the artist page's colours the visit started from) isn't it. Fall
+        // to the idle backdrop until one lands; the background crossfades it in.
+        let url = self.page_cover(id);
+        match self.page_arts.get(id).filter(|(u, _)| Some(u.as_str()) == url.as_deref()) {
+            Some((_, a)) => Some((key, a)),
+            None => Some(("idle".into(), crate::art::idle())),
+        }
+    }
+
+    /// The cover the page's own artwork colours are for: the artist's banner (its
+    /// avatar when there's no banner) or the collection's cover. The same URL
+    /// [`Self::page_art_request`] asks under, read by the worn selection so a cached
+    /// palette wears only the cover the page shows now.
+    fn page_cover(&self, id: &str) -> Option<String> {
+        match &self.page {
+            Page::Artist(_) => self.artist.as_ref().filter(|a| &a.id == id).and_then(|a| {
+                crate::model::pick(&a.banner, 544).or_else(|| crate::model::pick(&a.avatar, 544)).map(str::to_owned)
+            }),
+            Page::Album(_) | Page::Playlist(_) => {
+                self.lists.get(id).and_then(|o| crate::model::pick(&o.c.thumbs, 544).map(str::to_owned))
+            }
+            _ => None,
+        }
+    }
+
+    /// The background wears [`Self::worn_source`]: fed when its source changes, since
+    /// `set_art` starts a crossfade and a feed per frame would never let it finish.
+    /// `self.worn` keeps what was fed, for the pages' full-bleed headers, which melt
+    /// into the same colours ([`shell::page_line_color`]).
+    fn sync_colours(&mut self, now: f64) {
+        let Some((key, art)) = self.worn_source() else { return };
+        // Same key, same art: the background is already this. A retry that replaced
+        // the art under the same key (a cover that failed, then arrived) still feeds.
+        // Compared while borrowed: the equality decides before a clone is paid for.
+        if self.worn.as_ref().is_some_and(|(k, a)| *k == key && *a == *art) {
+            return;
+        }
+        let owned = art.clone();
+        if let Some(bg) = &self.bg {
+            bg.set_art(owned.clone());
+        }
+        // The wgpu blur frosts whatever the background wears (egui-prismglass's
+        // backdrop image), so its glass surfaces follow the same source selection
+        // the pages do — Dynamic colours off turns them to the idle backdrop with
+        // the background, and Now playing keeps the track cover — fed once per
+        // change, the same feed the background gets.
+        self.glass.feed_art(&owned);
+        self.worn = Some((key, owned));
+        self.art_changed = now;
+    }
+
+    /// The current scoped page's artwork colours, asked for on each visit while
+    /// dynamic colours show them and until a fetch lands: the artist's banner (its
+    /// avatar when there's no banner) or the collection's cover, through the same
+    /// palette pass the playing cover's takes (`Req::Art`, answered under a `page:` key).
+    fn page_art_request(&mut self) {
+        if !self.dynamic_colours {
+            return;
+        }
+        let (id, url) = match &self.page {
+            Page::Artist(id) | Page::Album(id) | Page::Playlist(id) => (id, self.page_cover(id)),
+            _ => return,
+        };
+        let Some(url) = url else { return };
+        // The identity a late answer is measured against, kept even when the cover is
+        // already cached and no request goes out.
+        self.page_art_want.insert(id.clone(), url.clone());
+        // The same cover, already asked for or worn: nothing to do. A page whose cover
+        // changed (a playlist's new art) asks again under the new URL, while a miss of
+        // the same one still isn't a request a frame.
+        let asked = self.page_art_asked.get(id.as_str()).is_some_and(|u| *u == url);
+        let known = self.page_arts.get(id.as_str()).is_some_and(|(u, _)| *u == url);
+        if asked || known {
+            return;
+        }
+        self.page_art_asked.insert(id.clone(), url.clone());
+        self.backend.request(Req::Art { key: format!("page:{id}"), url: Some(url) });
+    }
+
     /// The animated cover went off screen (Now playing closed, the window hidden): the
     /// colours go back to the still cover's if they were the clip's.
     fn drop_cover_clip(&mut self, now: f64) {
@@ -2114,8 +2340,49 @@ impl App {
         }
     }
 
+    /// The art the background's colours wear ([`Self::worn_source`]), for the pages'
+    /// full-bleed headers, which melt into the colour the shader paints under them.
+    fn worn_art(&self) -> Option<&crate::art::Art> {
+        self.worn.as_ref().map(|(_, a)| a)
+    }
+
+    /// The accent [`Self::worn_source`]'s colours carry, read without building or
+    /// cloning a backdrop — `accent_color` runs for every widget drawn, and the art
+    /// behind the source is a 64×64 image a clone per read would copy for nothing.
+    /// The branches stand where [`Self::worn_source`]'s do, so the two keep deciding
+    /// the same thing.
+    fn worn_accent(&self) -> Option<Color32> {
+        if self.np_open {
+            // Same branches as `worn_source`: the playing cover, else the song before's
+            // palette while the new one's art is on its way.
+            return Some(self.cover_colours().map(|a| a.accent).or_else(|| self.track_art.as_ref().map(|a| a.accent)).unwrap_or(crate::art::IDLE_ACCENT));
+        }
+        if !self.dynamic_colours {
+            return Some(crate::art::IDLE_ACCENT);
+        }
+        let id = match &self.page {
+            Page::Artist(id) | Page::Album(id) | Page::Playlist(id) => id,
+            _ => return Some(crate::art::IDLE_ACCENT),
+        };
+        if self.dynamic_playing && let Some(art) = self.cover_colours() {
+            return Some(art.accent);
+        }
+        // Same cover the worn selection matches: a palette from another cover (the
+        // page's old one, a fetch that failed) isn't worn, so its accent isn't either.
+        let url = self.page_cover(id);
+        match self.page_arts.get(id).filter(|(u, _)| Some(u.as_str()) == url.as_deref()) {
+            Some((_, art)) => Some(art.accent),
+            // The page's art hasn't landed: the background still wears the last art,
+            // so its accent keeps the two from showing different sleeves.
+            None => self.worn.as_ref().map(|(_, art)| art.accent).or(Some(crate::art::IDLE_ACCENT)),
+        }
+    }
+
     fn accent_color(&self) -> Color32 {
-        let c = self.look().accent(self.accent);
+        // Now playing wears the playing cover's accent (the song before's while the new
+        // art is on its way); the pages wear their scoped artwork's, or the idle
+        // backdrop's when nothing adapts — the app as it stands with nothing playing.
+        let c = self.look().accent(self.worn_accent().unwrap_or(self.accent));
         if theme::light() {
             // A pale cover colour would barely show on light pages: deepen it.
             let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
@@ -2245,7 +2512,12 @@ impl eframe::App for App {
         }
         self.clip_shown = false;
         self.sync_look();
+        self.page_art_request();
         self.pump(ctx, now);
+        // The background's colours follow the page, the now-playing state and the
+        // switches, decided here so every change lands in one place — after the pump so
+        // a page's art answered this pass is worn by the same pass that draws it.
+        self.sync_colours(now);
         self.sync_sleep();
         self.sync_staged();
         // The queue may have turned onto the same album's songs or away from them.
@@ -2409,8 +2681,9 @@ impl eframe::App for App {
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
         let np = widgets::NowPlaying {
-            song: self.current_id().map(str::to_owned),
-            source: self.queue_source.clone(),
+            song: self.playing_song(),
+            // Autoplay moved on from it, say: its play button starts it again.
+            source: self.queue_source.clone().filter(|_| !self.queue.plays_elsewhere()),
             playing: self.playing() || self.buffering,
         };
         ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), np));
@@ -2488,6 +2761,9 @@ impl eframe::App for App {
 
         self.sync_ratings(&ctx, now);
         self.sync_look();
+        // Shortcuts above can open or close now playing (or move the page) after `logic`
+        // synchronized: catch the colours up before the accent and background read them.
+        self.sync_colours(now);
         // The glass materials read this off the static, not off the app: the widgets that
         // draw surfaces can't see `self` (glass.rs).
         glass::set_blur_enabled(!self.disable_blur);
@@ -2523,6 +2799,13 @@ impl eframe::App for App {
         crate::images::sweep(&ctx);
         dev::dev_probe(&ctx);
         let layout = self.mini.layout(&ctx);
+        // The settings sheet needs the full window; the mini player taking it closes it.
+        // On the way back from the strip a request made mid-switch waits for the full
+        // window instead: the layout still reads Mini until the window starts to move,
+        // and closing there would drop it before the sheet could show.
+        if layout != mini::Layout::Full && self.mini.active() {
+            self.settings_open = false;
+        }
         if layout != mini::Layout::Full || np <= 0.001 {
             self.visualizer.hide();
         }
@@ -2676,6 +2959,13 @@ impl eframe::App for App {
                     });
                 });
         }
+        // Settings, over the pages; the player bar below it stays in reach. Now playing
+        // opening over it closes it.
+        if self.np_open {
+            self.settings_open = false;
+        }
+        let under_bar = if self.fullscreen { 0.0 } else { self.bar_height() };
+        pages::settings_sheet(self, &ctx, screen.with_max_y(screen.bottom() - under_bar));
         if np > 0.001 {
             let pages = theme::set_mode(&ctx, false);
             nowplaying::overlay(self, &ctx, now);
@@ -2803,6 +3093,11 @@ impl eframe::App for App {
         storage.set_string("download_dir", if folder == crate::downloads::default_folder() { String::new() } else { folder.display().to_string() });
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
+        storage.set_string("output_mode", self.output_mode.key().to_owned());
+        storage.set_string("asio_device", self.asio_device.clone().unwrap_or_default());
+        storage.set_string("asio_device_name", self.asio_device_name.clone());
+        storage.set_string("bit_perfect", b(self.bit_perfect));
+        storage.set_string("lock_volume", b(self.lock_volume));
         // eframe has just saved the window's geometry. Minimized or in the tray that's
         // 0×0 at -32000, which would reopen as a speck: keep the last real one instead.
         if self.window_hidden {
@@ -2820,6 +3115,7 @@ impl eframe::App for App {
         }
         storage.set_string("close_to_tray", b(self.close_to_tray));
         storage.set_string("tray_click_plays", b(self.tray_click_plays));
+        storage.set_string("language", self.language.clone().unwrap_or_default());
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));
@@ -2859,6 +3155,8 @@ impl eframe::App for App {
             storage.set_string("font", theme::font_choice());
         }
         storage.set_string("accent_controls", b(self.accent_controls));
+        storage.set_string("dynamic_colours", b(self.dynamic_colours));
+        storage.set_string("dynamic_playing", b(self.dynamic_playing));
         storage.set_string("anim_bg", b(self.anim_bg));
         storage.set_string("reactive_bg", b(self.reactive_bg));
         if dev_var("YTM_VISUAL").is_none() {
@@ -3160,9 +3458,9 @@ pub fn system_device_label() -> &'static str {
     if cfg!(target_os = "macos") {
         "macOS default"
     } else if cfg!(windows) {
-        "Windows default"
+        tr!("settings-windows-default")
     } else {
-        "System default"
+        tr!("settings-system-default")
     }
 }
 

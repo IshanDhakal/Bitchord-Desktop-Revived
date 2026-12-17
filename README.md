@@ -52,7 +52,7 @@
 - **Automix and crossfade** — DJ-style transitions between songs, with a mixing state shown in the player during transitions.
 - **Playback speed** — play songs faster or slower from a button in the player bar, from 0.5× to 2×. The pitch goes with the speed, like a record, and lyrics stay in time.
 - **Queue and playback controls** — shuffle, repeat, autoplay, song radio, next-track prefetch, volume normalization, and output device selection.
-- **Downloads** — save songs for offline playback.
+- **Downloads** — save songs for offline playback; saved songs are marked in lists.
 
 **Lyrics and interface**
 - **Synced lyrics** — timed lyrics with provider fallbacks, timing controls, romanization and translation options.
@@ -62,7 +62,7 @@
 
 **Accounts and library**
 - **Google sign-in** — unlock your YouTube Music feed, likes, playlists, history and recommendations.
-- **Library and uploads** — access saved music and uploaded tracks where available.
+- **Library and uploads** — access saved music and uploaded tracks where available. Edit your own playlists, with a picture of your own as the cover.
 - **Listen Together / jams** — start or join a shared listening session.
 - **Spotify transfer** — bring playlists and liked music over from Spotify.
 
@@ -173,6 +173,11 @@ BitChord Desktop Revived stands on the work of others:
 - **[BitChord for Android](https://github.com/kushagrasinghx/BitChord) by kushagrasinghx** — the Liquid Glass icon, the Listen Together relay that parties run on (`api.bitchord.kushagrasingh.in`), and the wire protocol its backend speaks.
 - **[nxfu](https://github.com/nxfu)** — the customizable Discord Rich Presence card ([PR #6](https://github.com/LoserDenji/Bitchord-Desktop-Revived/pull/6)), and co-maintainer of this repo.
 - **[unwrten](https://github.com/unwrten)** — the screenshots above.
+- **[kagefortysix](https://github.com/kagefortysix)** — control from the companion Android app, and the mini player's transparent card lyrics with romanization and translation ([PR #126](https://github.com/LoserDenji/Bitchord-Desktop-Revived/pull/126)).
+- **[alfarisauliarahman](https://github.com/alfarisauliarahman)** — the native macOS menu bar ([PR #72](https://github.com/LoserDenji/Bitchord-Desktop-Revived/pull/72)) and fixes for garbled lyrics and stretched artist banners ([PR #73](https://github.com/LoserDenji/Bitchord-Desktop-Revived/pull/73)).
+- **[FumoRin](https://github.com/FumoRin)** — Listen Together fixes ([PR #39](https://github.com/LoserDenji/Bitchord-Desktop-Revived/pull/39)) and CJK/non-Latin font rendering on Linux ([PR #38](https://github.com/LoserDenji/Bitchord-Desktop-Revived/pull/38)).
+- **[Megh-Rana](https://github.com/Megh-Rana)** — the Devanagari font fallback ([PR #49](https://github.com/LoserDenji/Bitchord-Desktop-Revived/pull/49)).
+- **[aaditya079](https://github.com/aaditya079)** — the toggle to disable the heavy background blur shaders ([PR #21](https://github.com/LoserDenji/Bitchord-Desktop-Revived/pull/21)).
 - **ForkChord** — the extra lyrics sources, the tray and the artist-page hero follow its providers and layout.
 - **[Sonora](https://github.com/sonorahq/sonora)** and **[Mochy-Music](https://github.com/realidkroo/Mochy-Music)** — optimization and feature inspirations, and the recommendation and gacha systems.
 - **[egui](https://github.com/emilk/egui)** for the interface, **[rodio](https://github.com/RustAudio/rodio)** and Symphonia for audio playback and decoding, and the maintainers of every crate in `Cargo.toml`.

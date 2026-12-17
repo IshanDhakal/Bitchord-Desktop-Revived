@@ -6,10 +6,10 @@ use std::time::Duration;
 use souvlaki::MediaControlEvent;
 
 use crate::audio::{AudioCmd, AudioEvent};
-use crate::backend::{LinkTo, LinkUse, Req, Resp};
+use crate::backend::{LinkTo, LinkUse, Req, Resp, SearchSection};
 use crate::link::Link;
 use crate::model::{Card, ShelfKind, Target, Track};
-use crate::ytm::HomePage;
+use crate::ytm::{HomePage, Scope};
 
 use super::{Action, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, Sleep, dev_var, shuffle};
 
@@ -364,7 +364,7 @@ impl App {
                     if none {
                         // Not the picture from before a change of quality, frozen.
                         self.video_frame = None;
-                        self.toast("This video can't be shown");
+                        self.toast(tr!("status-video-unavailable"));
                     }
                 }
             }
@@ -383,6 +383,9 @@ impl App {
                 self.expect_search_click(&r.query);
                 self.search = Some(r);
                 self.loading = false;
+            }
+            Resp::SearchMore { query, scope, section, token, tracks, continuation } => {
+                self.more_search(query, scope, section, token, tracks, continuation);
             }
             Resp::SearchForgotten => {
                 // Replies dropped meanwhile left the list behind what's typed: ask again.
@@ -570,13 +573,33 @@ impl App {
                     self.lyrics_extras = Some(std::sync::Arc::new((video_id, source, target, extras)));
                 }
             }
-            Resp::Art { key, art } => {
+            // A page's artwork colours, for Settings › Appearance's dynamic background:
+            // kept by the page's id (the `page:` key [`App::page_art_request`] asked
+            // under) along with the cover they came from, so a page whose artwork
+            // changed asks again. A miss isn't asked again this visit. The background
+            // re-syncs after the responses, in the same pass that draws them.
+            Resp::Art { key, url, art } if key.starts_with("page:") => {
+                let id = &key["page:".len()..];
+                // A cover the page replaced meanwhile makes this answer too old: the
+                // latest cover is the one to keep, whether it was asked for or is already
+                // cached (the per-visit retry set doesn't record the latter). The want
+                // was sampled before the pump, so a collection the pump installed this
+                // pass — a playlist update for a new cover, drained ahead of this reply —
+                // counts too: a late reply for the cover it replaced can't land in the
+                // same pass that installs the new one.
+                let stale = self.page_art_want.get(id).is_some_and(|want| Some(want.as_str()) != url.as_deref())
+                    || self.page_cover(id).as_deref().is_some_and(|now| Some(now) != url.as_deref());
+                if let (Some(art), false) = (art, stale) {
+                    self.page_arts.insert(id.to_owned(), (url.unwrap_or_default(), art));
+                }
+            }
+            Resp::Art { key, art, .. } => {
                 // An older request's failure doesn't take away a cover already showing.
                 let covered = self.art_key.as_deref() == Some(key.as_str()) && !self.art_uncovered;
                 if self.mix_hold().is_none() && self.current_id() == Some(key.as_str()) && (art.is_some() || !covered) {
                     self.art_uncovered = art.is_none();
                     // No cover: the idle backdrop's colours, not the song before's (#356).
-                    let art = art.unwrap_or_else(crate::art::idle);
+                    let art = art.unwrap_or_else(|| crate::art::idle().clone());
                     self.track_art = Some(art);
                     self.art_key = Some(key);
                     // The mini player's card rebuilds its blurred cover from what arrived.
@@ -632,14 +655,19 @@ impl App {
                         self.store_listening();
                     }
                 }
-                let exhausted = radio_can_continue(self.finished_generation, self.generation,
-                    self.resume_at.is_some() || self.buffering || self.playing(),
-                    self.sleep_blocked_generation, self.sleep, std::time::Instant::now());
-                if self.queue.extend_radio(&seed, tracks, exhausted) {
-                    // The track ended while radio was loading: continue now.
-                    self.next();
-                } else if !self.buffering {
-                    self.prefetch_next();
+                // While a phone shows, the queue here is its mirror: radio picks
+                // would line up behind rows the phone never queued, and its own
+                // autoplay (a setting that follows) keeps it going instead.
+                if self.steered().is_none() {
+                    let exhausted = radio_can_continue(self.finished_generation, self.generation,
+                        self.resume_at.is_some() || self.buffering || self.playing(),
+                        self.sleep_blocked_generation, self.sleep, std::time::Instant::now());
+                    if self.queue.extend_radio(&seed, tracks, exhausted) {
+                        // The track ended while radio was loading: continue now.
+                        self.next();
+                    } else if !self.buffering {
+                        self.prefetch_next();
+                    }
                 }
             }
             Resp::Link { link, to: LinkUse::Preview, found } => {
@@ -679,9 +707,16 @@ impl App {
                     if *shuffled {
                         shuffle(&mut tracks);
                     }
-                    self.played_title = Some((target.clone(), title));
-                    self.queue_source = Some(target);
-                    self.play_list(tracks, 0);
+                    // While a phone shows, the collection goes to it — the title
+                    // card and the source pill belong to the queue that was set
+                    // aside, not to the phone's.
+                    if self.steered().is_some() {
+                        self.play_remote(tracks, 0, None);
+                    } else {
+                        self.played_title = Some((target.clone(), title));
+                        self.queue_source = Some(target);
+                        self.play_list(tracks, 0);
+                    }
                 }
             }
             Resp::Liked { video_id, like } => {
@@ -711,7 +746,7 @@ impl App {
             Resp::LikeProgress { done, total, like } => {
                 if done == 0 {
                     // A Spotify transfer is adding to Liked Music (maybe paused): this waits for it.
-                    self.toast("Waiting for the transfer to finish adding to Liked Music…");
+                    self.toast(tr!("status-waiting-transfer"));
                 } else if total > 1 && done < total && (like || self.rating_settings.unlike_notices) {
                     let note = if self.backend.api().limited() { " (YouTube Music is limiting requests; waiting)" } else { "" };
                     self.toast(format!("{} {done} of {total} songs…{note}", if like { "Liking" } else { "Removing likes:" }));
@@ -721,7 +756,7 @@ impl App {
             Resp::PlaylistCreated { id, songs } => {
                 self.request_library();
                 self.toast(match songs {
-                    0 => "Playlist created".to_owned(),
+                    0 => tr!("status-playlist-created").to_owned(),
                     1 => "Song added to new playlist".to_owned(),
                     n => format!("{n} songs added to new playlist"),
                 });
@@ -745,10 +780,10 @@ impl App {
                     self.request_library();
                 }
                 self.toast(match (ok, on) {
-                    (true, true) => "Subscribed",
-                    (true, false) => "Unsubscribed",
-                    (false, true) => "Couldn't subscribe",
-                    (false, false) => "Couldn't unsubscribe",
+                    (true, true) => tr!("ui-subscribed"),
+                    (true, false) => tr!("status-unsubscribed"),
+                    (false, true) => tr!("status-subscribe-failed"),
+                    (false, false) => tr!("status-unsubscribe-failed"),
                 });
             }
             Resp::Collaboration(c) => {
@@ -817,7 +852,7 @@ impl App {
             }
             Resp::Channels(c) => self.channels = Some(c),
             Resp::SwitchedChannel { page_id, epoch, error } => {
-                let name = self.switching_to.take().unwrap_or_else(|| "another channel".to_owned());
+                let name = self.switching_to.take().unwrap_or_else(|| tr!("status-another-channel").to_owned());
                 match error {
                     Some(e) => self.toast(e),
                     None => {
@@ -964,6 +999,25 @@ impl App {
         self.gacha_pool = pool;
     }
 
+    /// A search's next page: only into the results it was asked for, and only if that
+    /// section still waits on the same token (a refresh or another query since, it's stale).
+    fn more_search(&mut self, query: String, scope: Scope, section: SearchSection, token: String, tracks: Vec<Track>, continuation: Option<String>) {
+        let Some(r) = self.search.as_mut().filter(|r| r.query == query && r.scope == scope) else { return };
+        let (listed, loading, more) = match section {
+            SearchSection::Songs => (&mut r.tracks, &mut r.tracks_more_loading, &mut r.tracks_more),
+            SearchSection::Videos => (&mut r.videos, &mut r.videos_more_loading, &mut r.videos_more),
+        };
+        if more.as_deref() != Some(token.as_str()) {
+            return;
+        }
+        *loading = false;
+        // A page that points back at itself would be asked for again and again.
+        *more = continuation.filter(|next| *next != token);
+        // YouTube Music can repeat a row across pages; the list shows each song once.
+        let mut seen: HashSet<String> = listed.iter().map(|t| t.id.clone()).collect();
+        listed.extend(tracks.into_iter().filter(|t| seen.insert(t.id.clone())));
+    }
+
     /// The home feed, replacing the one shown.
     fn on_home(&mut self, page: HomePage) {
         // The listener's bans reach the feed's own shelves (Mochy filters its home
@@ -1088,17 +1142,18 @@ impl App {
         self.toast(msg);
     }
 
-    /// A playlist was edited, added to, removed from, saved or deleted; `message` says which.
+    /// A playlist was edited, added to, removed from, saved or deleted; `message` is the
+    /// locale id that says which.
     fn on_playlist_changed(&mut self, id: String, message: &'static str) {
         self.request_library();
         // A sort taken waits on, for the reload in its order; anything else ends it.
         match self.sorting.get_mut(&id) {
-            Some(w) if message == "Playlist sorted" => w.taken(),
+            Some(w) if message == "status-playlist-sorted" => w.taken(),
             _ => {
                 self.sorting.remove(&id);
             }
         }
-        if message == "Playlist deleted" {
+        if message == "status-playlist-deleted" {
             // Its load is dropped too, and the queue stops waiting for it.
             self.lists.forget(&id);
             if self.queue.fill.as_ref().is_some_and(|f| f.id == id) {
@@ -1106,7 +1161,7 @@ impl App {
             }
             self.leave_playlist(&id);
         } else {
-            if message == "Removed from playlist" {
+            if message == "status-removed-playlist" {
                 self.lists.edits.confirm_removal(&id);
             }
             // Kept for going back (or playing): reload it. What YouTube Music still
@@ -1116,8 +1171,8 @@ impl App {
             }
         }
         // These the toast said when they were made (and another now would take an Undo's place).
-        if !matches!(message, "Removed from playlist" | "Playlist deleted") {
-            self.toast(message);
+        if !matches!(message, "status-removed-playlist" | "status-playlist-deleted") {
+            self.toast(crate::i18n::text(message));
         }
     }
 
@@ -1136,7 +1191,7 @@ impl App {
             }
             let title = self.current().map(|t| t.title.clone()).unwrap_or_default();
             let reason = if msg.contains("age-restricted") || msg.contains("confirm your age") {
-                "it's age-restricted".to_owned()
+                tr!("status-age-restricted").to_owned()
             } else {
                 msg
             };
@@ -1184,6 +1239,8 @@ impl App {
             self.community.clear();
             self.live_shows.clear();
             self.videos_for_you.clear();
+            // The drum's spin and its last win are the old scope's, not the new one's.
+            self.hero.reset_gacha();
             self.rebuild_home_rows();
         }
         // An Undo made meanwhile was the last account's: it isn't sent as this one.
@@ -1215,6 +1272,9 @@ impl App {
         self.lists.edits = Default::default();
         self.liked.clear();
         self.queue.fill = None;
+        // What the queue was started from was the last account's: its Liked Music isn't
+        // this one's, which has the same id.
+        self.queue_source = None;
         self.play_pending = None;
         (self.link_pending, self.link_preview) = (None, None);
         if self.page_list().is_some() || matches!(self.page, Page::Artist(_)) {
@@ -1236,7 +1296,7 @@ impl App {
                 self.request_for_listening(Req::SeedTaste);
             }
         }
-        self.toast(if v { "Signed in" } else { "Signed out" });
+        self.toast(if v { tr!("status-signed-in") } else { tr!("status-signed-out") });
     }
 
     /// A request failed: pages waiting for it stop waiting, and the error shows.
@@ -1328,7 +1388,7 @@ fn download_summary(r: &crate::backend::DownloadRun, name: &str) -> String {
     let mut msg = if r.cancelled {
         format!("Stopped downloading{name}: {} saved", songs(r.saved))
     } else if r.saved == 0 && r.failed.is_empty() {
-        return if name.is_empty() { "Downloaded already".to_owned() } else { format!("{} is downloaded already", name.trim_start()) };
+        return if name.is_empty() { tr!("status-download-already").to_owned() } else { format!("{} is downloaded already", name.trim_start()) };
     } else {
         format!("Downloaded{name}: {}", songs(r.saved))
     };
@@ -1408,14 +1468,14 @@ mod drop_banned_shelves_tests {
         let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, kind };
         let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![] };
         let shelves = vec![
-            shelf("Listen again", ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2 }),
+            shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2 }),
             shelf("For you", ShelfKind::Cards(vec![card("stay"), card("gone")])),
             shelf("Only the one", ShelfKind::Songs { tracks: vec![song("gone")], rows: 1 }),
-            shelf("Albums", ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![] }])),
+            shelf(tr!("nav-albums"), ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![] }])),
         ];
         let out = drop_banned_shelves(shelves, &["gone".to_owned()]);
         // the emptied shelf left the page; the others kept what wasn't banned
-        assert_eq!(out.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Listen again", "For you", "Albums"]);
+        assert_eq!(out.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), [tr!("nav-listen-again"), "For you", tr!("nav-albums")]);
         assert!(matches!(&out[0].kind, ShelfKind::Songs { tracks, .. } if tracks.iter().all(|t| t.id == "keep")));
         assert!(matches!(&out[1].kind, ShelfKind::Cards(c) if c.iter().all(|c| !matches!(&c.target, Target::Song(t) if t.id == "gone"))));
         // an album card isn't a song target: the ban doesn't touch it

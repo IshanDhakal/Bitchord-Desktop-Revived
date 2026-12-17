@@ -561,12 +561,30 @@ impl App {
         // The tray's clicks, handled like the keyboard's own transport keys.
         for cmd in crate::tray::take() {
             match cmd {
-                crate::tray::Cmd::Click if !self.tray_click_plays => self.bring_back(ctx, is_wayland(frame)),
-                // Playing or pausing waits to see it isn't a double-click, which shows the window.
-                crate::tray::Cmd::Click if self.tray_click.take().is_some() => self.bring_back(ctx, is_wayland(frame)),
-                crate::tray::Cmd::Click => {
-                    self.tray_click = Some(std::time::Instant::now());
-                    ctx.request_repaint_after(crate::tray::double_click_time());
+                crate::tray::Cmd::Click(_) if !self.tray_click_plays => {
+                    self.tray_click = None;
+                    self.bring_back(ctx, is_wayland(frame));
+                }
+                // Playing or pausing waits to see it isn't a double-click, which shows
+                // the window. The stamps are the clicks' own, not this frame's, so a
+                // delayed frame draining two clicks 600 ms apart doesn't fuse them.
+                crate::tray::Cmd::Click(at) => {
+                    let interval = crate::tray::double_click_time();
+                    if let Some(prev) = self.tray_click.take() {
+                        if at.saturating_duration_since(prev) < interval {
+                            self.bring_back(ctx, is_wayland(frame));
+                            continue;
+                        }
+                        // The pending click expired at its own stamp: settle it as
+                        // the single click it was before this one becomes pending.
+                        if self.queue.index.is_some() {
+                            self.toggle();
+                        } else {
+                            self.bring_back(ctx, is_wayland(frame));
+                        }
+                    }
+                    self.tray_click = Some(at);
+                    ctx.request_repaint_after(interval.saturating_sub(at.elapsed()));
                 }
                 crate::tray::Cmd::Show => self.bring_back(ctx, is_wayland(frame)),
                 crate::tray::Cmd::PlayPause => self.toggle(),
@@ -633,6 +651,7 @@ impl App {
                 nav_page(app, super::Page::Settings);
                 app.settings_search.clear();
                 app.settings_tab = tab;
+                app.settings_page = true;
             };
             match cmd {
                 Cmd::Settings => {
@@ -645,7 +664,7 @@ impl App {
                 Cmd::SettingsPlayback => nav_settings(self, super::pages::SettingsTab::Playback),
                 Cmd::SettingsEqualizer => {
                     nav_settings(self, super::pages::SettingsTab::Playback);
-                    self.settings_search = "Equalizer".to_owned();
+                    self.settings_search = tr!("settings-equalizer").to_owned();
                 }
                 Cmd::SettingsSources => nav_settings(self, super::pages::SettingsTab::Sources),
                 Cmd::SettingsLyrics => nav_settings(self, super::pages::SettingsTab::Lyrics),
@@ -653,8 +672,8 @@ impl App {
                 Cmd::SettingsGeneral => nav_settings(self, super::pages::SettingsTab::General),
                 Cmd::SettingsShortcuts => nav_settings(self, super::pages::SettingsTab::Shortcuts),
                 Cmd::CheckUpdates => {
-                    nav_settings(self, super::pages::SettingsTab::General);
-                    self.settings_search = "Updates".to_owned();
+                    nav_settings(self, super::pages::SettingsTab::About);
+                    self.settings_search = tr!("settings-updates").to_owned();
                 }
                 Cmd::OpenGitHub => ctx.open_url(egui::OpenUrl::new_tab("https://github.com/LoserDenji/Bitchord-Desktop-Revived")),
                 Cmd::ReportIssue => ctx.open_url(egui::OpenUrl::new_tab("https://github.com/LoserDenji/Bitchord-Desktop-Revived/issues")),

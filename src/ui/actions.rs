@@ -7,10 +7,11 @@ use crate::backend::{LinkUse, Req};
 use crate::link::Link;
 use crate::model::{Target, Track};
 
+use super::steer::steer_spot;
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
-use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, palette, transfer};
+use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, pages, palette, transfer};
 
 /// Whether playback is the whole loaded part of a playlist, and if it was reordered.
 fn playlist_fill_order(opened: &[Track], played: &[Track]) -> Option<bool> {
@@ -48,14 +49,29 @@ impl App {
         self.remember_search_click(&a);
         match a {
             // Clicking the song that's already playing pauses/resumes it, not restart it.
-            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.current_id() == Some(t.id.as_str())) && self.resume_at.is_none() => {
+            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.playing_song().is(&t.id)) && self.resume_at.is_none() => {
                 self.toggle()
             }
             Action::PlayFound(tracks) => {
+                if self.steered().is_some() {
+                    self.play_remote(tracks, 0, None);
+                    return;
+                }
                 self.queue_source = None;
                 self.play_list(tracks, 0);
             }
             Action::Play(tracks, i) => {
+                // All of a playlist that's still coming in, in order or shuffled:
+                // the rest follows — here, or onto the phone as it lands.
+                let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
+                    let o = self.opened(id)?;
+                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
+                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
+                });
+                if self.steered().is_some() {
+                    self.play_remote(tracks, i, fill);
+                    return;
+                }
                 // Play buttons and rows live on the page they play from.
                 self.queue_source = match &self.page {
                     Page::Album(id) => Some(Target::Album(id.clone())),
@@ -65,12 +81,6 @@ impl App {
                     Page::Artist(id) => Some(Target::Artist(id.clone())),
                     _ => None,
                 };
-                // All of a playlist that's still coming in, in order or shuffled: the rest follows.
-                let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
-                    let o = self.opened(id)?;
-                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
-                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
-                });
                 self.play_list_filling(tracks, i, fill);
             }
             Action::TogglePlay => self.toggle(),
@@ -78,7 +88,7 @@ impl App {
             // Kept already: at once. A playlist that isn't starts with its first page.
             Action::PlayCollection(Target::Album(id) | Target::Playlist(id), shuffle) if self.opened(&id).is_some() => self.play_opened(id, shuffle),
             Action::PlayCollection(target, shuffle) => {
-                self.toast("Starting playback…");
+                self.toast(tr!("status-starting-playback"));
                 self.drop_pending_play();
                 self.play_pending = Some((target.clone(), shuffle));
                 match target {
@@ -87,6 +97,11 @@ impl App {
                 }
             }
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.explicit_hidden(&t) => {}
+            // The player shows a phone: a picked song or a radio seed plays there,
+            // and its own autoplay — a setting that follows — lines up behind it.
+            Action::Open(Target::Song(t)) | Action::Radio(t) if self.steered().is_some() => {
+                self.play_remote(vec![t], 0, None);
+            }
             // A suggestion is independent of the page behind it.
             Action::Open(Target::Song(t)) if t.episode => {
                 self.queue_source = None;
@@ -116,8 +131,12 @@ impl App {
             Action::OpenLink(link, queue) => self.open_link(link, queue),
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
+                if self.steered().is_some() {
+                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "next");
+                    return;
+                }
                 let start = self.queue.play_next(t);
-                self.toast("Playing next");
+                self.toast(tr!("status-playing-next"));
                 if start {
                     self.play_current();
                 } else {
@@ -125,14 +144,22 @@ impl App {
                 }
             }
             Action::Enqueue(t) => {
+                if self.steered().is_some() {
+                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "queue");
+                    return;
+                }
                 let start = self.queue.enqueue(t);
-                self.toast("Added to queue");
+                self.toast(tr!("status-added-queue"));
                 if start {
                     self.play_current();
                 }
             }
             Action::Go(p) => self.go(p),
             Action::QueueJump(i) => {
+                if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
+                    self.connect.link.remote_queue("jump", spot);
+                    return;
+                }
                 self.drop_pending_play();
                 self.queue.index = Some(i);
                 self.queue.drop_explicit();
@@ -140,20 +167,24 @@ impl App {
                 self.play_current();
             }
             Action::QueueRemove(i) => {
+                if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
+                    self.connect.link.remote_queue("remove", spot);
+                    return;
+                }
                 if let Some(saved) = self.queue.remove(i) {
-                    self.toast_undo("Removed from queue", Undo::Queue(saved));
+                    self.toast_undo(tr!("status-removed-queue"), Undo::Queue(saved));
                     self.prefetch_next();
                 }
             }
             Action::QueueClear => {
                 if let Some(saved) = self.queue.clear() {
-                    self.toast_undo("Queue cleared", Undo::Queue(saved));
+                    self.toast_undo(tr!("status-cleared-queue"), Undo::Queue(saved));
                 }
             }
             Action::Undo => self.undo(),
             Action::QueueInsert { gap, track } => {
                 self.queue.insert_at(gap, track);
-                self.toast("Added to queue");
+                self.toast(tr!("status-added-queue"));
                 self.prefetch_next();
             }
             Action::QueueMove { from, gap, id } => {
@@ -193,8 +224,12 @@ impl App {
                 self.lyric_view.resume();
             }
             Action::Like(t, like) => {
+                if self.steered().is_some() && self.current_id() == Some(t.id.as_str()) {
+                    self.connect.link.remote_command(serde_json::json!({ "action": "like", "value": like }));
+                    return;
+                }
                 if !self.logged_in {
-                    self.toast("Sign in to like songs");
+                    self.toast(tr!("status-sign-in-like"));
                     return;
                 }
                 // Let the current write answer before sending another for the same song.
@@ -214,7 +249,7 @@ impl App {
             }
             Action::LikeMany(tracks, like) => {
                 if !self.logged_in {
-                    self.toast("Sign in to like songs");
+                    self.toast(tr!("status-sign-in-like"));
                     return;
                 }
                 if like {
@@ -235,7 +270,7 @@ impl App {
             }
             Action::Share(target) => {
                 self.share_pending = Some(share_url(&target));
-                self.toast("Link copied");
+                self.toast(tr!("status-link-copied"));
             }
             Action::Pin(id, on) => {
                 self.pinned.retain(|p| *p != id);
@@ -255,7 +290,7 @@ impl App {
             Action::CancelDownload(key) => self.backend.cancel_downloads(&key),
             Action::AddToPlaylist(tracks) => {
                 if self.logged_in { self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new() }); }
-                else { self.toast("Sign in to edit playlists"); }
+                else { self.toast(tr!("status-sign-in-edit")); }
             }
             Action::RemoveFromPlaylist(mut rows) => {
                 let Some(c) = self.current_collection().filter(|c| c.owned && !c.is_album) else { return };
@@ -279,7 +314,7 @@ impl App {
             }
             Action::NewPlaylist(tracks) => {
                 if self.logged_in { self.dialog = Some(Dialog::NewPlaylist { title: String::new(), tracks }); }
-                else { self.toast("Sign in to create playlists"); }
+                else { self.toast(tr!("status-sign-in-create")); }
             }
             Action::EditPlaylist => {
                 if let Some(c) = self.current_collection().filter(|c| !c.is_album) {
@@ -306,11 +341,11 @@ impl App {
             }
             Action::SaveCollection(id, save) => {
                 if self.logged_in { self.backend.request(Req::SaveCollection { id, save }); }
-                else { self.toast("Sign in to save to library"); }
+                else { self.toast(tr!("status-sign-in-save")); }
             }
             Action::Subscribe(on) => {
                 if !self.logged_in {
-                    self.toast("Sign in to subscribe");
+                    self.toast(tr!("status-sign-in-subscribe"));
                 } else if let Some(a) = self.artist.as_mut().filter(|a| a.subscribed != on)
                     && let Some(channel_id) = a.channel_id.clone()
                     // One at a time, and not queued: the pill is greyed out while one runs.
@@ -393,7 +428,7 @@ impl App {
             (Link::Song { list, .. }, _) => {
                 // A whole playlist takes a moment.
                 if list.is_some() {
-                    self.toast("Starting playback…");
+                    self.toast(tr!("status-starting-playback"));
                 }
                 self.drop_pending_play();
             }
@@ -411,7 +446,7 @@ impl App {
             || (self.left_from.as_deref().is_some_and(|id| self.current_id() == Some(id)) && self.finished_generation != Some(self.generation));
         self.drop_pending_play();
         if !hidden && held && !self.buffering && !self.playing() && !self.jam.follows()
-            && [self.current_id(), self.playing_id()].contains(&Some(t.id.as_str()))
+            && self.playing_song().is(&t.id)
         {
             self.toggle();
             return;
@@ -505,19 +540,44 @@ impl App {
             self.toggle_fullscreen(ctx);
         }
         if search {
-            // From any page: the Search page opens, and its box takes the typing. (On
-            // the search page itself this just refocuses the box.)
-            if !matches!(self.page, Page::Search(_)) {
-                let q = self.search_text.trim().to_owned();
-                self.go(Page::Search(q));
+            if self.settings_open {
+                // The settings sheet's own box takes "/" while it's open, as its hint says.
+                // A narrow window's category page has no box on it: its search view has
+                // one, so that comes up before the focus goes looking for the box.
+                if ctx.content_rect().width() < pages::SETTINGS_NARROW && self.settings_page && self.settings_search.trim().is_empty() {
+                    self.settings_page = false;
+                }
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("settings-search")));
+            } else {
+                // From any page: the Search page opens, and its box takes the typing. (On
+                // the search page itself this just refocuses the box.)
+                if !matches!(self.page, Page::Search(_)) {
+                    let q = self.search_text.trim().to_owned();
+                    self.go(Page::Search(q));
+                }
+                self.search_refocus = true;
             }
-            self.search_refocus = true;
         }
         if esc {
             // A drag being let go with Esc is just that: the drag ends, nothing closes.
             if self.row_drag.take().is_some() {
             } else if self.fullscreen {
                 self.set_fullscreen(ctx, false);
+            } else if self.settings_open {
+                // A search's text goes first: Esc with the box held clears it there, and
+                // the sheet closes once nothing is being typed into. The box's own Esc
+                // clears it only while it holds the focus, so a search left standing —
+                // after a click somewhere else, say — clears before the sheet does.
+                // Whichever way the sheet takes the press, it's taken: the bar over the
+                // page would otherwise read the same Esc and drop the selection too.
+                if !ctx.text_edit_focused() {
+                    if self.settings_search.trim().is_empty() {
+                        self.settings_open = false;
+                    } else {
+                        self.settings_search.clear();
+                    }
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                }
             } else {
                 self.np_open = false;
             }

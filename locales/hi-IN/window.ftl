@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = बंद
+ui-none = कोई नहीं
+ui-normal = सामान्य
+ui-quiet = शांत
+ui-mode-light = प्रकाश
+ui-mode-dark = अंधेरा
+ui-system = प्रणाली
+ui-automatic = स्वचालित
+window-system-titlebar = सिस्टम का
+window-minimize = न्यूनतम करें
+window-maximize = अधिकतम करें
+window-restore = पुनर्स्थापित करें
+window-quit = छोड़ो
+window-update-available = अपडेट उपलब्ध है
+window-release-notes-github = GitHub पर पूर्ण रिलीज़ नोट्स
+window-current-version = जो संस्करण आप चला रहे हैं।
+window-loading-notes = रिलीज नोट्स लोड हो रहे हैं...
+window-later = बाद में
+window-what-changed = यहाँ क्या बदलाव हुआ है।
+window-dismiss = ख़ारिज करें
+window-all-notes = सभी नोट देखें
+window-got-it = समझ गया
+window-package-download = नया .deb डाउनलोड करें और इसे इस पर इंस्टॉल करने के लिए खोलें।
+window-package-appimage = नया AppImage डाउनलोड करें और इसे उसकी जगह इस्तेमाल करें।
+widget-pin-playlist = प्लेलिस्ट पिन करें
+widget-unpin-playlist = प्लेलिस्ट को अनपिन करें
+widget-show-in-folder = फ़ोल्डर में दिखाएँ
+palette-pages = पेज
+palette-actions = क्रियाएँ
+palette-title = कमांड पैलेट
+palette-search = पेज, सेटिंग्स, प्लेलिस्ट और क्रियाएं खोजें

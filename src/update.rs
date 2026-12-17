@@ -149,9 +149,9 @@ pub fn package_step() -> &'static str {
     } else if pacman() {
         "Download the new package and install it over this one with sudo pacman -U."
     } else if appimage() {
-        "Download the new AppImage and use it in place of this one."
+        tr!("window-package-appimage")
     } else {
-        "Download the new .deb and open it to install it over this one."
+        tr!("window-package-download")
     }
 }
 

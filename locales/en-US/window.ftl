@@ -1,0 +1,36 @@
+### App interface.
+
+ui-off = Off
+ui-none = None
+ui-normal = Normal
+ui-quiet = Quiet
+ui-mode-light = Light
+ui-mode-dark = Dark
+ui-system = System
+ui-automatic = Automatic
+window-system-titlebar = System's
+window-minimize = Minimize
+window-maximize = Maximize
+window-restore = Restore
+window-tray-show = Open BitChord
+window-tray-click-plays = Click the tray icon to play or pause
+window-quit = Quit BitChord
+window-update-available = Update available
+window-release-notes-github = Full release notes on GitHub
+window-current-version = The version you're running.
+window-loading-notes = Loading release notes…
+window-later = Later
+window-what-changed = Here's what changed.
+window-dismiss = Dismiss
+window-all-notes = See all notes
+window-got-it = Got it
+window-package-download = Download the new .deb and open it to install it over this one.
+window-package-appimage = Download the new AppImage and use it in place of this one.
+widget-pin-playlist = Pin playlist
+widget-unpin-playlist = Unpin playlist
+widget-hide-from-sidebar = Hide from sidebar
+widget-show-in-folder = Show in folder
+palette-pages = Pages
+palette-actions = Actions
+palette-title = Command palette
+palette-search = Search pages, settings, playlists and actions

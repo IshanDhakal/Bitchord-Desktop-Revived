@@ -79,9 +79,9 @@ impl Show {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Title => "Song title",
-            Self::Artist => "Artist",
-            Self::Album => "Album",
+            Self::Title => tr!("discord-song-title"),
+            Self::Artist => tr!("ui-artist"),
+            Self::Album => tr!("ui-album"),
             Self::Quality => "Audio quality",
             Self::Nothing => "Nothing",
             Self::Template => "Custom template",
@@ -144,11 +144,11 @@ impl Page {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "None",
-            Self::Song => "Song",
-            Self::Artist => "Artist",
-            Self::Album => "Album",
-            Self::Jam => "Listen together",
+            Self::None => tr!("ui-none"),
+            Self::Song => tr!("ui-song"),
+            Self::Artist => tr!("ui-artist"),
+            Self::Album => tr!("ui-album"),
+            Self::Jam => tr!("nav-listen-together"),
             Self::Project => APP_NAME,
             Self::Spotify => "Spotify",
             Self::AppleMusic => "Apple Music",
@@ -160,10 +160,10 @@ impl Page {
     fn button(self) -> &'static str {
         match self {
             Self::None => "",
-            Self::Song => "Listen on YouTube Music",
-            Self::Artist => "View artist",
-            Self::Album => "View album",
-            Self::Jam => "Listen together",
+            Self::Song => tr!("discord-listen-on-youtube"),
+            Self::Artist => tr!("discord-view-artist"),
+            Self::Album => tr!("discord-view-album"),
+            Self::Jam => tr!("nav-listen-together"),
             Self::Project => PROJECT_BUTTON,
             Self::Spotify => "Find on Spotify",
             Self::AppleMusic => "Find on Apple Music",
@@ -522,7 +522,8 @@ impl Card {
                 let Some(url) = url.filter(|u| buttons.iter().all(|(_, b)| b != u)) else { continue };
                 let label = match &prefs.button_labels[i] {
                     Some(template) => p.render(template, 32),
-                    None => Some(page.button().to_owned()),
+                    // The default label is a message now, and a translation can run long.
+                    None => Some(page.button().chars().take(32).collect()),
                 };
                 if let Some(label) = label {
                     buttons.push((label, url));
@@ -837,7 +838,7 @@ mod tests {
         assert_eq!(wire["state"], "Imagine Dragons");
         assert_eq!(wire["assets"]["large_text"], p.quality.as_deref().unwrap());
         assert_eq!(c.times, Some((1000, Some(200_000))));
-        assert_eq!(c.buttons, vec![("Listen on YouTube Music".into(), SONG_URL.to_owned()), (PROJECT_BUTTON.into(), PROJECT_URL.to_owned())]);
+        assert_eq!(c.buttons, vec![(tr!("discord-listen-on-youtube").into(), SONG_URL.to_owned()), (PROJECT_BUTTON.into(), PROJECT_URL.to_owned())]);
         assert_eq!(c.status_text(), "Imagine Dragons");
         assert_eq!(c.member_text(), "Imagine Dragons · Believer");
         assert_eq!(c.name(), APP_NAME);
@@ -926,7 +927,7 @@ mod tests {
         assert!(card(&song(), &prefs).buttons.is_empty());
         let link = "https://bitchord.example/invite/ABC234";
         let c = card(&Presence { jam: Some(link.into()), ..song() }, &prefs);
-        assert_eq!(c.buttons, vec![("Listen together".into(), link.to_owned())]);
+        assert_eq!(c.buttons, vec![(tr!("nav-listen-together").into(), link.to_owned())]);
     }
 
     #[test]
@@ -943,7 +944,7 @@ mod tests {
         assert_eq!(c.lines[0].as_ref().and_then(|l| l.url.clone()), None);
         assert_eq!(c.lines[1].as_ref().and_then(|l| l.url.as_deref()), Some(ARTIST_URL));
         assert_eq!(c.art_url.as_deref(), Some(SONG_URL));
-        assert_eq!(c.buttons, vec![("View artist".into(), ARTIST_URL.to_owned())]);
+        assert_eq!(c.buttons, vec![(tr!("discord-view-artist").into(), ARTIST_URL.to_owned())]);
     }
 
     #[test]

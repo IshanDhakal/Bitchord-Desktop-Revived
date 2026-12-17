@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = כבוי
+ui-none = ללא
+ui-normal = רגיל
+ui-quiet = שקט
+ui-mode-light = בהיר
+ui-mode-dark = כהה
+ui-system = מערכת
+ui-automatic = אוטומטי
+window-system-titlebar = של המערכת
+window-minimize = מזעור
+window-maximize = הגדלה
+window-restore = שחזור
+window-quit = יציאה
+window-update-available = יש עדכון זמין
+window-release-notes-github = הערות גרסה מלאות ב-GitHub
+window-current-version = הגרסה שבה אתם משתמשים כעת.
+window-loading-notes = טוען הערות גרסה…
+window-later = מאוחר יותר
+window-what-changed = אלה השינויים.
+window-dismiss = סגירה
+window-all-notes = כל ההערות
+window-got-it = הבנתי
+window-package-download = יש להוריד את ה-.deb החדש ולפתוח אותו כדי להתקין אותו על הקיים.
+window-package-appimage = יש להוריד את ה-AppImage החדש ולהשתמש בו במקום הקיים.
+widget-pin-playlist = הצמדת פלייליסט
+widget-unpin-playlist = ביטול הצמדת פלייליסט
+widget-show-in-folder = הצגה בתיקייה
+palette-pages = דפים
+palette-actions = פעולות
+palette-title = לוח פקודות
+palette-search = חיפוש דפים, הגדרות, פלייליסטים ופעולות

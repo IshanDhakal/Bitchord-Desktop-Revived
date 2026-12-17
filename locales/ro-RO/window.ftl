@@ -1,0 +1,34 @@
+### App interface.
+
+ui-off = Dezactivat
+ui-none = Niciuna
+ui-normal = Normal
+ui-quiet = Încet
+ui-mode-light = Deschis
+ui-mode-dark = Închis
+ui-system = Sistem
+ui-automatic = Automat
+window-system-titlebar = A sistemului
+window-minimize = Minimizează
+window-maximize = Maximizează
+window-restore = Restaurează
+window-quit = Ieși
+window-update-available = Actualizare disponibilă
+window-release-notes-github = Vezi toate noutățile pe GitHub
+window-current-version = Versiunea pe care o folosești.
+window-loading-notes = Se încarcă noutățile…
+window-later = Mai târziu
+window-what-changed = Iată ce s-a schimbat.
+window-dismiss = Închide
+window-all-notes = Vezi toate noutățile
+window-got-it = Am înțeles
+window-package-download = Descarcă noul fișier .deb și deschide-l pentru a-l instala peste versiunea curentă.
+window-package-appimage = Descarcă noul fișier AppImage și folosește-l în locul celui actual.
+widget-pin-playlist = Fixează playlistul
+widget-unpin-playlist = Anulează fixarea playlistului
+widget-hide-from-sidebar = Ascunde din bara laterală
+widget-show-in-folder = Arată în dosar
+palette-pages = Pagini
+palette-actions = Acțiuni
+palette-title = Paletă de comenzi
+palette-search = Caută pagini, setări, playlisturi și acțiuni

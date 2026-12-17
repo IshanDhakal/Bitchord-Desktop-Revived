@@ -252,15 +252,87 @@ mod file {
     pub fn set(key: &str, dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path(key, dir))?;
-        Ok(f.write_all(secret)?)
+        // Beside it and renamed over it: the sign-in is saved again with every cookie
+        // Google sends, and a crash in the middle of writing it in place left an empty
+        // or half file, which loads as signed out.
+        let path = path(key, dir);
+        let tmp = path.with_extension("secret.tmp");
+        let _one = one_at_a_time(dir)?;
+        let saved = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(secret)?;
+                f.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(saved?)
     }
 
     pub fn delete(key: &str, dir: &Path) -> anyhow::Result<()> {
-        match std::fs::remove_file(path(key, dir)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        // No folder: no secret in it to delete (opening it for the lock is how that shows).
+        let _one = match one_at_a_time(dir) {
+            Ok(one) => one,
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // And one a crash left half saved beside it. Both go, whichever fails.
+        let gone = |p: PathBuf| match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
+        };
+        let file = gone(path(key, dir));
+        let half = gone(path(key, dir).with_extension("secret.tmp"));
+        Ok(file.and(half)?)
+    }
+
+    /// One save or delete at a time, in this process and across processes: the mutex
+    /// serializes threads, and the folder lock (`flock_dir`) the processes. Two saves
+    /// would write the same companion file beside the secret, and interleaved the
+    /// first rename takes it and the second's rename finds nothing (`ENOENT`) — a
+    /// failed save although its write landed; a delete could likewise take the
+    /// companion from under a save. Two BitChord processes can both be alive (the
+    /// single-instance takeover gives up and lets the second start), so the mutex
+    /// alone doesn't cover it.
+    fn one_at_a_time(dir: &Path) -> anyhow::Result<OneAtATime> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(OneAtATime { _one: one, _folder: flock_dir(dir)? })
+    }
+
+    struct OneAtATime {
+        _one: std::sync::MutexGuard<'static, ()>,
+        _folder: FolderLock,
+    }
+
+    /// The data folder, flocked for the duration of a save or delete. Flocking the
+    /// folder itself needs no lock file left among the secrets, and the lock dies
+    /// with the fd — process exit included, so a crash mid-save can't leave the
+    /// next launch locked out.
+    pub(super) fn flock_dir(dir: &Path) -> anyhow::Result<FolderLock> {
+        use std::os::unix::io::AsRawFd;
+        let dir = std::fs::File::open(dir)?;
+        loop {
+            // SAFETY: `dir` owns the fd for the whole call, and flock only reads it.
+            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(FolderLock { _file: dir });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err.into());
+            }
         }
+    }
+
+    /// The flocked folder: dropping it closes the fd, which releases the lock.
+    pub(super) struct FolderLock {
+        _file: std::fs::File,
     }
 }
 
@@ -416,6 +488,59 @@ mod unix_tests {
         eprintln!("stored in {}", if in_keyring { "the credential store" } else { "a file" });
         super::delete("test", &dir);
         assert!(super::get("test", &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving over a secret in a file replaces the file whole: what's there stays as it
+    /// was until the new one is complete, so a crash mid-save can't leave half of it.
+    #[test]
+    fn a_file_secret_is_replaced_whole() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bitchord-vault-file-test-{}", std::process::id()));
+        // A leftover from a crashed run would fail the file-counting below: start clean.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        super::file::set("test", &dir, b"old session").unwrap();
+        let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        // Open as a load would be when the save comes in.
+        let mut before = std::fs::File::open(&file).unwrap();
+        super::file::set("test", &dir, b"new session, longer").unwrap();
+        let mut seen = String::new();
+        before.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old session", "the file was rewritten in place");
+        assert_eq!(super::file::get("test", &dir).unwrap().unwrap(), b"new session, longer");
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(files, std::slice::from_ref(&file), "only the secret's file is left");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // Deleting takes a half-saved one beside it too: a crash's leftover can't outlive the sign-out.
+        std::fs::write(dir.join("test.secret.tmp"), b"half").unwrap();
+        super::file::delete("test", &dir).unwrap();
+        assert!(super::file::get("test", &dir).unwrap().is_none());
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "the half-saved file is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second holder of the folder lock waits for the first: per open file
+    /// description, so it stands in for another BitChord process saving at the same
+    /// moment, which must not rename the same companion file out from under the first.
+    #[test]
+    fn the_folder_lock_waits_for_the_holder() {
+        use std::sync::mpsc;
+        let dir = std::env::temp_dir().join(format!("bitchord-vault-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let held = super::file::flock_dir(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let waiting_dir = dir.clone();
+        let waiter = std::thread::spawn(move || {
+            let _lock = super::file::flock_dir(&waiting_dir).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "second lock taken while the first was held");
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("second lock never taken");
+        waiter.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

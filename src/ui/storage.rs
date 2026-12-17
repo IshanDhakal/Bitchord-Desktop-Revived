@@ -60,7 +60,7 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
     let count = crate::downloads::count();
     let id = egui::Id::unique("storage");
 
-    pages::section_label(ui, "Storage", None);
+    pages::section_label(ui, tr!("settings-storage"), None);
 
     // One card per disk the app keeps things on, the PC's own first.
     match usage.as_ref().map(|u| u.drives.as_slice()) {

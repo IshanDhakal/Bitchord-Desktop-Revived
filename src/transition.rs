@@ -268,7 +268,7 @@ impl Style {
     pub fn spec(self) -> StyleSpec {
         match self {
             Self::SilkBlend => StyleSpec { label: "Silk blend", needs_beat_match: false, enters_at_end: false, lengths: &[8, 16], tail_beats: 0, use_: Use::Everyday },
-            Self::BassSwap => StyleSpec { label: "Bass swap", needs_beat_match: true, enters_at_end: false, lengths: &[8, 16, 32], tail_beats: 0, use_: Use::Everyday },
+            Self::BassSwap => StyleSpec { label: tr!("settings-crossfade-bass-swap"), needs_beat_match: true, enters_at_end: false, lengths: &[8, 16, 32], tail_beats: 0, use_: Use::Everyday },
             Self::FilterSweep => StyleSpec { label: "Filter sweep", needs_beat_match: false, enters_at_end: false, lengths: &[8, 16], tail_beats: 0, use_: Use::Everyday },
             Self::HighPassLift => StyleSpec { label: "High-pass lift", needs_beat_match: false, enters_at_end: true, lengths: &[8, 16], tail_beats: 0, use_: Use::Lift },
             Self::EchoOut => StyleSpec { label: "Echo out", needs_beat_match: false, enters_at_end: true, lengths: &[4, 8], tail_beats: 12, use_: Use::Everyday },

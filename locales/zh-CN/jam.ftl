@@ -1,0 +1,19 @@
+### App interface.
+
+jam-start = 开始即兴表演
+jam-end = 结束堵塞
+jam-leave = 离开果酱
+jam-guest = 客人
+jam-start-button = 开始
+jam-join-desc = 输入主持人的代码，或打开他们共享的链接。
+jam-join-button = 加入
+jam-connecting = 正在连接...
+jam-reconnecting = 连接丢失，正在重新连接...
+jam-share-code = 与朋友分享此代码或链接
+jam-copy-code = 复制代码
+jam-code-copied = 代码已复制
+jam-leave-desc = 音乐继续在这里播放，由您自己决定。
+jam-leave-button = 离开
+jam-people = 人
+jam-host = 主持人
+jam-became-host = 你现在是主持人了

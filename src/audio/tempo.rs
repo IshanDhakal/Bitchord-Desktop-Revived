@@ -22,11 +22,13 @@ pub struct Speed {
     /// f32 bits.
     bits: AtomicU32,
     keep_pitch: AtomicBool,
+    /// Active when bit-perfect Exclusive/ASIO playback bypasses tempo & pitch DSP.
+    bypass: AtomicBool,
 }
 
 impl Default for Speed {
     fn default() -> Self {
-        Self { bits: AtomicU32::new(1f32.to_bits()), keep_pitch: AtomicBool::new(true) }
+        Self { bits: AtomicU32::new(1f32.to_bits()), keep_pitch: AtomicBool::new(true), bypass: AtomicBool::new(false) }
     }
 }
 
@@ -37,7 +39,14 @@ impl Speed {
         self.bits.store(speed.to_bits(), Ordering::Relaxed);
     }
 
+    pub fn set_bypass(&self, on: bool) {
+        self.bypass.store(on, Ordering::Relaxed);
+    }
+
     pub fn get(&self) -> f32 {
+        if self.bypass.load(Ordering::Relaxed) {
+            return 1.0;
+        }
         f32::from_bits(self.bits.load(Ordering::Relaxed))
     }
 
@@ -211,6 +220,10 @@ impl<S: rodio::Source> Tempo<S> {
         };
         t.reset(at);
         t
+    }
+
+    pub fn inner(&self) -> &S {
+        &self.inner
     }
 
     fn ch(&self) -> usize {

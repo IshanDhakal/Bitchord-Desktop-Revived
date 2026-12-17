@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = ¿Eliminar lista?
+dialog-delete-playlist = Eliminar lista
+dialog-name = Nombre
+dialog-my-playlist = Mi lista
+dialog-private-desc = Privada · solo tú puedes verla
+dialog-playlist-name = Nombre de la lista
+dialog-description = Descripción
+dialog-optional-description = Añade una descripción (opcional)
+dialog-visibility = Visibilidad
+dialog-private = Privada
+dialog-unlisted = Oculta
+dialog-public = Pública
+dialog-visibility-prompt = Sin cambios. Elige quién puede verla.
+dialog-turn-off = Desactivar
+dialog-stop-collaboration = ¿Desactivar la colaboración?
+dialog-stop-collaboration-desc = Se quitará a los colaboradores de la lista. Sus canciones se conservan.
+dialog-collaboration-allow = Los colaboradores pueden añadir canciones.
+dialog-collaboration-allow-private = Los colaboradores pueden añadir canciones. La lista privada quedará accesible mediante enlace.
+dialog-new-collaborators = Permitir nuevos colaboradores
+dialog-new-collaborators-desc = Desactívalo para que nadie más pueda unirse con el enlace.
+dialog-copy-invite = Copiar enlace de invitación
+dialog-invite-copied = Enlace copiado. Quien lo abra podrá añadir canciones.
+dialog-invite-instructions = Envía el enlace a quien quieras añadir. Se unirá desde YouTube Music.
+dialog-collaborators = Colaboradores
+dialog-no-collaborators = Aún no se ha unido nadie.
+dialog-edit-playlist = Editar lista
+dialog-picture = Imagen
+dialog-change-picture = Cambiar imagen
+dialog-remove-picture = Quitar
+dialog-add-duplicates-title = Ya está en la lista
+dialog-add-anyway = Añadir de todos modos
+dialog-skip-duplicates = Omitir duplicados

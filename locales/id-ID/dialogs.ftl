@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Hapus playlist?
+dialog-delete-playlist = Hapus playlist
+dialog-name = Nama
+dialog-my-playlist = Playlist Saya
+dialog-private-desc = Pribadi · hanya Anda yang dapat melihat
+dialog-playlist-name = Nama playlist
+dialog-description = Deskripsi
+dialog-optional-description = Tambahkan deskripsi (opsional)
+dialog-visibility = Visibilitas
+dialog-private = Pribadi
+dialog-unlisted = Tidak publik
+dialog-public = Publik
+dialog-visibility-prompt = Belum diubah. Pilih salah satu untuk mengubah siapa yang dapat melihatnya.
+dialog-turn-off = Matikan
+dialog-stop-collaboration = Matikan kolaborasi?
+dialog-stop-collaboration-desc = Kolaborator akan dikeluarkan dari playlist. Lagu yang sudah mereka tambahkan tetap ada.
+dialog-collaboration-allow = Kolaborator dapat menambahkan lagu.
+dialog-collaboration-allow-private = Kolaborator dapat menambahkan lagu. Playlist pribadi ini akan berstatus tidak publik.
+dialog-new-collaborators = Izinkan kolaborator baru
+dialog-new-collaborators-desc = Nonaktifkan agar tidak ada kolaborator baru yang dapat bergabung melalui tautan.
+dialog-copy-invite = Salin tautan undangan
+dialog-invite-copied = Tautan undangan disalin. Siapa pun yang membukanya dapat menambahkan lagu.
+dialog-invite-instructions = Kirim tautan kepada orang yang ingin Anda ajak. Mereka dapat bergabung melalui YouTube Music.
+dialog-collaborators = Kolaborator
+dialog-no-collaborators = Belum ada yang bergabung.
+dialog-edit-playlist = Edit playlist
+dialog-picture = Gambar
+dialog-change-picture = Ubah gambar
+dialog-remove-picture = Hapus
+dialog-add-duplicates-title = Sudah ada di playlist
+dialog-add-anyway = Tetap tambahkan
+dialog-skip-duplicates = Lewati duplikat

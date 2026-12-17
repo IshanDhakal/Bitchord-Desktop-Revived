@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = オフ
+ui-none = なし
+ui-normal = 標準
+ui-quiet = 静か
+ui-mode-light = ライト
+ui-mode-dark = ダーク
+ui-system = システム
+ui-automatic = 自動
+window-system-titlebar = システムのタイトルバー
+window-minimize = 最小化
+window-maximize = 最大化
+window-restore = 元に戻す
+window-quit = 終了
+window-update-available = アップデートがあります
+window-release-notes-github = GitHub ですべてのリリースノートを表示
+window-current-version = 現在使用しているバージョンです。
+window-loading-notes = リリースノートを読み込み中…
+window-later = 後で
+window-what-changed = 変更点をご確認ください。
+window-dismiss = 閉じる
+window-all-notes = すべてのリリースノートを表示
+window-got-it = 了解
+window-package-download = 新しい .deb をダウンロードして開き、上書きインストールしてください。
+window-package-appimage = 新しい AppImage をダウンロードし、これの代わりに使ってください。
+widget-pin-playlist = プレイリストを固定
+widget-unpin-playlist = プレイリストの固定を解除
+widget-show-in-folder = フォルダで表示
+palette-pages = ページ
+palette-actions = 操作
+palette-title = コマンド パレット
+palette-search = ページ、設定、プレイリスト、操作を検索

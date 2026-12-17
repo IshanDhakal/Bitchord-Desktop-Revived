@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Xóa danh sách phát?
+dialog-delete-playlist = Xóa danh sách phát
+dialog-name = Tên
+dialog-my-playlist = Danh sách phát của tôi
+dialog-private-desc = Riêng tư · chỉ bạn mới có thể nhìn thấy nó
+dialog-playlist-name = Tên danh sách phát
+dialog-description = Mô tả
+dialog-optional-description = Thêm mô tả tùy chọn
+dialog-visibility = Khả năng hiển thị
+dialog-private = Riêng tư
+dialog-unlisted = Chưa niêm yết
+dialog-public = Công khai
+dialog-visibility-prompt = Không thay đổi. Chọn một để thay đổi người có thể nhìn thấy nó.
+dialog-turn-off = Tắt
+dialog-stop-collaboration = Tắt cộng tác?
+dialog-stop-collaboration-desc = Cộng tác viên sẽ bị xóa khỏi danh sách phát. Những bài hát họ đã thêm vào vẫn ở lại.
+dialog-collaboration-allow = Cộng tác viên có thể thêm bài hát.
+dialog-collaboration-allow-private = Cộng tác viên có thể thêm bài hát. Làm cho danh sách phát riêng tư này không được công khai.
+dialog-new-collaborators = Cho phép cộng tác viên mới
+dialog-new-collaborators-desc = Tắt để ngăn người mới tham gia bằng liên kết.
+dialog-copy-invite = Sao chép liên kết mời
+dialog-invite-copied = Đã sao chép liên kết lời mời. Bất cứ ai mở nó đều có thể thêm bài hát.
+dialog-invite-instructions = Gửi liên kết tới những người bạn muốn thêm. Họ tham gia từ YouTube Music.
+dialog-collaborators = Cộng tác viên
+dialog-no-collaborators = Chưa có ai tham gia.
+dialog-edit-playlist = Chỉnh sửa danh sách phát
+dialog-picture = Hình ảnh
+dialog-change-picture = Đổi hình ảnh
+dialog-remove-picture = Xóa
+dialog-add-duplicates-title = Đã có trong danh sách phát
+dialog-add-anyway = Vẫn thêm
+dialog-skip-duplicates = Bỏ qua bản trùng

@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = Mati
+ui-none = Tidak ada
+ui-normal = Normal
+ui-quiet = Pelan
+ui-mode-light = Terang
+ui-mode-dark = Gelap
+ui-system = Sistem
+ui-automatic = Otomatis
+window-system-titlebar = Bawaan sistem
+window-minimize = Minimalkan
+window-maximize = Maksimalkan
+window-restore = Pulihkan
+window-quit = Keluar
+window-update-available = Pembaruan tersedia
+window-release-notes-github = Catatan rilis lengkap di GitHub
+window-current-version = Versi yang sedang Anda gunakan.
+window-loading-notes = Memuat catatan rilis…
+window-later = Nanti saja
+window-what-changed = Ini yang berubah.
+window-dismiss = Tutup
+window-all-notes = Lihat semua catatan
+window-got-it = Oke, paham
+window-package-download = Unduh file .deb baru, lalu buka untuk memasangnya menggantikan versi ini.
+window-package-appimage = Unduh AppImage baru dan gunakan untuk menggantikan versi ini.
+widget-pin-playlist = Sematkan playlist
+widget-unpin-playlist = Lepas sematan playlist
+widget-show-in-folder = Tampilkan di folder
+palette-pages = Halaman
+palette-actions = Aksi
+palette-title = Command palette
+palette-search = Cari halaman, pengaturan, playlist, dan tindakan

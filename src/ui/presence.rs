@@ -30,12 +30,12 @@ pub(super) fn settings(app: &mut App, ui: &mut Ui) {
         });
         reveal(ui, "discord-settings-top", shown, |ui| {
             divider(ui);
-            setting_row(ui, "Show when paused", Some("Keep the card visible while paused. Paused takes the place of the artist on the second line, and playback time is hidden."), |ui| {
-                toggle(ui, &mut prefs.when_paused, "Show when paused");
+            setting_row(ui, tr!("discord-show-paused"), Some("Keep the card visible while paused. Paused takes the place of the artist on the second line, and playback time is hidden."), |ui| {
+                toggle(ui, &mut prefs.when_paused, tr!("discord-show-paused"));
             });
             divider(ui);
-            setting_row(ui, "Hide details", Some("Say only that music is playing. No title, artist, album, artwork, time or buttons leave your computer."), |ui| {
-                toggle(ui, &mut prefs.hide_details, "Hide details");
+            setting_row(ui, tr!("discord-hide-details"), Some("Say only that music is playing. No title, artist, album, artwork, time or buttons leave your computer."), |ui| {
+                toggle(ui, &mut prefs.hide_details, tr!("discord-hide-details"));
             });
         });
     });
@@ -82,11 +82,11 @@ fn connection(app: &mut App, ui: &mut Ui) {
         };
         setting_row(ui, "Link Discord", Some(&link_detail), |ui| {
             if linked {
-                disconnect = widgets::pill(ui, "Disconnect", None, false).clicked();
+                disconnect = widgets::pill(ui, tr!("settings-disconnect"), None, false).clicked();
             } else if app.discord_link_busy {
                 ui.spinner();
             } else {
-                connect = widgets::pill(ui, "Connect", None, false).clicked();
+                connect = widgets::pill(ui, tr!("settings-connect"), None, false).clicked();
             }
         });
     });
@@ -104,30 +104,30 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
         preview(app, ui, prefs);
     }
     let on = !prefs.hide_details;
-    settings_section(ui, "Discord status", None, None, |ui| {
+    settings_section(ui, tr!("discord-status"), None, None, |ui| {
         setting_row(ui, "Activity type", Some("The verb Discord shows above the activity."), |ui| {
             segmented(ui, &mut prefs.kind, &[Kind::Listening, Kind::Playing], |k| k.label().to_owned());
         });
         divider(ui);
-        setting_row(ui, "App name", Some("Leave blank for BitChord PC. Supports the same variables as the activity text."), |ui| {
+        setting_row(ui, tr!("discord-app-name"), Some("Leave blank for BitChord PC. Supports the same variables as the activity text."), |ui| {
             text_field(ui, "Discord app name", &mut prefs.app_name, discord::APP_NAME, 256);
         });
         ui.add_enabled_ui(on, |ui| {
             divider(ui);
-            setting_row(ui, "Status text", Some("Choose which field Discord leads with in the member list."), |ui| {
+            setting_row(ui, tr!("discord-status-text"), Some("Choose which field Discord leads with in the member list."), |ui| {
                 let lines = prefs.lines;
                 let label = |s: Status| match s {
-                    Status::Name => "App name".to_owned(),
+                    Status::Name => tr!("discord-app-name").to_owned(),
                     Status::Line1 => format!("Details · {}", lines[0].label()),
                     Status::Line2 => format!("State · {}", lines[1].label()),
                 };
-                dropdown(ui, "Status text", &mut prefs.status, &Status::ALL, label);
+                dropdown(ui, tr!("discord-status-text"), &mut prefs.status, &Status::ALL, label);
             });
         });
     });
     let variables =
         "Insert {song}, {artist}, {album}, {duration}, {quality}, {status}, {app} or {apple}. {apple} is the Apple logo on devices that support it.";
-    settings_section(ui, "Discord card", None, Some(variables), |ui| {
+    settings_section(ui, tr!("discord-card"), None, Some(variables), |ui| {
         ui.add_enabled_ui(on, |ui| {
             for (i, label) in ["Details", "State"].into_iter().enumerate() {
                 ui.push_id(label, |ui| {
@@ -211,7 +211,7 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
         });
     });
     let note = "Only other Discord users see the buttons. A button is hidden when its destination is unavailable, such as Listen together outside a room.";
-    settings_section(ui, "Discord buttons", None, Some(note), |ui| {
+    settings_section(ui, tr!("discord-buttons"), None, Some(note), |ui| {
         ui.add_enabled_ui(on, |ui| {
             setting_row(ui, "Show buttons", None, |ui| {
                 toggle(ui, &mut prefs.show_buttons, "Show buttons");
@@ -493,10 +493,10 @@ fn example() -> Presence {
     let now = crate::unix_ms() as i64;
     Presence {
         video_id: String::new(),
-        title: "Song title".into(),
-        artist: "Artist".into(),
+        title: tr!("discord-song-title").into(),
+        artist: tr!("ui-artist").into(),
         artist_id: None,
-        album: Some("Album".into()),
+        album: Some(tr!("ui-album").into()),
         album_id: None,
         art: Some(discord::ICON.into()),
         artist_art: None,
@@ -514,7 +514,7 @@ fn example() -> Presence {
 /// The profile card and member list as Discord would show them, under the Discord section.
 fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
     let (p, state) = shown(app);
-    section_label(ui, "Preview", Some(state));
+    section_label(ui, tr!("settings-preview"), Some(state));
     // Paused, the card is drawn as it would be kept up.
     let artwork = app.discord_artwork.pictures(&app.backend, &p, prefs, app.playing_track(), true);
     let card = Card::new(&p, prefs, artwork);
@@ -522,7 +522,7 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
     // The card shows on the linked Discord account's profile, so the preview wears
     // that account's own name and picture; without a link, this app's stands in.
     let account = app.discord_link_user.as_ref().filter(|_| app.discord_link_token.is_some());
-    let name = account.map(|u| u.name.as_str()).or(app.account_name.as_deref()).unwrap_or("You");
+    let name = account.map(|u| u.name.as_str()).or(app.account_name.as_deref()).unwrap_or(tr!("discord-you"));
     let avatar = match account {
         Some(user) => user.avatar_url.as_deref(),
         None => app.account_avatar.as_deref(),
@@ -533,7 +533,7 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
         let wide = w >= 600.0;
         let card_w = if wide { CARD_W } else { w.min(380.0) };
         let side = |ui: &mut Ui| {
-            caption(ui, "Member list");
+            caption(ui, tr!("discord-member-list"));
             member_row(ui, &card, name, avatar, ui.available_width().min(380.0));
             for n in &notes {
                 note(ui, n);
@@ -543,7 +543,7 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(card_w);
-                    caption(ui, "Profile card");
+                    caption(ui, tr!("discord-profile-card"));
                     profile_card(ui, &card, card_w, !app.reduce_motion);
                 });
                 ui.add_space(24.0);
@@ -555,7 +555,7 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
                 ui.add_space(((w - card_w) / 2.0).max(0.0));
                 ui.vertical(|ui| {
                     ui.set_width(card_w);
-                    caption(ui, "Profile card");
+                    caption(ui, tr!("discord-profile-card"));
                     profile_card(ui, &card, card_w, !app.reduce_motion);
                     ui.add_space(14.0);
                     side(ui);
@@ -572,12 +572,12 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
 /// A dim "Reset" at the right end of the heading in `rect`, brighter on hover. True when clicked.
 fn reset_link(ui: &mut Ui, rect: Rect) -> bool {
     let font = theme::semibold(13.0);
-    let size = ui.painter().layout_no_wrap("Reset".to_owned(), font.clone(), theme::text_dim()).size();
+    let size = ui.painter().layout_no_wrap(tr!("extra-reset").to_owned(), font.clone(), theme::text_dim()).size();
     let area = Align2::RIGHT_CENTER.anchor_size(pos2(rect.right() - 2.0, rect.center().y), size);
     let link = ui.interact(area.expand(4.0), Id::unique("discord-reset"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    link.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Reset Discord settings to defaults"));
+    link.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr!("discord-reset")));
     let color = if link.hovered() { theme::text() } else { theme::text_dim() };
-    ui.painter().text(area.right_center(), Align2::RIGHT_CENTER, "Reset", font, color);
+    ui.painter().text(area.right_center(), Align2::RIGHT_CENTER, tr!("extra-reset"), font, color);
     link.clicked()
 }
 
@@ -585,9 +585,9 @@ fn reset_link(ui: &mut Ui, rect: Rect) -> bool {
 fn shown(app: &App) -> (Presence, &'static str) {
     let p = app.discord_presence();
     let state = match &p {
-        None => "Example",
-        Some(p) if p.paused => "Paused",
-        Some(_) => "Now playing",
+        None => tr!("discord-example"),
+        Some(p) if p.paused => tr!("transfer-paused"),
+        Some(_) => tr!("ui-now-playing"),
     };
     (p.unwrap_or_else(example), state)
 }
@@ -599,7 +599,7 @@ fn notes(p: &Presence, card: &Card, prefs: &Prefs) -> Vec<&'static str> {
         notes.push("Paused, so this isn't on your profile right now. Turn on Show when paused to keep it up.");
     }
     if !card.buttons.is_empty() {
-        notes.push("Only others see the buttons.");
+        notes.push(tr!("discord-preview-buttons"));
     }
     if card
         .art

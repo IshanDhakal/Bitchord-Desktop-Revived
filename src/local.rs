@@ -272,7 +272,7 @@ fn read_tags(path: &Path, ext: &str) -> (Track, Option<u32>, Option<Picture>) {
         }
     }
     if track.title.is_empty() {
-        track.title = path.file_name().and_then(|s| s.to_str()).unwrap_or("Local file").to_owned();
+        track.title = path.file_name().and_then(|s| s.to_str()).unwrap_or(tr!("lyrics-source-local-file")).to_owned();
     }
     // Nothing in the tags: the folder's own picture stands in, the way music is
     // usually filed — one cover beside the songs it belongs to.
@@ -336,6 +336,19 @@ pub fn cover_file(id: &str) -> Option<PathBuf> {
     let st = STATE.read().unwrap();
     let name = st.index.iter().find(|e| e.track.id == id)?.track.thumbs.iter().find_map(|t| t.url.strip_prefix(COVER))?;
     cover_in(&st.covers, name)
+}
+
+/// A local song's cover as bytes and the mime to serve it with, for a paired
+/// phone that streams this computer's files (Mochy Link's `/art`).
+pub fn cover_bytes(id: &str) -> Option<(Vec<u8>, &'static str)> {
+    let path = cover_file(id)?;
+    let bytes = std::fs::read(&path).ok().filter(|b| !b.is_empty())?;
+    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => "image/jpeg",
+    };
+    Some((bytes, mime))
 }
 
 /// The extension as rodio's hint wants it (a file name's worth of format names).

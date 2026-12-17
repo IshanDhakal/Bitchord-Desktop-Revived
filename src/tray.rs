@@ -28,9 +28,10 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
-    /// A left click on the icon: brings the window back, or plays/pauses if the setting says
-    /// so. A double-click is two of these (on Windows, its own event between them is ignored).
-    Click,
+    /// A left click on the icon, stamped when it was queued: brings the window back, or
+    /// plays/pauses if the setting says so. A double-click is two of these close together
+    /// (on Windows, its own event between them is ignored).
+    Click(std::time::Instant),
     /// The menu's "Show" item: brings the window back.
     Show,
     PlayPause,
@@ -104,7 +105,7 @@ impl Tray {
             let w = wake.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                    push(Cmd::Click, &w);
+                    push(Cmd::Click(std::time::Instant::now()), &w);
                 }
             }));
             MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {
@@ -159,8 +160,8 @@ impl Tray {
     /// The menu items on the windowing system's own thread; the icon's tooltip with them.
     #[cfg(not(target_os = "linux"))]
     fn icon_menu_set(&self, now: &Now) {
-        self.song.set_text(now.song.as_deref().map_or_else(|| "Nothing playing".to_owned(), menu_song));
-        self.play.set_text(if now.playing { "Pause" } else { "Play" });
+        self.song.set_text(now.song.as_deref().map_or_else(|| tr!("player-nothing-playing").to_owned(), menu_song));
+        self.play.set_text(if now.playing { tr!("ui-pause") } else { tr!("ui-play") });
         // Nothing to play, skip or go back to.
         for item in [&self.play, &self.next, &self.prev] {
             item.set_enabled(now.song.is_some());
@@ -230,14 +231,14 @@ struct TrayMenu {
 
 impl TrayMenu {
     fn new(playing: bool, autostart_on: bool) -> Self {
-        let song = MenuItem::with_id("song", "Nothing playing", false, None);
-        let open = MenuItem::with_id("show", "Open BitChord", true, None);
-        let previous = MenuItem::with_id("previous", "Previous", false, None);
-        let play = MenuItem::with_id("play-pause", if playing { "Pause" } else { "Play" }, false, None);
-        let next = MenuItem::with_id("next", "Next", false, None);
-        let recognize = MenuItem::with_id("recognize", "Recognize song", true, None);
+        let song = MenuItem::with_id("song", tr!("player-nothing-playing"), false, None);
+        let open = MenuItem::with_id("show", tr!("window-tray-show"), true, None);
+        let previous = MenuItem::with_id("previous", tr!("ui-previous"), false, None);
+        let play = MenuItem::with_id("play-pause", if playing { tr!("ui-pause") } else { tr!("ui-play") }, false, None);
+        let next = MenuItem::with_id("next", tr!("ui-next"), false, None);
+        let recognize = MenuItem::with_id("recognize", tr!("recognize-song"), true, None);
         let autostart = CheckMenuItem::with_id("autostart", "Launch at login", true, autostart_on, None);
-        let quit = MenuItem::with_id("quit", "Quit BitChord", true, None);
+        let quit = MenuItem::with_id("quit", tr!("window-quit"), true, None);
         let menu = Menu::with_items(&[
             &song,
             &PredefinedMenuItem::separator(),
@@ -426,8 +427,8 @@ mod gtk_thread {
             });
             LABELS.with(|l| {
                 if let Some(items) = l.borrow().as_ref() {
-                    items.song.set_text(now.song.as_deref().unwrap_or("Nothing playing"));
-                    items.play.set_text(if now.playing { "Pause" } else { "Play" });
+                    items.song.set_text(now.song.as_deref().unwrap_or(tr!("player-nothing-playing")));
+                    items.play.set_text(if now.playing { tr!("ui-pause") } else { tr!("ui-play") });
                     // Nothing to play, skip or go back to.
                     for item in [&items.play, &items.next, &items.prev] {
                         item.set_enabled(now.song.is_some());

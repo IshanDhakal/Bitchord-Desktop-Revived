@@ -288,8 +288,10 @@ pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> O
 /// The shell is stood down by style alone (`MenuConfig` takes no frame), the card painted
 /// around the contents as in [`popup`].
 pub fn sub_menu<R>(ui: &Ui, resp: &egui::Response, contents: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    // The parent menu's close policy rides along: a fresh config would stand it down
+    // and flyouts would close on padding clicks their parent deliberately ignored.
     egui::containers::menu::SubMenu::new()
-        .config(egui::containers::menu::MenuConfig::default().style(menu_shell))
+        .config(egui::containers::menu::MenuConfig::find(ui).style(menu_shell))
         .show(ui, resp, |ui| framed(ui, egui::Margin::same(6), &Material::menu(ambient(ui.ctx())), contents))
         .map(|r| r.inner)
 }

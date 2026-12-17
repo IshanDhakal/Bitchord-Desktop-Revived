@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Удалить плейлист?
+dialog-delete-playlist = Удалить плейлист
+dialog-name = Название
+dialog-my-playlist = Мой плейлист
+dialog-private-desc = Приватный · виден только вам
+dialog-playlist-name = Название плейлиста
+dialog-description = Описание
+dialog-optional-description = Добавьте описание (необязательно)
+dialog-visibility = Видимость
+dialog-private = Приватный
+dialog-unlisted = Доступ по ссылке
+dialog-public = Публичный
+dialog-visibility-prompt = Без изменений. Выберите, кто может видеть плейлист.
+dialog-turn-off = Отключить
+dialog-stop-collaboration = Отключить совместный доступ?
+dialog-stop-collaboration-desc = Участники потеряют доступ к плейлисту. Добавленные ими треки сохранятся.
+dialog-collaboration-allow = Участники могут добавлять треки.
+dialog-collaboration-allow-private = Участники могут добавлять треки. Приватный плейлист станет доступен по ссылке.
+dialog-new-collaborators = Разрешить новых участников
+dialog-new-collaborators-desc = Отключите, чтобы новые участники не могли присоединиться по ссылке.
+dialog-copy-invite = Скопировать ссылку-приглашение
+dialog-invite-copied = Ссылка скопирована. Открывший её сможет добавлять треки.
+dialog-invite-instructions = Отправьте ссылку тем, кого хотите пригласить. Они присоединятся через YouTube Music.
+dialog-collaborators = Участники
+dialog-no-collaborators = Пока никто не присоединился.
+dialog-edit-playlist = Изменить плейлист
+dialog-picture = Изображение
+dialog-change-picture = Изменить изображение
+dialog-remove-picture = Удалить
+dialog-add-duplicates-title = Уже в плейлисте
+dialog-add-anyway = Добавить всё равно
+dialog-skip-duplicates = Пропустить дубликаты

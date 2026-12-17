@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = 끄기
+ui-none = 없음
+ui-normal = 보통
+ui-quiet = 조용하다
+ui-mode-light = 빛
+ui-mode-dark = 어두움
+ui-system = 시스템
+ui-automatic = 자동
+window-system-titlebar = 시스템의
+window-minimize = 최소화
+window-maximize = 최대화
+window-restore = 복원
+window-quit = 종료
+window-update-available = 업데이트 가능
+window-release-notes-github = GitHub에 대한 전체 릴리스 노트
+window-current-version = 실행 중인 버전입니다.
+window-loading-notes = 릴리스 노트 로드 중…
+window-later = 나중에
+window-what-changed = 변경된 사항은 다음과 같습니다.
+window-dismiss = 닫기
+window-all-notes = 모든 노트 보기
+window-got-it = 알았어요
+window-package-download = 새로운 .deb를 다운로드하고 열어 이 위에 설치하세요.
+window-package-appimage = 새 AppImage를 받아 이것을 대신해 사용하세요.
+widget-pin-playlist = 재생목록 고정
+widget-unpin-playlist = 재생목록 고정 해제
+widget-show-in-folder = 폴더에 표시
+palette-pages = 페이지
+palette-actions = 액션
+palette-title = 명령 팔레트
+palette-search = 페이지, 설정, 재생 목록 및 작업 검색

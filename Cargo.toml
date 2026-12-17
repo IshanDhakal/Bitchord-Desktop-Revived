@@ -1,6 +1,6 @@
 [package]
 name = "bitchord"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["Loserdenji"]
@@ -15,6 +15,8 @@ crossbeam-channel = "0.5.17"
 directories = "6.0.0"
 # How full the disks are (Settings › Storage's overall cards).
 fs4 = "1.1.0"
+# The interface in the listener's language, from locales/, built in (i18n.rs).
+fluent-templates = "0.15.1"
 discord-rich-presence = "1.1.0"
 eframe = { version = "0.37", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts", "links", "clipboard", "accesskit", "persistence", "wayland", "x11"] }
 egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
@@ -50,6 +52,9 @@ rquickjs = "0.14.0"
 roxmltree = "0.21.1"
 serde = { version = "1.0.229", features = ["derive"] }
 skrifa = "0.44.0"
+# The language a run starts in: the one picked in Settings, else the system's nearest
+# (i18n.rs).
+sys-locale = "0.3.2"
 # Node.js for yt-dlp, fetched when a song first needs it (node.rs): the binary out of
 # nodejs.org's .zip (Windows) or .tar.xz (macOS, Linux).
 zip = { version = "9.8.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -84,7 +89,7 @@ httpdate = "1.0.3"
 serde_json = "1.0.151"
 souvlaki = "0.8.3"
 tao = "0.37.1"
-tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 wry = "0.57.0"
 rfd = "0.17.2"
 tray-icon = "0.26.1"
@@ -94,6 +99,11 @@ wgpu = { version = "30.0.1", default-features = false, features = ["std", "parki
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "native-tls"] }
 # BitChord LAN Connect: pairing QR code matrix (connect.rs).
 qrcode = { version = "0.14", default-features = false }
+# Mochy Link (mochy_link/): the phone app's pairing is an ECDH key agreement,
+# P-256, the same curve the Android app's LinkAuth uses.
+p256 = { version = "0.13", default-features = false, features = ["ecdh"] }
+# Mochy Link: this computer's own LAN addresses, read off its network interfaces.
+if-addrs = "0.13"
 mp4ameta = "0.13.0"
 md-5 = "0.10"
 unicode-normalization = "0.1.26"
@@ -114,7 +124,7 @@ tokio = { version = "1.53.2", features = ["test-util"] }
 tempfile = "3.27.0"
 # Windows Credential Manager, for the Google and Spotify sign-ins.
 keyring = { version = "3.6.3", features = ["windows-native"] }
-windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_MediaFoundation", "Win32_Media_Multimedia", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-raw-sys = "0.12"

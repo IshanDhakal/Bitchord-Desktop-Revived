@@ -1,0 +1,19 @@
+### App interface.
+
+jam-start = 開始一起聽
+jam-end = 結束一起聽
+jam-leave = 離開一起聽
+jam-guest = 來賓
+jam-start-button = 開始
+jam-join-desc = 輸入主持人給你的代碼，或開啟主持人分享的連結。
+jam-join-button = 加入
+jam-connecting = 連線中…
+jam-reconnecting = 連線中斷，重新連線中…
+jam-share-code = 把這組代碼或連結分享給朋友
+jam-copy-code = 複製代碼
+jam-code-copied = 已複製代碼
+jam-leave-desc = 音樂會在這裡繼續播，只屬於你自己。
+jam-leave-button = 離開
+jam-people = 成員
+jam-host = 主持人
+jam-became-host = 現在由你主持

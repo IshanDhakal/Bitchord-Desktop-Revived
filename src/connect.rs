@@ -10,18 +10,24 @@
 //!   WebSocket carrying `welcome` / `state` / `queue` / `pong` / `control` JSON frames.
 //! - Audio is never streamed from phone to PC; only metadata, queue order, and transport
 //!   commands travel over the socket while this Rust app resolves and plays audio locally.
+//!
+//! v1's wire is plaintext HTTP/WebSocket: the pairing PIN, the bearer token and the
+//! playback frames are readable by anyone on the path. The pairing card says as much
+//! (pair on trusted Wi-Fi or a Tailscale-style tunnel, which encrypts by itself);
+//! encrypting the protocol is a v2 contract change shared with the Android client,
+//! not something this host can layer on top of v1 alone.
 
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -69,6 +75,14 @@ const MAX_PAIR_FAILURES: usize = 5;
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
+/// One wall-clock budget for the headers and body of one HTTP request: every read in it
+/// shares it, so a slow peer can't restart the clock a byte at a time.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// How many connections that haven't proved a token may be in flight at once.
+const MAX_PENDING_CONNECTIONS: usize = 16;
+/// Ingress bound for the UI-bound command queue: past it a flooding peer's frames drop
+/// rather than grow memory without limit; the UI drains a bounded slice every frame.
+const COMMAND_QUEUE_CAP: usize = 512;
 const CONFIG_FILE: &str = "connect.json";
 const MDNS_SERVICE_NAME_LEN_MAX: u8 = 30;
 
@@ -305,6 +319,9 @@ pub enum ConnectCommand {
         video_id: String,
         /// Index in the published queue window (`ConnectQueueState.items`).
         index: Option<usize>,
+        /// The revision of that window the jump was aimed at: an index-only jump is a
+        /// position in the queue as that revision showed it.
+        window_rev: Option<u64>,
         position_ms: i64,
         play: bool,
     },
@@ -314,7 +331,9 @@ pub enum ConnectCommand {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectConfig {
-    #[serde(default = "default_true")]
+    /// A profile that never chose is off: the listener binds every interface, so starting
+    /// it on an upgrade would expose the desktop without a user action.
+    #[serde(default)]
     pub enabled: bool,
     pub device_id: String,
     pub device_name: String,
@@ -323,14 +342,10 @@ pub struct ConnectConfig {
     pub paired_clients: Vec<PairedClient>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 impl ConnectConfig {
-    /// Loads `connect.json`. Only creates a fresh enabled configuration when the file is missing;
-    /// unreadable or malformed existing files stay untouched with Connect disabled so a user's
-    /// opt-out is never silently reversed.
+    /// Loads `connect.json`. A first run writes a ready-but-off configuration so flipping
+    /// the toggle is all the opt-in takes; unreadable or malformed existing files stay
+    /// untouched with Connect disabled so a user's opt-out is never silently reversed.
     pub fn load(data_dir: &Path) -> (Self, Option<String>) {
         let path = data_dir.join(CONFIG_FILE);
         match std::fs::read_to_string(&path) {
@@ -374,8 +389,9 @@ impl ConnectConfig {
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => match generate_pin() {
                 Ok(pin) => {
+                    // Off until the user opts in: the file only spares them the PIN setup.
                     let cfg = Self {
-                        enabled: true,
+                        enabled: false,
                         device_id: uuid::Uuid::new_v4().to_string(),
                         device_name: default_device_name(),
                         pin,
@@ -641,6 +657,8 @@ struct SharedHost {
     state_seq: AtomicU64,
     queue_seq: AtomicU64,
     next_session: AtomicU64,
+    /// Connections past the accept loop still short of a proven token.
+    pending: AtomicUsize,
     cmd_tx: Sender<QueuedCommand>,
     signal_tx: broadcast::Sender<ServerSignal>,
     revocation_tx: watch::Sender<u64>,
@@ -692,8 +710,10 @@ impl SharedHost {
     }
 
     /// Atomically enforces per-IP rate limiting across concurrent requests and persists the
-    /// newly minted bearer token before returning `200 OK`.
-    fn pair_client(&self, ip: IpAddr, req: ConnectPairRequest) -> Result<ConnectPairResponse, (u16, ConnectApiError)> {
+    /// newly minted bearer token before returning `200 OK`. A request that outlived a stop
+    /// or disable — its task still draining while the host goes away — is refused instead
+    /// of persisting a client the user never meant to admit.
+    fn pair_client(&self, ip: IpAddr, req: ConnectPairRequest, run_id: u64) -> Result<ConnectPairResponse, (u16, ConnectApiError)> {
         let client_id = req.client_id.trim().to_owned();
         if client_id.is_empty() {
             return Err((
@@ -723,6 +743,17 @@ impl SharedHost {
 
         let submitted_pin: String = req.pin.chars().filter(char::is_ascii_digit).collect();
         let mut cfg = self.config.lock().unwrap();
+        // The disable path commits `enabled: false` under this same lock and then stops
+        // the run: a pairing that read its request before either lands must not outlive them.
+        if !cfg.enabled || !self.running.load(Ordering::Acquire) || self.run_id.load(Ordering::Acquire) != run_id {
+            return Err((
+                503,
+                ConnectApiError {
+                    error: "pairing_unavailable".to_owned(),
+                    message: "Connect is not running.".to_owned(),
+                },
+            ));
+        }
         if !is_valid_pin(&cfg.pin) {
             return Err((
                 503,
@@ -919,7 +950,7 @@ struct PublishedFingerprint {
 impl ConnectHost {
     pub fn new(data_dir: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (config, load_err) = ConnectConfig::load(&data_dir);
-        let (cmd_tx, cmd_rx) = unbounded();
+        let (cmd_tx, cmd_rx) = bounded(COMMAND_QUEUE_CAP);
         let (signal_tx, _) = broadcast::channel(64);
         let (revocation_tx, _) = watch::channel(0u64);
         let shared = Arc::new(SharedHost {
@@ -948,6 +979,7 @@ impl ConnectHost {
             state_seq: AtomicU64::new(0),
             queue_seq: AtomicU64::new(0),
             next_session: AtomicU64::new(1),
+            pending: AtomicUsize::new(0),
             cmd_tx,
             signal_tx,
             revocation_tx,
@@ -1026,9 +1058,45 @@ impl ConnectHost {
         out
     }
 
-    pub fn start(&mut self, backend: &crate::backend::Backend) {
+    /// Same filtering as `take_commands`, but stops once `limit` commands have been
+    /// accepted and leaves the rest in the channel: one frame of applying commands
+    /// stays bounded no matter how deep the backlog is, and the caller schedules the
+    /// follow-up frame when `has_pending_commands` says more remain.
+    pub fn take_commands_bounded(&self, limit: usize) -> Vec<ConnectCommand> {
+        let active = self.shared.running.load(Ordering::Acquire);
+        let current_run = self.shared.run_id.load(Ordering::Acquire);
+        if !active {
+            return Vec::new();
+        }
+        let cfg = self.shared.config.lock().unwrap();
+        let mut out = Vec::with_capacity(limit.min(16));
+        loop {
+            if out.len() >= limit {
+                break;
+            }
+            let Ok(item) = self.cmd_rx.try_recv() else { break };
+            if item.run_id != current_run {
+                continue;
+            }
+            let valid = cfg
+                .paired_clients
+                .iter()
+                .any(|c| c.client_id == item.client_id && constant_time_eq(&c.token, &item.token));
+            if valid {
+                out.push(item.cmd);
+            }
+        }
+        out
+    }
+
+    /// Whether commands are still waiting in the channel for a later frame.
+    pub fn has_pending_commands(&self) -> bool {
+        !self.cmd_rx.is_empty()
+    }
+
+    pub fn start(&mut self, backend: &crate::backend::Backend) -> Result<(), String> {
         if self.server_task.is_some() {
-            return;
+            return Ok(());
         }
         // Ensure a valid PIN exists before accepting pairing requests (e.g. if recovering from
         // a malformed config file that was kept disabled at startup).
@@ -1039,13 +1107,13 @@ impl ConnectHost {
                     Ok(pin) => {
                         cfg.pin = pin;
                         if let Err(err) = cfg.save(&self.shared.data_dir) {
-                            *self.shared.last_error.lock().unwrap() = Some(err);
-                            return;
+                            *self.shared.last_error.lock().unwrap() = Some(err.clone());
+                            return Err(err);
                         }
                     }
                     Err(err) => {
-                        *self.shared.last_error.lock().unwrap() = Some(err);
-                        return;
+                        *self.shared.last_error.lock().unwrap() = Some(err.clone());
+                        return Err(err);
                     }
                 }
             }
@@ -1064,14 +1132,16 @@ impl ConnectHost {
         let std_listener = match std_listener {
             Ok(l) => {
                 if let Err(e) = l.set_nonblocking(true) {
-                    *shared.last_error.lock().unwrap() = Some(format!("Socket error: {e}"));
-                    return;
+                    let msg = format!("Socket error: {e}");
+                    *shared.last_error.lock().unwrap() = Some(msg.clone());
+                    return Err(msg);
                 }
                 l
             }
             Err(e) => {
-                *shared.last_error.lock().unwrap() = Some(format!("Failed to bind port {DEFAULT_PORT}: {e}"));
-                return;
+                let msg = format!("Failed to bind port {DEFAULT_PORT}: {e}");
+                *shared.last_error.lock().unwrap() = Some(msg.clone());
+                return Err(msg);
             }
         };
         let port = std_listener.local_addr().map_or(DEFAULT_PORT, |a| a.port());
@@ -1084,6 +1154,7 @@ impl ConnectHost {
             run_server(std_listener, shared, run_id, shutdown_rx).await;
         });
         self.server_task = Some(task);
+        Ok(())
     }
 
     pub fn stop(&mut self) {
@@ -1106,19 +1177,35 @@ impl ConnectHost {
     }
 
     pub fn set_enabled(&mut self, enabled: bool, backend: &crate::backend::Backend) -> Result<(), String> {
-        {
+        // A save failure below takes down only a run this call brought up: one already
+        // serving keeps listening, since the profile behind it still says on.
+        let was_running = self.server_task.is_some();
+        if enabled {
+            // Up before saved, so a bind failure never leaves the toggle saved on with
+            // nothing behind it: the error says what went wrong, and the next click on
+            // is a retry, not a detour through off first. The fallback port still works.
+            self.start(backend)?;
+        }
+        let saved = {
             let mut cfg = self.shared.config.lock().unwrap();
             let mut next_cfg = cfg.clone();
             next_cfg.enabled = enabled;
-            if enabled && !is_valid_pin(&next_cfg.pin) {
-                next_cfg.pin = generate_pin()?;
+            let res = next_cfg.save(&self.shared.data_dir);
+            if res.is_ok() {
+                *cfg = next_cfg;
             }
-            next_cfg.save(&self.shared.data_dir)?;
-            *cfg = next_cfg;
+            res
+        };
+        if let Err(err) = saved {
+            // The fresh run must not keep listening behind a profile that still says
+            // Connect is off: paired tokens would go on working after the toggle's
+            // error said nothing started. The save-first order this replaced never could.
+            if enabled && !was_running {
+                self.stop();
+            }
+            return Err(err);
         }
-        if enabled {
-            self.start(backend);
-        } else {
+        if !enabled {
             self.stop();
         }
         Ok(())
@@ -1525,22 +1612,54 @@ async fn run_server(
     }
 }
 
+/// One pending (not yet authenticated) connection's slot. Released on proof of a token,
+/// and on any other way the connection ends, by drop.
+struct UnauthedGuard {
+    shared: Arc<SharedHost>,
+    held: bool,
+}
+
+impl UnauthedGuard {
+    fn try_admit(shared: &Arc<SharedHost>) -> Option<Self> {
+        if shared.pending.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING_CONNECTIONS {
+            shared.pending.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self { shared: Arc::clone(shared), held: true })
+    }
+
+    fn release(&mut self) {
+        if self.held {
+            self.held = false;
+            self.shared.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for UnauthedGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 async fn read_with_shutdown(
     stream: &mut TcpStream,
     buf: &mut [u8],
     shutdown: &mut watch::Receiver<bool>,
+    deadline: Instant,
 ) -> Option<usize> {
     if *shutdown.borrow() {
         return None;
     }
     tokio::select! {
         _ = shutdown.changed() => None,
-        res = tokio::time::timeout(Duration::from_secs(10), stream.read(buf)) => {
-            match res {
-                Ok(Ok(n)) if n > 0 => Some(n),
-                _ => None,
-            }
-        }
+        // One deadline for the whole request, so a peer dripping a byte at a time
+        // inside each per-read window cannot keep it open beyond it.
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
+        res = stream.read(buf) => match res {
+            Ok(n) if n > 0 => Some(n),
+            _ => None,
+        },
     }
 }
 
@@ -1551,6 +1670,16 @@ async fn handle_connection(
     run_id: u64,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // An unauthenticated connection holds a slot until it proves a token or ends, so
+    // connection floods cannot stack unbounded tasks on the accept loop.
+    let Some(mut unauthed) = UnauthedGuard::try_admit(&shared) else {
+        let _ = tokio::time::timeout(Duration::from_secs(1), write_http_json(&mut stream, 429, &ConnectApiError {
+            error: "too_many_connections".to_owned(),
+            message: "Too many pending connections. Try again shortly.".to_owned(),
+        })).await;
+        return;
+    };
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
@@ -1564,7 +1693,7 @@ async fn handle_connection(
             }).await;
             return;
         }
-        let Some(n) = read_with_shutdown(&mut stream, &mut tmp, &mut shutdown).await else {
+        let Some(n) = read_with_shutdown(&mut stream, &mut tmp, &mut shutdown, deadline).await else {
             return;
         };
         buf.extend_from_slice(&tmp[..n]);
@@ -1603,7 +1732,7 @@ async fn handle_connection(
                 return;
             }
             while buf.len() - header_end < content_len {
-                let Some(n) = read_with_shutdown(&mut stream, &mut tmp, &mut shutdown).await else {
+                let Some(n) = read_with_shutdown(&mut stream, &mut tmp, &mut shutdown, deadline).await else {
                     return;
                 };
                 buf.extend_from_slice(&tmp[..n]);
@@ -1619,7 +1748,7 @@ async fn handle_connection(
                     return;
                 }
             };
-            match shared.pair_client(peer.ip(), req) {
+            match shared.pair_client(peer.ip(), req, run_id) {
                 Ok(resp) => {
                     let _ = write_http_json(&mut stream, 200, &resp).await;
                 }
@@ -1642,6 +1771,8 @@ async fn handle_connection(
                 }).await;
                 return;
             };
+            // Authenticated: the session no longer counts against the pending-connection cap.
+            unauthed.release();
             // Subscribe before the async handshake so a concurrent Unpair, re-pair, or stop cannot be missed.
             let signal_rx = shared.signal_tx.subscribe();
             let revocation_rx = shared.revocation_tx.subscribe();
@@ -1950,13 +2081,16 @@ async fn handle_ws_session(
                                 }
                                 FRAME_CONTROL => {
                                     if let Some(cmd) = parse_control_frame(frame) {
-                                        let _ = shared.cmd_tx.send(QueuedCommand {
+                                        // Ingress bound: a flooding peer's frames drop here
+                                        // once the queue is full instead of stacking on the UI.
+                                        if shared.cmd_tx.try_send(QueuedCommand {
                                             run_id,
                                             client_id: client_id.clone(),
                                             token: client_token.clone(),
                                             cmd,
-                                        });
-                                        (shared.wake)();
+                                        }).is_ok() {
+                                            (shared.wake)();
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -2019,10 +2153,15 @@ fn parse_control_frame(frame: ConnectClientFrame) -> Option<ConnectCommand> {
                 repeat_mode: frame.repeat_mode,
             })
         }
-        ACTION_UPDATE_UPCOMING => Some(ConnectCommand::UpdateUpcoming {
-            tracks: frame.tracks.unwrap_or_default(),
-            window_rev: frame.window_rev,
-        }),
+        ACTION_UPDATE_UPCOMING => {
+            // A missing `tracks` is an old client's or a bug's frame, not an order to
+            // clear Up next: only an explicit empty list is.
+            let tracks = frame.tracks?;
+            Some(ConnectCommand::UpdateUpcoming {
+                tracks,
+                window_rev: frame.window_rev,
+            })
+        }
         ACTION_JUMP_TO => {
             let video_id = frame.video_id.unwrap_or_default();
             if video_id.is_empty() && frame.index.is_none() {
@@ -2031,6 +2170,9 @@ fn parse_control_frame(frame: ConnectClientFrame) -> Option<ConnectCommand> {
             Some(ConnectCommand::JumpTo {
                 video_id,
                 index: frame.index.filter(|&i| i >= 0).map(|i| i as usize),
+                // The index alone is a position in the queue as the phone last saw it;
+                // the revision says whether that still is the queue now.
+                window_rev: frame.window_rev,
                 position_ms: frame.position_ms.unwrap_or(0).max(0),
                 play: frame.play.unwrap_or(true),
             })
@@ -2144,6 +2286,31 @@ mod tests {
     }
 
     #[test]
+    fn connect_starts_off_and_only_an_explicit_opt_in_stays_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A profile that never had a `connect.json` comes up off, though set up to opt in.
+        let (cfg, err) = ConnectConfig::load(tmp.path());
+        assert!(!cfg.enabled);
+        assert!(err.is_none());
+        assert!(tmp.path().join(CONFIG_FILE).exists());
+        assert!(is_valid_pin(&cfg.pin));
+
+        // An explicitly saved true is kept.
+        let saved = ConnectConfig { enabled: true, ..cfg.clone() };
+        saved.save(tmp.path()).unwrap();
+        let (on, _) = ConnectConfig::load(tmp.path());
+        assert!(on.enabled);
+
+        // A file that predates the field — no `enabled` in it — stays off.
+        let raw = std::fs::read_to_string(tmp.path().join(CONFIG_FILE)).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        json.as_object_mut().unwrap().remove("enabled");
+        std::fs::write(tmp.path().join(CONFIG_FILE), json.to_string()).unwrap();
+        let (off, _) = ConnectConfig::load(tmp.path());
+        assert!(!off.enabled);
+    }
+
+    #[test]
     fn track_roundtrip_preserves_fields() {
         let track = Track {
             id: "dQw4w9WgXcQ".to_owned(),
@@ -2176,6 +2343,7 @@ mod tests {
         *host.shared.bound_port.lock().unwrap() = port;
         let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
         host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
 
         let (tx, rx) = watch::channel(false);
         host.shutdown_tx = Some(tx);
@@ -2272,6 +2440,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let host = ConnectHost::new(tmp.path().to_path_buf(), Arc::new(|| {}));
         host.set_custom_pin("654321").unwrap();
+        let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
+        host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
 
         let shared = Arc::clone(&host.shared);
         let ip: IpAddr = "192.168.1.50".parse().unwrap();
@@ -2287,6 +2458,7 @@ mod tests {
                         client_name: "Phone".to_owned(),
                         platform: "android".to_owned(),
                     },
+                    run_id,
                 )
             }));
         }
@@ -2310,6 +2482,7 @@ mod tests {
         host.set_custom_pin("112233").unwrap();
         let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
         host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
 
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let p1 = host
@@ -2322,6 +2495,7 @@ mod tests {
                     client_name: "Phone A".to_owned(),
                     platform: "android".to_owned(),
                 },
+                run_id,
             )
             .unwrap();
         let p2 = host
@@ -2334,6 +2508,7 @@ mod tests {
                     client_name: "Phone B".to_owned(),
                     platform: "android".to_owned(),
                 },
+                run_id,
             )
             .unwrap();
 
@@ -2361,6 +2536,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pairing_from_a_stopped_run_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ConnectHost::new(tmp.path().to_path_buf(), Arc::new(|| {}));
+        host.set_custom_pin("102030").unwrap();
+        let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
+        host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
+
+        // The request was read while the run was live; its task drains after the run
+        // ended (a disable). The pairing must not persist a client against the next run.
+        host.shared.run_id.fetch_add(1, Ordering::AcqRel);
+        host.shared.running.store(false, Ordering::Release);
+        let err = host.shared.pair_client(
+            "127.0.0.1".parse().unwrap(),
+            ConnectPairRequest {
+                pin: "102030".to_owned(),
+                client_id: "phone-late".to_owned(),
+                client_name: "Phone".to_owned(),
+                platform: "android".to_owned(),
+            },
+            run_id,
+        );
+        assert!(matches!(err, Err((503, _))));
+        assert!(host.shared.config.lock().unwrap().paired_clients.is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn repairing_same_client_id_closes_old_token_socket_and_keeps_new_socket() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2373,6 +2575,7 @@ mod tests {
         *host.shared.bound_port.lock().unwrap() = port;
         let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
         host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
 
         let (tx, rx) = watch::channel(false);
         host.shutdown_tx = Some(tx);
@@ -2392,6 +2595,7 @@ mod tests {
                     client_name: "Phone 1".to_owned(),
                     platform: "android".to_owned(),
                 },
+                run_id,
             )
             .unwrap();
 
@@ -2414,6 +2618,7 @@ mod tests {
                     client_name: "Phone 1".to_owned(),
                     platform: "android".to_owned(),
                 },
+                run_id,
             )
             .unwrap();
         assert_ne!(pair1.token, pair2.token);

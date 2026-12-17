@@ -63,6 +63,8 @@ pub fn obtain(profile_dir: PathBuf) -> anyhow::Result<String> {
     let out = cmd
         .arg(FLAG)
         .arg(&profile_dir)
+        // The language picked in Settings, so the child's own words come in it.
+        .arg(crate::i18n::current())
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()?;
@@ -87,16 +89,21 @@ pub fn child_main(profile_dir: PathBuf) {
 
 fn run(profile_dir: PathBuf) -> anyhow::Result<String> {
     let mut event_loop = EventLoopBuilder::<String>::with_user_event().build();
-    // macOS: no Dock icon for a window that's usually never shown.
+    // macOS: no Dock icon for a window that's usually never shown, and no taking over
+    // from the app the user is in when this starts (tao activates ignoring it otherwise,
+    // on every run, even one that passes invisibly).
     #[cfg(target_os = "macos")]
     {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        event_loop.set_activate_ignoring_other_apps(false);
     }
     let window = WindowBuilder::new()
-        .with_title("Verifying lyrics access")
+        .with_title(tr!("login-lyrics"))
         .with_inner_size(WINDOW_SIZE)
         .with_visible(false)
+        // Nothing here takes the keyboard: not the window, not the page in it.
+        .with_focused(false)
         .build(&event_loop)?;
 
     // Centered on the main screen. Physical pixels throughout: monitor position/size
@@ -140,6 +147,7 @@ fn run(profile_dir: PathBuf) -> anyhow::Result<String> {
     let webview = build_in(
         crate::proxy::webview(WebViewBuilder::new_with_web_context(&mut context), false)
             .with_initialization_script(BRIDGE)
+            .with_focused(false)
             .with_ipc_handler(move |req| {
                 let _ = proxy.send_event(req.body().clone());
             })
@@ -204,10 +212,18 @@ fn run(profile_dir: PathBuf) -> anyhow::Result<String> {
     result
 }
 
-/// Cloudflare wants an interaction; let the user see the widget.
+/// Cloudflare wants an interaction; let the user see the widget. The window can appear
+/// around a song change while the user is typing in another app, so it must be visible
+/// and floating but must not take the keyboard. Showing alone would on Windows (and with
+/// some X11 window managers), so it's shown unfocusable, then made focusable again so a
+/// click on it works as usual.
 fn show(window: &tao::window::Window) {
     if !window.is_visible() {
+        // Built at its shown size, so showing never resizes it (a resize on show is
+        // what kept it off-center on macOS).
+        window.set_focusable(false);
         window.set_visible(true);
-        window.set_focus();
+        window.set_always_on_top(true);
+        window.set_focusable(true);
     }
 }

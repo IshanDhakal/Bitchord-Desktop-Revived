@@ -1,0 +1,34 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = 删除播放列表？
+dialog-delete-playlist = 删除播放列表
+dialog-name = 姓名
+dialog-my-playlist = 我的播放列表
+dialog-private-desc = 私人·只有你能看到
+dialog-playlist-name = 播放列表名称
+dialog-description = 说明
+dialog-optional-description = 添加可选描述
+dialog-visibility = 可见性
+dialog-private = 私人
+dialog-unlisted = 未列出
+dialog-public = 公共
+dialog-visibility-prompt = 不变。选择一个来更改谁可以看到它。
+dialog-turn-off = 关闭
+dialog-stop-collaboration = 关闭协作？
+dialog-stop-collaboration-desc = 协作者将从播放列表中删除。他们添加的歌曲留下来。
+dialog-collaboration-allow = 协作者可以添加歌曲。
+dialog-collaboration-allow-private = 协作者可以添加歌曲。使该私人播放列表不公开。
+dialog-new-collaborators = 允许新合作者
+dialog-new-collaborators-desc = 关闭以阻止新人加入该链接。
+dialog-copy-invite = 复制邀请链接
+dialog-invite-copied = 已复制邀请链接。谁打开它就可以添加歌曲。
+dialog-invite-instructions = 将链接发送给您要添加的人员。他们从 YouTube Music 加入。
+dialog-collaborators = 合作者
+dialog-no-collaborators = 尚未有人加入。
+dialog-edit-playlist = 编辑播放列表
+dialog-picture = 图片
+dialog-change-picture = 更换图片
+dialog-remove-picture = 移除
+dialog-add-duplicates-title = 已在播放列表中
+dialog-add-anyway = 仍然添加
+dialog-skip-duplicates = 跳过重复

@@ -191,6 +191,7 @@ pub struct Stream {
     pub info: Info,
     /// Already-decoded audio (Dolby Atmos out of DASH): no download to run.
     pub data: Option<Vec<u8>>,
+    pub segments: Option<(Vec<String>, Vec<f64>)>,
     pub selection: Selection,
 }
 
@@ -258,6 +259,11 @@ struct Manifest {
     name: Option<String>,
     defaults: Vec<(String, String)>,
     quality: String,
+    /// The setting that picks a Dolby Atmos codec, and this client's choice
+    /// from its options: `defaults` carries the setting's own value instead
+    /// (`off`, say, which keeps the stereo mix), so an Atmos request swaps
+    /// this one in.
+    atmos_codec: Option<(String, String)>,
     /// The addon asks for BitChord's Android-only authentication
     /// (`"bitchordAuth": true`), which a desktop client can't provide.
     auth: bool,
@@ -436,7 +442,7 @@ impl Client {
     async fn manifest(&self, http: &reqwest::Client) -> anyhow::Result<Manifest> {
         let mut slot = self.manifest.lock().await;
         if let Some(m) = slot.as_ref() {
-            return Ok(Manifest { name: m.name.clone(), defaults: m.defaults.clone(), quality: m.quality.clone(), auth: m.auth });
+            return Ok(Manifest { name: m.name.clone(), defaults: m.defaults.clone(), quality: m.quality.clone(), atmos_codec: m.atmos_codec.clone(), auth: m.auth });
         }
         let url = self.endpoint(&["manifest.json"], &[])?;
         let json = get_json(http, &url, REQUEST_TIMEOUT, &self.quiet_until).await?;
@@ -445,9 +451,9 @@ impl Client {
         let resources: Vec<&str> = json.get("resources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         anyhow::ensure!(resources.is_empty() || resources.iter().any(|r| r.eq_ignore_ascii_case("search")), "the addon doesn't offer search");
         let name = json.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let (defaults, quality) = settings(json.get("settings"));
-        let manifest = Manifest { name, defaults, quality, auth: manifest_auth(&json) };
-        *slot = Some(Manifest { name: manifest.name.clone(), defaults: manifest.defaults.clone(), quality: manifest.quality.clone(), auth: manifest.auth });
+        let (defaults, quality, atmos_codec) = settings(json.get("settings"));
+        let manifest = Manifest { name, defaults, quality, atmos_codec, auth: manifest_auth(&json) };
+        *slot = Some(Manifest { name: manifest.name.clone(), defaults: manifest.defaults.clone(), quality: manifest.quality.clone(), atmos_codec: manifest.atmos_codec.clone(), auth: manifest.auth });
         Ok(manifest)
     }
 
@@ -459,7 +465,7 @@ impl Client {
         let mut params = manifest.defaults.clone();
         params.push(("quality".to_owned(), manifest.quality.clone()));
         if atmos {
-            params.push(("atmos".to_owned(), "auto".to_owned()));
+            ask_atmos(&mut params, manifest);
         }
         params.push(("q".to_owned(), query.to_owned()));
         let url = self.endpoint(&["search"], &params)?;
@@ -521,22 +527,30 @@ impl Client {
         let container = if container.is_empty() && !is_manifest(transport_line) { transport_line } else { container };
         let mime = json.get("mimeType").and_then(Value::as_str).unwrap_or("");
         if is_manifest(transport) {
-            // DASH arrives as an MPD, not a file: the Atmos E-AC-3 rendition (or the
-            // hi-res FLAC one) is fetched whole and decoded to PCM, so it plays and
-            // seeks like any other stream.
+            // DASH arrives as an MPD rather than a directly ranged media file. FLAC
+            // can open with just the manifest and initialization segment.
             let dash = matches!(transport.trim().to_ascii_lowercase().as_str(), "dash" | "mpd" | "application/dash+xml");
-            // Avoid an expensive download while fallback audio can start. When
-            // nothing else can play, the startup lookup can try within its deadline.
-            anyhow::ensure!(matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh), "a manifest rendition is deferred until needed for playback or an upgrade");
+            // Allow ordinary playback to open a known FLAC manifest. Atmos can
+            // still require a full download, so defer it when a fallback can play.
+            let progressive_playback = matches!(lookup, Lookup::Playback) && codec.eq_ignore_ascii_case("flac") && !atmos;
+            anyhow::ensure!(
+                progressive_playback || matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh),
+                "a manifest rendition is deferred until needed for playback or an upgrade",
+            );
             anyhow::ensure!(dash, "the addon returned a streaming manifest, not a file");
-            let audio = match crate::dash::fetch(http, &stated_url).await {
+            let rate_hint = json.get("sampleRate").and_then(Value::as_f64).filter(|r| *r > 0.0)
+                .map(|r| if r < 1000.0 { (r * 1000.0) as u32 } else { r as u32 });
+            let depth_hint = json.get("bitDepth").and_then(Value::as_f64).filter(|b| *b > 0.0).map(|b| b as u32);
+            let bitrate_hint = json.get("bitrate").and_then(Value::as_f64).filter(|k| *k > 0.0)
+                .map(|k| if k > 3000.0 { (k / 1000.0) as u32 } else { k as u32 });
+            let audio = match crate::dash::fetch_with_hints(http, &stated_url, rate_hint, depth_hint, bitrate_hint).await {
                 Err(e) if !matches!(lookup, Lookup::Refresh) && crate::stream::is_media_rejected(&e) => {
                     selection.invalidate().await;
                     return Box::pin(self.stream(http, manifest, candidate, atmos, Lookup::Refresh)).await;
                 }
                 result => result?,
             };
-            let size = audio.pcm.len() as u64;
+            let size = audio.source_size;
             let info = Info {
                 source: manifest.name.clone().unwrap_or_else(|| host_of(&self.base)),
                 host: host_of(&stated_url),
@@ -544,13 +558,29 @@ impl Client {
                 quality: if quality.is_empty() { candidate.quality.clone() } else { quality },
                 bitrate_kbps: Some(audio.bitrate_kbps).filter(|k| *k > 0),
                 sample_rate: Some(audio.sample_rate),
-                bit_depth: Some(audio.bit_depth).filter(|b| *b > 0),
-                channels: Some(2),
+                bit_depth: if audio.decoded_float && audio.progressive.is_none() {
+                    // Decoded DASH FLAC: the encoded STREAMINFO depth decides eligibility,
+                    // and an unreadable one stays unknown rather than trusting the
+                    // manifest's claim. Progressive streams read it from their own init.
+                    audio.verified_bit_depth
+                } else {
+                    audio.verified_bit_depth.or_else(|| (audio.bit_depth > 0).then_some(audio.bit_depth))
+                },
+                channels: (audio.channels > 0).then_some(audio.channels as u8),
                 atmos: audio.atmos,
                 size,
                 duration_ms: audio.duration_ms,
             };
-            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format: Format::Pcm { rate: audio.sample_rate, channels: 2 }, info, data: Some(audio.pcm), selection };
+            let mut segments = None;
+            let format = if let Some((init, urls, starts)) = audio.progressive {
+                segments = Some((urls, starts));
+                Format::DashFlac { init, rate: audio.sample_rate }
+            } else if audio.decoded_float {
+                Format::PcmF32 { rate: audio.sample_rate, channels: 2 }
+            } else {
+                Format::Pcm { rate: audio.sample_rate, channels: 2 }
+            };
+            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format, info, data: segments.is_none().then_some(audio.pcm), segments, selection };
             return Ok(Some(stream));
         }
         let Some(format) = format_of(&codec, container, mime, &stated_url, &label) else {
@@ -594,7 +624,7 @@ impl Client {
         if info.lossless() && size < SUSPICIOUS_SIZE {
             anyhow::bail!("the addon's lossless copy is only {size} bytes, too small to be real");
         }
-        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, selection };
+        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, segments: None, selection };
         Ok(Some(stream))
     }
 
@@ -604,7 +634,7 @@ impl Client {
         let mut params = manifest.defaults.clone();
         params.push(("quality".to_owned(), manifest.quality.clone()));
         if atmos {
-            params.push(("atmos".to_owned(), "auto".to_owned()));
+            ask_atmos(&mut params, manifest);
         }
         let url = self.endpoint(&["stream", &candidate.id], &params)?;
         match get_json(http, &url, STREAM_TIMEOUT, &self.quiet_until).await {
@@ -735,18 +765,7 @@ fn base_url_with(base: &str, segments: &[&str]) -> anyhow::Result<url::Url> {
 /// answered as Bitchord addons.
 pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
-    let mut tasks = tokio::task::JoinSet::new();
-    let (send, mut found) = tokio::sync::mpsc::unbounded_channel();
-    for client in sources.iter().cloned() {
-        let (http, track, send) = (http.clone(), track.clone(), send.clone());
-        tasks.spawn(async move {
-            match client.picks(&http, &track, atmos).await {
-                Ok(picks) => open_first(&http, &client, &picks, atmos, lookup, deadline, &send).await,
-                Err(e) => log::info!("hi-res {}: \"{}\": {e:#}", client.host(), track.title),
-            }
-        });
-    }
-    drop(send);
+    let (_tasks, mut found) = lookup_tasks(http, sources, track, atmos, deadline, lookup);
     let mut lossless: Option<Stream> = None;
     let mut held_at: Option<tokio::time::Instant> = None;
     loop {
@@ -774,6 +793,24 @@ pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track:
     lossless
 }
 
+/// Keep lookup tasks alive while the caller consumes playable answers. Dropping
+/// the task set cancels pending requests when playback moves to another track.
+pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<Stream>) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let (send, found) = tokio::sync::mpsc::unbounded_channel();
+    for client in sources.iter().cloned() {
+        let (http, track, send) = (http.clone(), track.clone(), send.clone());
+        tasks.spawn(async move {
+            match client.picks(&http, &track, atmos).await {
+                Ok(picks) => open_first(&http, &client, &picks, atmos, lookup, deadline, &send).await,
+                Err(e) => log::info!("hi-res {}: \"{}\": {e:#}", client.host(), track.title),
+            }
+        });
+    }
+    drop(send);
+    (tasks, found)
+}
+
 /// The best playable row of one source: Atmos rows first when the preference is on (a
 /// miss leaves the first lossless copy held), then the plain rows. Asked one at a
 /// time, the way the Android app walks its rows: each `/stream` mints a session on
@@ -797,7 +834,15 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
             return;
         }
         // Reserve time for later rows while still minting only one at a time.
-        let budget = (remaining / (rows.len() - index) as u32).min(STREAM_TIMEOUT);
+        let rows_left = (rows.len() - index) as u32;
+        let even_share = remaining / rows_left;
+        // A cold stream mint can legitimately take tens of seconds. Keep time
+        // for other rows without cutting the strongest match off after 15 s.
+        let budget = if upgrade {
+            even_share.max(remaining.saturating_sub(Duration::from_secs(5) * (rows_left - 1)))
+        } else {
+            even_share
+        }.min(STREAM_TIMEOUT);
         let attempt = client.open(http, candidate, atmos && candidate.atmos, lookup);
         match tokio::time::timeout(budget, attempt).await {
             Ok(Ok(Some(s))) if usable(&s) => {
@@ -866,21 +911,23 @@ fn manifest_auth(json: &Value) -> bool {
     }
 }
 
-fn settings(value: Option<&Value>) -> (Vec<(String, String)>, String) {
+fn settings(value: Option<&Value>) -> (Vec<(String, String)>, String, Option<(String, String)>) {
     let mut defaults = Vec::new();
     let mut quality = TIER.to_owned();
-    let Some(list) = value.and_then(Value::as_array) else { return (defaults, quality) };
+    let mut atmos_codec = None;
+    let Some(list) = value.and_then(Value::as_array) else { return (defaults, quality, atmos_codec) };
     for entry in list {
         let Some(key) = entry.get("key").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()) else { continue };
         let Some(default) = entry.get("default").and_then(query_value) else { continue };
         if key.eq_ignore_ascii_case("quality") {
             let options: Vec<String> = entry.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(|o| o.get("value").and_then(query_value)).collect()).unwrap_or_default();
-            quality = match_tier(&options);
+            quality = match_tier(&options, Some(&default));
         } else {
+            atmos_codec = atmos_codec.or_else(|| joc_option(key, entry));
             defaults.push((key.to_owned(), default));
         }
     }
-    (defaults, quality)
+    (defaults, quality, atmos_codec)
 }
 
 fn query_value(v: &Value) -> Option<String> {
@@ -892,8 +939,18 @@ fn query_value(v: &Value) -> Option<String> {
     }
 }
 
-/// The option that best answers a lossless request.
-fn match_tier(options: &[String]) -> String {
+/// The option that best answers a lossless request. The addon's own default
+/// leads when it names a tier of the lossless family the options still hold:
+/// an addon configured to answer its best copy by default (`AUTO_LOSSLESS`,
+/// "Best Available · Auto", or a `HI_RES_LOSSLESS` ceiling) serves hi-res
+/// under it, while the plain rung asked for by name would cap every request
+/// at CD quality — 16-bit from an account that reaches 24-bit. Without such a
+/// default the ladder's own rung is asked for by name, and an option that
+/// sounds lossless stands in when the exact name is absent.
+fn match_tier(options: &[String], default: Option<&str>) -> String {
+    if let Some(default) = default.filter(|d| lossless_tier(d) && options.iter().any(|o| o.eq_ignore_ascii_case(d))) {
+        return default.to_owned();
+    }
     if options.is_empty() {
         return TIER.to_owned();
     }
@@ -902,6 +959,44 @@ fn match_tier(options: &[String]) -> String {
     }
     const WORDS: [&str; 7] = ["lossless", "flac", "hifi", "hi-res", "hires", "max", "best"];
     options.iter().find(|o| WORDS.iter().any(|w| o.to_ascii_lowercase().contains(w))).cloned().unwrap_or_else(|| options[0].clone())
+}
+
+/// Whether a quality setting's value names a tier of the lossless family or
+/// finer. `max` and `best` are left out: without a lossless word they can
+/// name an addon's finest lossy rung, and asking for that would hand playback
+/// to the sources after the addon.
+fn lossless_tier(value: &str) -> bool {
+    ["lossless", "flac", "hifi", "hi-res", "hi_res", "hires", "master", "24bit", "24-bit"].iter().any(|w| value.to_ascii_lowercase().contains(w))
+}
+
+/// The E-AC-3 JOC option of a setting that picks a Dolby Atmos codec, held for
+/// the Atmos preference's requests: JOC is the Atmos rendition this client's
+/// DASH decoder plays. AC-4's binaural mixes are left alone — they are for the
+/// apps that decode them — and a setting that names no codec (an `off`-only
+/// stub, serein's) holds none.
+fn joc_option(key: &str, entry: &Value) -> Option<(String, String)> {
+    if !key.to_ascii_lowercase().contains("atmos") {
+        return None;
+    }
+    let options: Vec<String> = entry.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(|o| o.get("value").and_then(query_value)).collect()).unwrap_or_default();
+    let joc = options.iter().find(|o| {
+        let value = o.to_ascii_lowercase();
+        ["eac3", "e-ac-3", "ec-3", "ec3", "joc"].iter().any(|w| value.contains(w))
+    })?;
+    Some((key.to_owned(), joc.clone()))
+}
+
+/// The Atmos ask of a request: `atmos=auto`, and the held codec choice of an
+/// Atmos setting in place of the default its `defaults` entry sends. The
+/// default can keep the stereo mix — `off`, unified's own words — and the
+/// preference's request is for a mix, so the codec this client can decode
+/// takes its place.
+fn ask_atmos(params: &mut Vec<(String, String)>, manifest: &Manifest) {
+    if let Some((key, codec)) = &manifest.atmos_codec {
+        params.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+        params.push((key.clone(), codec.clone()));
+    }
+    params.push(("atmos".to_owned(), "auto".to_owned()));
 }
 
 fn candidate(v: &Value) -> Option<Candidate> {
@@ -1039,6 +1134,8 @@ fn codec_name(codec: &str, format: &Format) -> String {
         Format::Aac => "AAC",
         Format::Opus => "OPUS",
         Format::Pcm { .. } => "PCM",
+        Format::PcmF32 { .. } => "PCM",
+        Format::DashFlac { .. } => "FLAC",
         Format::File { hint, .. } => match *hint {
             "flac" => "FLAC",
             "wav" => "WAV",
@@ -2004,6 +2101,103 @@ mod tests {
         let mut search = base_url_with(&base, &["search"]).unwrap();
         search.query_pairs_mut().append_pair("quality", "LOSSLESS").append_pair("q", "test");
         assert_eq!(search.as_str(), "https://addon.example/abc/quality/search?sources=tidal&quality=LOSSLESS&q=test");
+    }
+
+    /// An addon whose quality setting defaults to its best tier — serein's
+    /// `AUTO_LOSSLESS`, "Best Available · Auto" — is asked for that default,
+    /// not for the plain rung its options also hold. The default is the tier
+    /// the addon is configured to serve; the plain rung would cap every
+    /// request at 16-bit from an account that reaches 24-bit.
+    #[test]
+    fn tier_prefers_the_addons_lossless_default() {
+        let manifest = serde_json::json!([
+            {"key": "quality", "type": "select", "default": "AUTO_LOSSLESS", "options": [
+                {"value": "AUTO_LOSSLESS"},
+                {"value": "HI_RES_LOSSLESS"},
+                {"value": "DOLBY_ATMOS"},
+                {"value": "LOSSLESS"},
+                {"value": "HIGH"}]},
+            {"key": "atmos", "type": "select", "options": [{"value": "off"}]}
+        ]);
+        let (defaults, quality, _) = settings(Some(&manifest));
+        assert_eq!(quality, "AUTO_LOSSLESS");
+        assert!(defaults.is_empty());
+    }
+
+    /// A default the lossless chain can't play names no tier to ask for: the
+    /// plain rung is asked for by name instead.
+    #[test]
+    fn tier_stays_the_plain_rung_when_the_default_names_no_lossless_tier() {
+        let manifest = serde_json::json!([
+            {"key": "quality", "default": "HIGH", "options": [{"value": "LOSSLESS"}, {"value": "HIGH"}]}
+        ]);
+        let (_, quality, _) = settings(Some(&manifest));
+        assert_eq!(quality, "LOSSLESS");
+    }
+
+    #[test]
+    fn tier_stands_a_lossless_word_in_for_the_absent_rung() {
+        let manifest = serde_json::json!([
+            {"key": "quality", "default": "HQ", "options": [{"value": "HQ"}, {"value": "FLAC"}]}
+        ]);
+        let (_, quality, _) = settings(Some(&manifest));
+        assert_eq!(quality, "FLAC");
+    }
+
+    #[test]
+    fn tier_ignores_a_default_the_options_do_not_hold() {
+        assert_eq!(match_tier(&["LOSSLESS".to_owned(), "HIGH".to_owned()], Some("AUTO_LOSSLESS")), "LOSSLESS");
+        assert_eq!(match_tier(&[], Some("AUTO_LOSSLESS")), "LOSSLESS");
+        assert_eq!(match_tier(&["HIGH".to_owned()], None), "HIGH");
+    }
+
+    /// Unified's own Atmos codec setting, verbatim from its manifest: the
+    /// decodable choice is held for the Atmos preference's requests, while
+    /// `defaults` still carries the addon's configured `off` for the requests
+    /// that don't ask for a mix. A setting that names no codec holds nothing —
+    /// serein's `off`-only stub, with or without a default of its own.
+    #[test]
+    fn an_atmos_codec_setting_holds_the_decodable_choice() {
+        let manifest = serde_json::json!([
+            {"key": "atmos_codec", "type": "select", "label": "Dolby Atmos", "default": "off",
+             "options": [
+                {"value": "off", "label": "Off (stereo)"},
+                {"value": "eac3_joc", "label": "E-AC-3 JOC (speakers/TV)"},
+                {"value": "ac4", "label": "AC-4 (headphones/binaural)"}]}
+        ]);
+        let (defaults, quality, atmos_codec) = settings(Some(&manifest));
+        assert_eq!(quality, "LOSSLESS");
+        assert_eq!(defaults, vec![("atmos_codec".to_owned(), "off".to_owned())]);
+        assert_eq!(atmos_codec, Some(("atmos_codec".to_owned(), "eac3_joc".to_owned())));
+
+        let stub = serde_json::json!([
+            {"key": "atmos", "type": "select", "label": "Dolby Atmos", "default": "off", "options": [{"value": "off", "label": "Off"}]}
+        ]);
+        assert_eq!(settings(Some(&stub)).2, None);
+    }
+
+    /// The Atmos ask swaps the codec setting's `off` default for the choice it
+    /// held and asks for a mix; an addon that names no codec is asked plainly,
+    /// the way it always was.
+    #[test]
+    fn an_atmos_request_swaps_the_codec_default_for_the_decodable_choice() {
+        let manifest = Manifest {
+            name: None,
+            defaults: vec![("atmos_codec".to_owned(), "off".to_owned())],
+            quality: TIER.to_owned(),
+            atmos_codec: Some(("atmos_codec".to_owned(), "eac3_joc".to_owned())),
+            auth: false,
+        };
+        let mut params = manifest.defaults.clone();
+        ask_atmos(&mut params, &manifest);
+        assert!(params.contains(&("atmos".to_owned(), "auto".to_owned())));
+        assert!(params.contains(&("atmos_codec".to_owned(), "eac3_joc".to_owned())));
+        assert!(!params.contains(&("atmos_codec".to_owned(), "off".to_owned())));
+
+        let plain = Manifest { name: None, defaults: Vec::new(), quality: TIER.to_owned(), atmos_codec: None, auth: false };
+        let mut params = plain.defaults.clone();
+        ask_atmos(&mut params, &plain);
+        assert_eq!(params, vec![("atmos".to_owned(), "auto".to_owned())]);
     }
 
     #[test]

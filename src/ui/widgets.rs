@@ -16,13 +16,25 @@ pub fn named(resp: Response, name: &str) -> Response {
 /// Single-line text truncated with an ellipsis to `width`. Right-to-left text is put in
 /// display order (`bidi`), and cut at its end (the left) when it doesn't fit.
 pub fn galley(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    galley_based(ui, text, font, color, width, None)
+}
+
+/// The interface's own text reads its language's way, whatever a sentence starts with.
+pub fn ui_base() -> Option<bool> {
+    crate::i18n::rtl().then_some(true)
+}
+
+/// [`galley`], read right to left or not as `base` says (`None`: by its first letter
+/// with a direction; see [`crate::bidi::job_based`]).
+pub fn galley_based(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width: f32, base: Option<bool>) -> std::sync::Arc<egui::Galley> {
     let width = width.max(10.0);
+    let rtl = base.unwrap_or_else(|| crate::bidi::rtl_base(text));
     let mut job = if !crate::bidi::has_rtl(text) {
         egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color)
-    } else if crate::bidi::rtl_base(text) {
-        crate::bidi::job(&rtl_fit(ui, text, &font, width), font, color)
+    } else if rtl {
+        crate::bidi::job_based(&rtl_fit(ui, text, &font, width), font, color, Some(true))
     } else {
-        crate::bidi::job(text, font, color)
+        crate::bidi::job_based(text, font, color, Some(false))
     };
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     ui.fonts_mut(|f| f.layout_job(job))
@@ -72,6 +84,19 @@ pub fn galley_wrapped(
     width: f32,
     rows: usize,
 ) -> std::sync::Arc<egui::Galley> {
+    galley_wrapped_based(ui, text, font, color, width, rows, None)
+}
+
+/// [`galley_wrapped`], read right to left or not as `base` says (see [`galley_based`]).
+pub fn galley_wrapped_based(
+    ui: &Ui,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+    rows: usize,
+    base: Option<bool>,
+) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), color, width.max(10.0));
     job.wrap.max_rows = rows;
     job.wrap.break_anywhere = false;
@@ -94,9 +119,19 @@ pub fn galley_wrapped(
         }
         rows_text.push(s.trim_end().to_owned());
     }
-    let mut job = crate::bidi::job(&rows_text.join("\n"), font, color);
+    let rtl = base.unwrap_or_else(|| crate::bidi::rtl_base(text));
+    let mut job = crate::bidi::job_based(&rows_text.join("\n"), font, color, Some(rtl));
     job.halign = g.job.halign;
     ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// The interface's own short text as a label's or a hint's, in display order (see
+/// [`galley_based`]).
+pub fn ui_text(text: &str, font: egui::FontId, color: Color32) -> egui::WidgetText {
+    if !crate::bidi::has_rtl(text) {
+        return egui::RichText::new(text).font(font).color(color).into();
+    }
+    crate::bidi::job_based(text, font, color, ui_base()).into()
 }
 
 /// `s` with every digit centred in a cell as wide as the widest digit, so a running time
@@ -344,6 +379,8 @@ pub fn icon_at(ui: &Ui, center: Pos2, glyph: char, size: f32, color: Color32) {
     let g = ui.painter().layout_no_wrap(glyph.to_string(), theme::icon_font(size), color);
     let ink = g.mesh_bounds;
     let pos = if ink.is_positive() { center - ink.center().to_vec2() } else { center - g.size() / 2.0 };
+    // Play is a triangle: centred on its box, its weight sits left. Centre its centroid.
+    let pos = if glyph == theme::icon::PLAY { pos + vec2(0.083 * size, 0.0) } else { pos };
     ui.painter().galley(pos, g, color);
 }
 
@@ -606,21 +643,6 @@ pub fn paint_cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], tint: Color32) {
     paint_remote(ui, &url, rect, 0.0, Rect::from_center_size(uv.center(), size), tint);
 }
 
-/// [`paint_cover_fill`] with rounded corners, dissolving between covers like the
-/// player's sleeve: the hero band's wash of art changes songs without a blink.
-pub fn paint_backdrop(ui: &Ui, site: egui::Id, rect: Rect, radius: f32, thumbs: &[Thumb], tint: Color32) {
-    let ppp = ui.ctx().pixels_per_point();
-    let px = fetch_px((rect.width().max(rect.height()) * ppp) as u32).clamp(200, 1200);
-    let Some(t) = pick_thumb(thumbs, px) else { return };
-    let uv = t.square_uv();
-    let aspect = rect.width() / rect.height().max(1.0);
-    let size = if aspect >= 1.0 { vec2(uv.width(), uv.height() / aspect) } else { vec2(uv.width() * aspect, uv.height()) };
-    let uv = Rect::from_center_size(uv.center(), size);
-    let url = steady_url(ui.ctx(), &t.url, px);
-    let ready = matches!(egui::Image::new(&url).load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. }));
-    dissolve(ui, site, &url, uv, ready, &mut |u, uv, a| paint_remote(ui, u, rect, radius, uv, tint.gamma_multiply(a)));
-}
-
 /// Melt a full-bleed image's edges into the page: ramps of the page's own colour on
 /// the flanks, the top and the foot, so a header reads as a wash of art and not a
 /// photograph pasted over the page. `side`/`top`/`bottom` are the ramp widths.
@@ -790,7 +812,7 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
         let prect = Rect::from_center_size(center, Vec2::splat(44.0));
         let p = ui.interact(prect, resp.id.with("play"), Sense::click());
         let playing = active == Some(true);
-        let p = named(p, &format!("{} {}", if playing { "Pause" } else { "Play" }, c.title)).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let p = named(p, &format!("{} {}", if playing { tr!("ui-pause") } else { tr!("ui-play") }, c.title)).on_hover_cursor(egui::CursorIcon::PointingHand);
         let ph = theme::anim_bool(ui.ctx(), p.id.with("h"), p.hovered(), 0.12);
         ui.painter().circle_filled(center, 22.0 + 2.0 * ph, theme::shade(0.62 * h));
         play_pause_glyph(ui, center, 10.0, theme::with_alpha(Color32::WHITE, h), playing);
@@ -847,7 +869,7 @@ pub fn video_card(ui: &mut Ui, c: &Card, width: f32, acts: &mut Vec<Action>) {
         let prect = Rect::from_center_size(center, Vec2::splat(40.0));
         let p = ui.interact(prect, resp.id.with("play"), Sense::click());
         let playing = active == Some(true);
-        let p = named(p, &format!("{} {}", if playing { "Pause" } else { "Play" }, c.title)).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let p = named(p, &format!("{} {}", if playing { tr!("ui-pause") } else { tr!("ui-play") }, c.title)).on_hover_cursor(egui::CursorIcon::PointingHand);
         let ph = theme::anim_bool(ui.ctx(), p.id.with("h"), p.hovered(), 0.12);
         ui.painter().circle_filled(center, 20.0 + 2.0 * ph, theme::shade(0.55 * h));
         play_pause_glyph(ui, center, 9.0, theme::with_alpha(Color32::WHITE, h), playing);
@@ -978,25 +1000,25 @@ pub(crate) fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option
         t => {
             ui.set_width(226.0);
             ui.add_space(3.0);
-            if menu_action(ui, Some(icon::PLAY), "Play") {
+            if menu_action(ui, Some(icon::PLAY), tr!("ui-play")) {
                 acts.push(Action::PlayCollection(t.clone(), false));
             }
-            if menu_action(ui, Some(icon::SHUFFLE), "Shuffle play") {
+            if menu_action(ui, Some(icon::SHUFFLE), tr!("ui-shuffle-play")) {
                 acts.push(Action::PlayCollection(t.clone(), true));
             }
-            if menu_action(ui, None, "Open") {
+            if menu_action(ui, None, tr!("settings-open")) {
                 acts.push(Action::Open(t.clone()));
             }
-            if matches!(t, Target::Album(_) | Target::Playlist(_)) && menu_action(ui, Some(icon::DOWNLOAD), "Download") {
+            if matches!(t, Target::Album(_) | Target::Playlist(_)) && menu_action(ui, Some(icon::DOWNLOAD), tr!("settings-download")) {
                 acts.push(Action::DownloadMany(Some(t.clone()), c.title.clone(), None));
             }
             if let (Some(pinned), Target::Playlist(id)) = (pin, t)
-                && menu_action(ui, Some(if pinned { icon::PIN_OFF } else { icon::PIN }), if pinned { "Unpin playlist" } else { "Pin playlist" })
+                && menu_action(ui, Some(if pinned { icon::PIN_OFF } else { icon::PIN }), if pinned { tr!("widget-unpin-playlist") } else { tr!("widget-pin-playlist") })
             {
                 acts.push(Action::Pin(id.clone(), !pinned));
             }
             ui.separator();
-            if menu_action(ui, None, "Copy link") {
+            if menu_action(ui, None, tr!("ui-copy-link")) {
                 acts.push(Action::Share(t.clone()));
             }
             ui.add_space(3.0);
@@ -1088,10 +1110,10 @@ pub fn song_menu(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, act
     ui.add_space(3.0);
     song_actions(ui, t, liked, remove, acts, true);
     ui.separator();
-    if menu_action(ui, Some(icon::LIST_PLUS), "Play next") {
+    if menu_action(ui, Some(icon::LIST_PLUS), tr!("player-play-next")) {
         acts.push(Action::PlayNext(t.clone()));
     }
-    if menu_action(ui, Some(icon::LIST_MUSIC), "Add to queue") {
+    if menu_action(ui, Some(icon::LIST_MUSIC), tr!("ui-add-queue")) {
         acts.push(Action::Enqueue(t.clone()));
     }
     if menu_action(ui, Some(icon::LIST_MUSIC), "View queue") {
@@ -1099,7 +1121,7 @@ pub fn song_menu(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, act
     }
     // A radio needs a YouTube song to seed from; a local file isn't one.
     if !crate::local::is_local(&t.id)
-        && menu_action(ui, Some(icon::RADIO), "Start radio")
+        && menu_action(ui, Some(icon::RADIO), tr!("player-start-radio"))
     {
         acts.push(Action::Radio(t.clone()));
     }
@@ -1121,7 +1143,7 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, 
     // taking it out of the list, are what's to do with it here; the likes, playlists,
     // links and downloads of the catalog don't apply to it.
     if crate::local::is_local(&t.id) {
-        if menu_action(ui, Some(icon::FOLDER_OPEN), "Show in folder")
+        if menu_action(ui, Some(icon::FOLDER_OPEN), tr!("widget-show-in-folder"))
             && let Some(path) = crate::local::path(&t.id)
         {
             crate::downloads::show_file(&path);
@@ -1132,32 +1154,32 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, 
         return;
     }
     if like {
-        if menu_action_star(ui, liked, if liked { "Remove like" } else { "Like song" }) {
+        if menu_action_star(ui, liked, if liked { tr!("ui-unlike") } else { tr!("ui-like-song") }) {
             acts.push(Action::Like(t.clone(), !liked));
         }
         ui.separator();
     }
-    if menu_action(ui, Some(icon::LIST_PLUS), "Add to playlist") {
+    if menu_action(ui, Some(icon::LIST_PLUS), tr!("ui-add-playlist")) {
         acts.push(Action::AddToPlaylist(vec![t.clone()]));
     }
     if let Some(i) = remove
-        && menu_action(ui, Some(icon::LIST_MINUS), "Remove from playlist")
+        && menu_action(ui, Some(icon::LIST_MINUS), tr!("ui-remove-playlist"))
     {
         acts.push(Action::RemoveFromPlaylist(vec![i]));
     }
     match crate::downloads::file_for(t) {
         Some(path) => {
-            if menu_action(ui, Some(icon::FOLDER_OPEN), "Show in folder") {
+            if menu_action(ui, Some(icon::FOLDER_OPEN), tr!("widget-show-in-folder")) {
                 crate::downloads::show_file(&path);
             }
         }
         None => {
-            if menu_action(ui, Some(icon::DOWNLOAD), "Download") {
+            if menu_action(ui, Some(icon::DOWNLOAD), tr!("settings-download")) {
                 acts.push(Action::Download(t.clone()));
             }
         }
     }
-    if menu_action(ui, Some(icon::LINK), "Copy link") {
+    if menu_action(ui, Some(icon::LINK), tr!("ui-copy-link")) {
         acts.push(Action::Share(Target::Song(t.clone())));
     }
 }
@@ -1192,7 +1214,7 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, acts: &mut Vec<Action>) {
             resp.clicked()
         };
         if local {
-            if icon(ui, icon::FOLDER_OPEN, "Show in folder")
+            if icon(ui, icon::FOLDER_OPEN, tr!("widget-show-in-folder"))
                 && let Some(path) = crate::local::path(&t.id)
             {
                 crate::downloads::show_file(&path);
@@ -1202,22 +1224,22 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, acts: &mut Vec<Action>) {
             }
             return;
         }
-        if icon(ui, icon::LIST_PLUS, "Add to playlist") {
+        if icon(ui, icon::LIST_PLUS, tr!("ui-add-playlist")) {
             acts.push(Action::AddToPlaylist(vec![t.clone()]));
         }
         match crate::downloads::file_for(t) {
             Some(path) => {
-                if icon(ui, icon::FOLDER_OPEN, "Show in folder") {
+                if icon(ui, icon::FOLDER_OPEN, tr!("widget-show-in-folder")) {
                     crate::downloads::show_file(&path);
                 }
             }
             None => {
-                if icon(ui, icon::DOWNLOAD, "Download") {
+                if icon(ui, icon::DOWNLOAD, tr!("settings-download")) {
                     acts.push(Action::Download(t.clone()));
                 }
             }
         }
-        if icon(ui, icon::LINK, "Copy link") {
+        if icon(ui, icon::LINK, tr!("ui-copy-link")) {
             acts.push(Action::Share(Target::Song(t.clone())));
         }
     });
@@ -1233,7 +1255,7 @@ pub fn soft_shadow(ui: &Ui, rect: Rect, radius: f32, blur: f32, alpha: f32) {
 /// on the item that's playing.
 #[derive(Clone, Default)]
 pub struct NowPlaying {
-    pub song: Option<String>,
+    pub song: PlayingSong,
     pub source: Option<Target>,
     pub playing: bool,
 }
@@ -1244,12 +1266,23 @@ impl NowPlaying {
     }
 }
 
+/// The song playing, as lists light it up: the current track and, while a stand-in plays
+/// for it (its song version for a music video, or the other way round), the stand-in.
+#[derive(Clone, Default)]
+pub struct PlayingSong(pub [Option<String>; 2]);
+
+impl PlayingSong {
+    pub fn is(&self, id: &str) -> bool {
+        self.0.iter().any(|s| s.as_deref() == Some(id))
+    }
+}
+
 /// `Some(playing)` when `target` is what's loaded: the current song, or the album /
 /// playlist / artist the queue came from.
 pub fn active_state(ui: &Ui, target: &Target) -> Option<bool> {
     let np = ui.ctx().data(|d| d.get_temp::<NowPlaying>(NowPlaying::id()))?;
     let hit = match target {
-        Target::Song(t) => np.song.as_deref() == Some(t.id.as_str()),
+        Target::Song(t) => np.song.is(&t.id),
         t => np.source.as_ref() == Some(t),
     };
     hit.then_some(np.playing)
@@ -1267,11 +1300,13 @@ pub fn play_pause_glyph(ui: &Ui, center: Pos2, r: f32, color: Color32, playing: 
     }
 }
 
+/// A play triangle `r` tall each way from `center`, with its centroid (not its box) there,
+/// so in a round button it looks centred rather than leaning left.
 pub fn play_triangle(ui: &Ui, center: Pos2, r: f32, color: Color32) {
     let pts = vec![
-        center + vec2(-r * 0.6, -r),
-        center + vec2(r * 1.0, 0.0),
-        center + vec2(-r * 0.6, r),
+        center + vec2(-r * 0.6 + r / 15.0, -r),
+        center + vec2(r + r / 15.0, 0.0),
+        center + vec2(-r * 0.6 + r / 15.0, r),
     ];
     ui.painter().add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
@@ -1461,7 +1496,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         (true, false, Some(_)) => (avail * 0.78, Some(x + avail * 0.82), None),
         _ => (avail, None, None),
     };
-    let plays = t.plays.map(|n| format!("{} plays", crate::backend::compact(n)));
+    let plays = t.plays.map(|n| tr!("status-plays", count = n, shown = crate::i18n::count(n)));
     let title_col = if o.current { o.accent } else { theme::text() };
     let sub = match (album_row, &plays, plays_x) {
         (true, Some(p), None) => Some(p.clone()),
@@ -1510,8 +1545,8 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     if let Some(rating) = rating.filter(|_| show_rating && !o.pick && o.selected.is_none()) {
         // The song's rating: a star that likes, or holds to take the like away.
         let label = match rating {
-            SongRating::Like => "Remove like",
-            _ => "Like song",
+            SongRating::Like => tr!("ui-unlike"),
+            _ => tr!("ui-like-song"),
         };
         let slot = Rect::from_center_size(pos2(right - dur_w - rating_w + rating_w / 2.0, cy), Vec2::splat(26.0));
         let button = named(ui.interact(slot, base.id.with("rating"), Sense::click()), label).on_hover_cursor(egui::CursorIcon::PointingHand);

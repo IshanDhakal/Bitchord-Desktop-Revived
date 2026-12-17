@@ -1,0 +1,33 @@
+### App interface.
+
+ui-off = Kapalı
+ui-none = Hiçbiri
+ui-normal = Normal
+ui-quiet = Sessiz
+ui-mode-light = Işık
+ui-mode-dark = Koyu
+ui-system = Sistem
+ui-automatic = Otomatik
+window-system-titlebar = Sistemin
+window-minimize = Küçült
+window-maximize = Büyüt
+window-restore = Geri Yükle
+window-quit = Çık
+window-update-available = Güncelleme mevcut
+window-release-notes-github = GitHub ile ilgili tam sürüm notları
+window-current-version = Çalıştırdığınız sürüm.
+window-loading-notes = Sürüm notları yükleniyor…
+window-later = Daha sonra
+window-what-changed = İşte değişenler.
+window-dismiss = Reddet
+window-all-notes = Tüm notları görün
+window-got-it = Anladım
+window-package-download = Yeni .deb'yi indirin ve bunun üzerine kurmak için açın.
+window-package-appimage = Yeni AppImage'ı indirin ve bunu onun yerine kullanın.
+widget-pin-playlist = Oynatma listesini sabitle
+widget-unpin-playlist = Çalma listesinin sabitlemesini kaldır
+widget-show-in-folder = Klasörde göster
+palette-pages = Sayfalar
+palette-actions = Eylemler
+palette-title = Komut paleti
+palette-search = Sayfalarda, ayarlarda, oynatma listelerinde ve işlemlerde arama yapın

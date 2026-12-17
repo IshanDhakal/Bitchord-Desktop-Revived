@@ -41,6 +41,8 @@ const HEAD_BLOCKS: usize = 2;
 const WINDOWED_FROM: u64 = 40 * 1024 * 1024;
 const AHEAD: usize = 40;
 const BEHIND: usize = 8;
+const DASH_AHEAD: usize = 6;
+const MAX_DASH_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Block `idx`'s first byte in a file.
 fn block_start(idx: usize) -> u64 {
@@ -96,6 +98,10 @@ pub enum Format {
     File { hint: &'static str, mime: Option<String> },
     /// Interleaved signed 16-bit little-endian PCM (decoded in-process, e.g. Atmos).
     Pcm { rate: u32, channels: u16 },
+    /// Interleaved 32-bit float PCM. FLAC decodes here without first quantizing
+    /// 24-bit source samples to 16 bits.
+    PcmF32 { rate: u32, channels: u16 },
+    DashFlac { init: Bytes, rate: u32 },
 }
 
 impl Format {
@@ -125,12 +131,16 @@ struct Inner {
     readers: usize,
     /// Set once a reader existed and all were dropped.
     cancelled: bool,
+    /// Bumped to unstick readers already waiting for a block (see `Shared::interrupt`);
+    /// readers that arrive afterwards wait on the new version as normal.
+    bumped: u64,
     /// Blocks the workers may fetch; lifted to all of them when a reader opens.
     limit: usize,
     /// Each open reader's id and the block it last read (windowed files keep only
     /// what's near these).
     wants: Vec<(u64, usize)>,
     windowed: bool,
+    dash: bool,
     /// Blocks fetched at least once, and how many: the download counts as finished
     /// once each was, even if a windowed file has dropped some since.
     ever: Vec<bool>,
@@ -140,6 +150,10 @@ struct Inner {
 impl Inner {
     /// Whether block `i` belongs in memory now.
     fn in_window(&self, i: usize) -> bool {
+        if self.dash {
+            let near = |w| i + 1 >= w && i < w + DASH_AHEAD;
+            return if self.wants.is_empty() { near(0) } else { self.wants.iter().any(|&(_, w)| near(w)) };
+        }
         !self.windowed || self.wants.is_empty() || self.wants.iter().any(|&(_, w)| i + BEHIND >= w && i < w + AHEAD)
     }
 }
@@ -205,6 +219,17 @@ impl Shared {
         Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, Format::Aac, None, false, Some(starts.into()), head_only)
     }
 
+    pub fn dash(starts: Vec<f64>, duration_ms: u64, format: Format, info: Option<crate::hires::Info>, head_only: bool) -> Arc<Self> {
+        Self::build(starts.len(), 0, true, duration_ms, None, format, info, false, Some(starts.into()), head_only)
+    }
+
+    pub(crate) fn dash_decode_failed(&self) {
+        if !self.is_stopped() {
+            self.fail("could not decode a DASH audio fragment".into(), false);
+            self.changed.notify_waiters();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(n: usize, total: u64, windowed: bool, duration_ms: u64, loudness_db: Option<f32>, format: Format, info: Option<crate::hires::Info>, feed: bool, segments: Option<Arc<[f64]>>, head_only: bool) -> Arc<Self> {
         let limit = if head_only { HEAD_BLOCKS.min(n) } else { n };
@@ -219,9 +244,11 @@ impl Shared {
                 after_bot_check: false,
                 readers: 0,
                 cancelled: false,
+                bumped: 0,
                 limit,
                 wants: Vec::new(),
                 windowed,
+                dash: matches!(format, Format::DashFlac { .. }),
                 ever: vec![false; n],
                 fetched: 0,
             }),
@@ -305,6 +332,11 @@ impl Shared {
         self.inner.lock().unwrap().windowed
     }
 
+    /// The first buffered block, if already loaded in memory (used for non-blocking header inspection).
+    pub fn head_block(&self) -> Option<Bytes> {
+        self.inner.lock().unwrap().blocks.first().cloned().flatten()
+    }
+
     /// Wait until the download stops, however it ends.
     pub async fn finished(&self) {
         let _ = self.done.subscribe().wait_for(|d| *d).await;
@@ -348,6 +380,17 @@ impl Shared {
         self.inner.lock().unwrap().cancelled = true;
         self.ready.notify_all();
         self.changed.notify_waiters();
+    }
+
+    /// Unstick readers already waiting for a block, without stopping the download: an
+    /// exclusive teardown needs the mix source back, and whatever output replaces it
+    /// still wants this stream's download and its readers (which wait on the new
+    /// version as if nothing happened). Readers cut off mid-read see an interrupt error.
+    pub fn interrupt(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.bumped = inner.bumped.wrapping_add(1);
+        drop(inner);
+        self.ready.notify_all();
     }
 
     /// Whether the download has been cancelled or encountered an error.
@@ -420,6 +463,22 @@ impl Shared {
     fn range(&self, idx: usize) -> (u64, u64) {
         (block_start(idx), block_start(idx + 1).min(self.total) - 1)
     }
+}
+
+/// The streams the live mix may pull, so an exclusive teardown can interrupt a
+/// stalled feeder read (see `Shared::interrupt`) without cancelling the download
+/// that whatever output replaces it still needs.
+pub type PullShareds = std::sync::Arc<std::sync::Mutex<Vec<std::sync::Weak<Shared>>>>;
+
+/// Bumps every listed stream's read epoch: readers that were already waiting let go
+/// of the mix source, and ones that arrive afterwards wait as if nothing happened.
+pub fn interrupt_pull_shareds(list: &PullShareds) {
+    let mut shareds = list.lock().unwrap();
+    shareds.retain(|w| {
+        let Some(s) = w.upgrade() else { return false };
+        s.interrupt();
+        true
+    });
 }
 
 /// The current URLs plus how many times they have been replaced.
@@ -515,6 +574,7 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
     let _done = DownloadDone(&shared.done);
     let addon = refresh.as_ref().is_some_and(|r| r.once);
     let segments = shared.segments.as_ref().map(|s| s.len());
+    let dash = matches!(shared.format, Format::DashFlac { .. });
     let transport_stream = matches!(&media, Media::TransportStream(_));
     // YouTube sometimes ends a Safari playlist with an empty segment shorter
     // than one AAC frame (e.g. 2 ms).
@@ -601,17 +661,39 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
                     // A refreshed URL is tied to the address that resolved it, which is the
                     // current shared client's (a proxy may have switched exits since).
                     let client = if version > 0 { crate::proxy::http() } else { http.clone() };
-                    let res = if idx >= FAIL_FROM.load(std::sync::atomic::Ordering::Relaxed) {
-                        Err(anyhow::anyhow!("simulated network failure"))
-                    } else if segments.is_none() && idx >= REFUSE_FROM.load(std::sync::atomic::Ordering::Relaxed) {
-                        Err(anyhow::Error::new(SimulatedRefusal))
-                    } else {
-                        match ranging {
-                            Ranging::Query if segments.is_none() => fetch(&client, &url, &ua, expect).await,
-                            Ranging::Header if segments.is_none() => fetch_range(&client, &url, &ua, a, b, shared.total).await,
-                            _ => fetch(&client, &url, &ua, None).await,
+                    let request = async {
+                        if idx >= FAIL_FROM.load(std::sync::atomic::Ordering::Relaxed) {
+                            Err(anyhow::anyhow!("simulated network failure"))
+                        } else if segments.is_none() && idx >= REFUSE_FROM.load(std::sync::atomic::Ordering::Relaxed) {
+                            Err(anyhow::Error::new(SimulatedRefusal))
+                        } else {
+                            match ranging {
+                                Ranging::Query if segments.is_none() => fetch(&client, &url, &ua, expect).await,
+                                Ranging::Header if segments.is_none() => fetch_range(&client, &url, &ua, a, b, shared.total).await,
+                                _ => fetch_limited(&client, &url, &ua, None, if dash { MAX_DASH_SEGMENT_BYTES } else { usize::MAX }).await,
+                            }
                         }
                     };
+                    tokio::pin!(request);
+                    let res = loop {
+                        let changed = shared.changed.notified();
+                        tokio::pin!(changed);
+                        changed.as_mut().enable();
+                        if dash {
+                            let mut inner = shared.inner.lock().unwrap();
+                            if inner.cancelled || inner.error.is_some() || !inner.in_window(idx) {
+                                inner.in_flight[idx] = false;
+                                drop(inner);
+                                shared.changed.notify_waiters();
+                                break None;
+                            }
+                        }
+                        tokio::select! {
+                            result = &mut request => break Some(result),
+                            _ = &mut changed, if dash => {}
+                        }
+                    };
+                    let Some(res) = res else { break };
                     // A Safari segment carries AAC and video in MPEG-TS: only the AAC is
                     // buffered, in place of the segment itself. An empty final segment is
                     // the playlist's own oddity, kept empty as it is.
@@ -644,7 +726,7 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
                         Err(e) if unresponsive(&e) && slot.fall_back(host_of(&url).unwrap_or_default()).await => {
                             log::warn!("{what}: {e:#}");
                         }
-                        Err(e) if attempt < RETRIES => {
+                        Err(e) if attempt < if dash { 2 } else { RETRIES } => {
                             if shared.is_stopped() {
                                 break;
                             }
@@ -818,6 +900,10 @@ pub async fn probe_feed(http: &reqwest::Client, url: &str, ua: &str) -> anyhow::
 
 /// `expect`: the exact length a range must come back with (a segment's isn't known).
 async fn fetch(http: &reqwest::Client, url: &str, ua: &str, expect: Option<u64>) -> anyhow::Result<Bytes> {
+    fetch_limited(http, url, ua, expect, usize::MAX).await
+}
+
+async fn fetch_limited(http: &reqwest::Client, url: &str, ua: &str, expect: Option<u64>, limit: usize) -> anyhow::Result<Bytes> {
     let stalled = || anyhow::Error::new(Stalled);
     // Errors leave the URL out: it carries the client's IP address and signatures (logs).
     let mut resp = tokio::time::timeout(STALL, http.get(url).header("User-Agent", ua).send())
@@ -825,8 +911,11 @@ async fn fetch(http: &reqwest::Client, url: &str, ua: &str, expect: Option<u64>)
         .map_err(|_| stalled())?
         .and_then(reqwest::Response::error_for_status)
         .map_err(reqwest::Error::without_url)?;
-    let mut buf = bytes::BytesMut::with_capacity(expect.or(resp.content_length()).unwrap_or(0) as usize);
+    let capacity = expect.or(resp.content_length()).unwrap_or(0);
+    anyhow::ensure!(capacity <= limit as u64, "audio segment too large");
+    let mut buf = bytes::BytesMut::with_capacity(capacity as usize);
     while let Some(chunk) = tokio::time::timeout(STALL, resp.chunk()).await.map_err(|_| stalled())?.map_err(reqwest::Error::without_url)? {
+        anyhow::ensure!(chunk.len() <= limit - buf.len(), "audio segment too large");
         buf.extend_from_slice(&chunk);
     }
     if let Some(expect) = expect {
@@ -972,7 +1061,13 @@ impl StreamReader {
             if inner.cancelled {
                 return Err(io::Error::other("download cancelled"));
             }
+            let bumped = inner.bumped;
             inner = self.shared.ready.wait(inner).unwrap();
+            // A teardown interrupted the wait this reader entered with; one that
+            // re-enters afterwards waits on the new version and proceeds normally.
+            if inner.bumped != bumped {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "output switched under the reader"));
+            }
         }
     }
 }
@@ -1015,6 +1110,10 @@ impl Seek for StreamReader {
 pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
     if let Some(starts) = shared.segments.clone() {
         let duration_ms = shared.duration_ms;
+        if let Format::DashFlac { init, rate } = &shared.format {
+            let source = crate::dash::Source::new(shared.clone(), init.clone(), starts, *rate, seekable)?;
+            return Ok(TrackDecoder::DashFlac(Box::new(source)));
+        }
         return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(StreamReader::new(shared), starts, duration_ms)?)));
     }
     let size = shared.total;
@@ -1027,11 +1126,13 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
         return Ok(TrackDecoder::Rodio(builder.build()?));
     }
     match shared.format {
+        Format::DashFlac { .. } => anyhow::bail!("DASH stream has no timeline"),
         Format::Opus => {
             let duration_ms = shared.duration_ms;
             Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(StreamReader::new(shared), size, duration_ms)?)))
         }
         Format::Pcm { rate, channels } => Ok(TrackDecoder::Pcm(PcmSource::new(shared, rate, channels))),
+        Format::PcmF32 { rate, channels } => Ok(TrackDecoder::PcmF32(PcmF32Source::new(shared, rate, channels))),
         Format::Aac => {
             let mut reader = StreamReader::new(shared.clone());
             // Symphonia's ISO-MP4 demuxer ignores the `elst` edit list, leaving ~36 ms of leading
@@ -1182,10 +1283,10 @@ fn mp4_elst_entry(body: &[u8]) -> Option<(u64, u64)> {
     (crate::video::be32(body, rate_off)? == 0x0001_0000 && mt >= 0).then_some((dur, mt as u64))
 }
 
-/// Extracts `elst` from block 0's MP4 header, tolerating `moov` cut off after `trak`
-/// (e.g. when embedded cover art in `udta` runs past the first 64 KB).
-fn parse_mp4_elst(mut head: &[u8]) -> Option<Mp4Elst> {
-    let moov = loop {
+/// Walks top-level boxes of a file's buffered head to the `moov` body, which files put
+/// first or last (and cover art can push past one block, so `None` is a real answer).
+fn mp4_moov(mut head: &[u8]) -> Option<&[u8]> {
+    loop {
         let raw = crate::video::be32(head, 0)? as u64;
         let kind = head.get(4..8)?;
         let (hdr, size) = match raw {
@@ -1198,10 +1299,32 @@ fn parse_mp4_elst(mut head: &[u8]) -> Option<Mp4Elst> {
         }
         if kind == b"moov" {
             let end = usize::try_from(size).unwrap_or(head.len()).min(head.len());
-            break &head[hdr..end];
+            return Some(&head[hdr..end]);
         }
         head = head.get(usize::try_from(size).ok()?..)?;
-    };
+    }
+}
+
+/// The selected sound track's sample-entry fourcc ("alac", "mp4a", ...): the file's own
+/// boxes, so eligibility never has to infer the codec from addon metadata.
+fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
+    let moov = mp4_moov(head)?;
+    let mut tracks = crate::video::boxes(moov).filter(|(k, trak)| {
+        *k == b"trak" && crate::video::find(trak, &["mdia", "hdlr"]).and_then(|h| h.get(8..12)) == Some(b"soun")
+    });
+    let (_, trak) = tracks.next()?;
+    if tracks.next().is_some() {
+        return None;
+    }
+    let stsd = crate::video::find(trak, &["mdia", "minf", "stbl", "stsd"])?;
+    // version/flags and the entry count precede the first entry, whose fourcc follows its size.
+    stsd.get(12..16)
+}
+
+/// Extracts `elst` from block 0's MP4 header, tolerating `moov` cut off after `trak`
+/// (e.g. when embedded cover art in `udta` runs past the first 64 KB).
+fn parse_mp4_elst(head: &[u8]) -> Option<Mp4Elst> {
+    let moov = mp4_moov(head)?;
     let movie_timescale = mp4_timescale(crate::video::find(moov, &["mvhd"])?)?;
     let mut tracks = crate::video::boxes(moov).filter(|(k, trak)| {
         *k == b"trak" && crate::video::find(trak, &["mdia", "hdlr"]).and_then(|h| h.get(8..12)) == Some(b"soun")
@@ -1225,12 +1348,77 @@ pub struct Stats {
     pub bitrate_kbps: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceSpec {
+    pub lossless: bool,
+    pub atmos: bool,
+    pub downmixed: bool,
+    pub bit_depth: Option<u32>,
+}
+
+/// Parses native FLAC `STREAMINFO` or uncompressed RIFF/WAVE PCM headers from buffered head bytes.
+fn probe_head_lossless(head: &[u8]) -> Option<(u32, u16, u32)> {
+    // Native FLAC: "fLaC" + STREAMINFO (type & 0x7f == 0, length 34) at byte 4..42.
+    if head.starts_with(b"fLaC") && head.len() >= 42 && (head[4] & 0x7f) == 0 {
+        let len = u32::from_be_bytes([0, head[5], head[6], head[7]]);
+        if len >= 34 {
+            let si = &head[8..42];
+            let rate = ((si[10] as u32) << 12) | ((si[11] as u32) << 4) | ((si[12] as u32) >> 4);
+            let channels = ((si[12] >> 1) & 0x07) as u16 + 1;
+            // The 5-bit field is bits-per-sample minus one, so the +1 belongs to the
+            // whole OR, not its high nibble: 32-bit FLAC stores 31, which must read back 32.
+            let bps = ((((si[12] & 0x01) as u32) << 4) | ((si[13] >> 4) as u32)) + 1;
+            return (rate > 0 && channels > 0 && bps > 0).then_some((rate, channels, bps));
+        }
+    }
+    // RIFF/WAVE PCM: walk chunks inside head to locate "fmt ".
+    if head.len() >= 36 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        let mut pos = 12usize;
+        while pos + 8 <= head.len() {
+            let id = &head[pos..pos + 4];
+            let sz = u32::from_le_bytes(head[pos + 4..pos + 8].try_into().ok()?) as usize;
+            let body_start = pos + 8;
+            let body_end = body_start.checked_add(sz)?;
+            if id == b"fmt " && body_end <= head.len() && sz >= 16 {
+                let b = &head[body_start..body_end];
+                let tag = u16::from_le_bytes([b[0], b[1]]);
+                let channels = u16::from_le_bytes([b[2], b[3]]);
+                let rate = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                let bits = u16::from_le_bytes([b[14], b[15]]) as u32;
+                let pcm_ok = if tag == 1 {
+                    Some(bits)
+                } else if tag == 0xFFFE && sz >= 40 {
+                    // WAVE_FORMAT_EXTENSIBLE with KSDATAFORMAT_SUBTYPE_PCM.
+                    let sub_pcm = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71";
+                    let valid = u16::from_le_bytes([b[18], b[19]]) as u32;
+                    (&b[24..40] == sub_pcm).then_some(if valid > 0 { valid } else { bits })
+                } else {
+                    None
+                };
+                if let Some(bps) = pcm_ok.filter(|&b| b > 0 && rate > 0 && channels > 0) {
+                    return Some((rate, channels, bps));
+                }
+                return None;
+            }
+            pos = body_end + (sz & 1);
+        }
+    }
+    None
+}
+
 impl Stats {
     /// `shared` as `decoder` reads it.
     pub fn of(shared: &Shared, decoder: &TrackDecoder) -> Self {
         let rate = rodio::Source::sample_rate(decoder).get();
         let channels = rodio::Source::channels(decoder).get();
-        Self::from_parts(&shared.format, shared.info.as_ref(), shared.total, shared.duration_ms, rate, channels)
+        let mut s = Self::from_parts(&shared.format, shared.info.as_ref(), shared.total, shared.duration_ms, rate, channels);
+        if s.bit_depth.is_none() {
+            let spec = decoder.source_spec(shared);
+            if spec.lossless {
+                s.bit_depth = spec.bit_depth;
+            }
+        }
+        s
     }
 
     fn from_parts(format: &Format, info: Option<&crate::hires::Info>, size: u64, duration_ms: u64, sample_rate: u32, channels: u16) -> Self {
@@ -1241,14 +1429,15 @@ impl Stats {
                 Format::Opus => "Opus".to_owned(),
                 Format::File { hint, .. } => codec_label(hint),
                 Format::Pcm { .. } => "PCM".to_owned(),
+                Format::PcmF32 { .. } => "PCM".to_owned(),
+                Format::DashFlac { .. } => "FLAC".to_owned(),
             },
         };
         let bit_depth = info.and_then(|i| i.bit_depth);
-        let measured = (duration_ms > 0 && size != crate::hires::UNKNOWN_SIZE).then(|| (size * 8 / duration_ms) as u32);
-        let bitrate_kbps = match bit_depth {
-            Some(bits) if info.is_some_and(|i| i.lossless()) => Some(sample_rate * bits * channels as u32 / 1000),
-            _ => info.and_then(|i| i.bitrate_kbps).or(measured),
-        };
+        let measured_size = info.map_or(size, |i| i.size);
+        let measured = (duration_ms > 0 && measured_size != crate::hires::UNKNOWN_SIZE)
+            .then(|| (measured_size * 8 / duration_ms) as u32);
+        let bitrate_kbps = info.and_then(|i| i.bitrate_kbps).or(measured);
         Self { codec, bit_depth, sample_rate, channels, bitrate_kbps: bitrate_kbps.filter(|k| *k > 0) }
     }
 }
@@ -1268,10 +1457,95 @@ pub enum TrackDecoder {
     /// Boxed: its decoder state is about 11 KB.
     Opus(Box<crate::opus::OpusSource>),
     Pcm(PcmSource),
+    PcmF32(PcmF32Source),
+    DashFlac(Box<crate::dash::Source>),
     /// AAC from HLS segments.
     Hls(Box<crate::hls::HlsSource>),
     /// AAC in an MP4 (YouTube's, uploads, downloads, JioSaavn's), trimmed to its edit list.
     Aac(Mp4Trim<rodio::Decoder<StreamReader>>),
+}
+
+impl TrackDecoder {
+    /// Verifies whether `self` + `shared` represent an authentic, non-downmixed lossless source
+    /// and resolves its authoritative bit depth without blocking on network reads.
+    pub fn source_spec(&self, shared: &Shared) -> SourceSpec {
+        let decoded_rate = rodio::Source::sample_rate(self).get();
+        let decoded_channels = rodio::Source::channels(self).get();
+        if shared.feed || matches!(self, Self::Opus(_) | Self::Hls(_)) {
+            return SourceSpec::default();
+        }
+        let info = shared.info.as_ref();
+        let info_atmos = info.is_some_and(|i| i.atmos);
+        let info_mismatch = info.is_some_and(|i| {
+            i.channels.is_some_and(|ch| ch as u16 != decoded_channels)
+                || i.sample_rate.is_some_and(|r| r != decoded_rate)
+        });
+        match &shared.format {
+            Format::Aac | Format::Opus => SourceSpec::default(),
+            Format::Pcm { .. } | Format::PcmF32 { .. } => {
+                let lossless = info.is_some_and(|i| !i.atmos && i.lossless());
+                SourceSpec {
+                    lossless,
+                    atmos: info_atmos,
+                    downmixed: info_atmos || info_mismatch,
+                    bit_depth: info.and_then(|i| i.bit_depth),
+                }
+            }
+            Format::DashFlac { .. } => {
+                // The manifest's sample rate is often a guessed fallback, and the decoded
+                // frames carry the true rate anyway, so only a channel conversion says
+                // anything real here. The init's STREAMINFO, not the manifest's stated
+                // depth, is the encoded depth eligibility trusts.
+                let (dash_downmix, encoded_bits, channel_mismatch) = match self {
+                    Self::DashFlac(s) => (
+                        s.downmixed(),
+                        s.encoded_bit_depth(),
+                        info.is_some_and(|i| i.channels.is_some_and(|ch| ch as u16 != decoded_channels)),
+                    ),
+                    _ => (false, None, false),
+                };
+                let lossless = info.is_none_or(|i| !i.atmos && i.lossless());
+                SourceSpec {
+                    lossless,
+                    atmos: info_atmos,
+                    downmixed: info_atmos || channel_mismatch || dash_downmix,
+                    bit_depth: encoded_bits,
+                }
+            }
+            Format::File { hint, .. } => {
+                let head = shared.head_block().as_deref().and_then(probe_head_lossless);
+                let lossless_hint = matches!(*hint, "flac" | "wav" | "aif" | "aiff" | "alac")
+                    || (*hint == "m4a" && {
+                        // The container's own boxes decide: a verified ALAC track stays
+                        // eligible, a verified AAC one is rejected whatever the addon's
+                        // lossless label claims; an unreadable header keeps the old
+                        // metadata-based guess.
+                        match shared.head_block().as_deref().and_then(mp4_audio_codec) {
+                            Some(b"alac") => info.is_some_and(|i| !i.atmos && i.lossless()),
+                            Some(_) => false,
+                            None => info.is_some_and(|i| !i.atmos && i.lossless() && !i.codec.eq_ignore_ascii_case("aac")),
+                        }
+                    });
+                if !lossless_hint {
+                    return SourceSpec { atmos: info_atmos, ..SourceSpec::default() };
+                }
+                let head_mismatch = head.is_some_and(|(r, ch, _)| r != decoded_rate || ch != decoded_channels);
+                let bit_depth = head.map(|(_, _, b)| b).or_else(|| info.and_then(|i| i.bit_depth));
+                let lossless = if let Some(i) = info {
+                    !i.atmos && i.lossless()
+                } else {
+                    // Without addon metadata (e.g. local files), require verified lossless PCM/FLAC headers.
+                    head.is_some()
+                };
+                SourceSpec {
+                    lossless,
+                    atmos: info_atmos,
+                    downmixed: info_atmos || info_mismatch || head_mismatch,
+                    bit_depth,
+                }
+            }
+        }
+    }
 }
 
 impl Iterator for TrackDecoder {
@@ -1282,6 +1556,8 @@ impl Iterator for TrackDecoder {
             Self::Rodio(d) => d.next(),
             Self::Opus(d) => d.next(),
             Self::Pcm(d) => d.next(),
+            Self::PcmF32(d) => d.next(),
+            Self::DashFlac(d) => d.next(),
             Self::Hls(d) => d.next(),
             Self::Aac(d) => d.next(),
         }
@@ -1294,6 +1570,8 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.current_span_len(),
             Self::Opus(d) => d.current_span_len(),
             Self::Pcm(d) => d.current_span_len(),
+            Self::PcmF32(d) => d.current_span_len(),
+            Self::DashFlac(d) => d.current_span_len(),
             Self::Hls(d) => d.current_span_len(),
             Self::Aac(d) => d.current_span_len(),
         }
@@ -1303,6 +1581,8 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.channels(),
             Self::Opus(d) => d.channels(),
             Self::Pcm(d) => d.channels(),
+            Self::PcmF32(d) => d.channels(),
+            Self::DashFlac(d) => d.channels(),
             Self::Hls(d) => d.channels(),
             Self::Aac(d) => d.channels(),
         }
@@ -1312,6 +1592,8 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.sample_rate(),
             Self::Opus(d) => d.sample_rate(),
             Self::Pcm(d) => d.sample_rate(),
+            Self::PcmF32(d) => d.sample_rate(),
+            Self::DashFlac(d) => d.sample_rate(),
             Self::Hls(d) => d.sample_rate(),
             Self::Aac(d) => d.sample_rate(),
         }
@@ -1321,6 +1603,8 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.total_duration(),
             Self::Opus(d) => d.total_duration(),
             Self::Pcm(d) => d.total_duration(),
+            Self::PcmF32(d) => d.total_duration(),
+            Self::DashFlac(d) => d.total_duration(),
             Self::Hls(d) => d.total_duration(),
             Self::Aac(d) => d.total_duration(),
         }
@@ -1330,6 +1614,8 @@ impl rodio::Source for TrackDecoder {
             Self::Rodio(d) => d.try_seek(pos),
             Self::Opus(d) => d.try_seek(pos),
             Self::Pcm(d) => d.try_seek(pos),
+            Self::PcmF32(d) => d.try_seek(pos),
+            Self::DashFlac(d) => d.try_seek(pos),
             Self::Hls(d) => d.try_seek(pos),
             Self::Aac(d) => d.try_seek(pos),
         }
@@ -1348,6 +1634,60 @@ pub struct PcmSource {
     /// How much of `chunk` holds unread PCM.
     len: usize,
     at: usize,
+}
+
+/// Interleaved float PCM held by a decoded DASH FLAC rendition.
+pub struct PcmF32Source {
+    reader: StreamReader,
+    rate: u32,
+    channels: u16,
+    duration: Option<Duration>,
+    chunk: Box<[u8; CHUNK]>,
+    len: usize,
+    at: usize,
+}
+
+impl PcmF32Source {
+    fn new(shared: Arc<Shared>, rate: u32, channels: u16) -> Self {
+        let duration_ms = shared.duration_ms;
+        Self {
+            reader: StreamReader::new(shared), rate, channels,
+            duration: (duration_ms > 0).then(|| Duration::from_millis(duration_ms)),
+            chunk: Box::new([0; CHUNK]), len: 0, at: 0,
+        }
+    }
+}
+
+impl Iterator for PcmF32Source {
+    type Item = rodio::Sample;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at + 4 > self.len {
+            self.at = 0;
+            self.len = self.reader.read(&mut self.chunk[..]).ok()?;
+            if self.len == 0 { return None; }
+        }
+        let sample = f32::from_le_bytes(self.chunk[self.at..self.at + 4].try_into().ok()?);
+        self.at += 4;
+        Some(sample)
+    }
+}
+
+impl rodio::Source for PcmF32Source {
+    fn current_span_len(&self) -> Option<usize> {
+        let ch = self.channels.max(1) as usize;
+        Some((4096 / ch) * ch)
+    }
+    fn channels(&self) -> rodio::ChannelCount { std::num::NonZeroU16::new(self.channels).unwrap_or(std::num::NonZeroU16::MIN) }
+    fn sample_rate(&self) -> rodio::SampleRate { std::num::NonZeroU32::new(self.rate).unwrap_or(std::num::NonZeroU32::MIN) }
+    fn total_duration(&self) -> Option<Duration> { self.duration }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        let frame = (pos.as_secs_f64() * self.rate as f64) as u64;
+        let byte = frame * self.channels as u64 * 4;
+        self.reader.seek(SeekFrom::Start(byte)).map_err(|e| rodio::source::SeekError::Other(std::sync::Arc::new(e)))?;
+        self.at = 0;
+        self.len = 0;
+        Ok(())
+    }
 }
 
 /// Two spans of the resampler's view at stereo, and past that just a slice of a block.
@@ -1417,6 +1757,30 @@ mod tests {
     use rodio::Source;
 
     #[test]
+    fn float_pcm_keeps_hi_res_samples_without_sixteen_bit_quantization() {
+        let expected = [0.000_000_2f32, -0.375_000_03, 0.875_000_06, -1.0];
+        let bytes = expected.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let shared = super::Shared::from_bytes_with_format(
+            bytes, 0, None, super::Format::PcmF32 { rate: 96_000, channels: 2 }, None,
+        );
+        let actual: Vec<_> = super::PcmF32Source::new(shared, 96_000, 2).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn addon_bitrate_uses_encoded_source_metadata() {
+        let info = crate::hires::Info {
+            source: "fixture".into(), host: "media.example".into(), codec: "FLAC".into(),
+            quality: "Hi-Res Lossless".into(), bitrate_kbps: None, sample_rate: Some(96_000),
+            bit_depth: Some(24), channels: Some(2), atmos: false, size: 1_000, duration_ms: 1_000,
+        };
+        let stats = super::Stats::from_parts(
+            &super::Format::PcmF32 { rate: 96_000, channels: 2 }, Some(&info), 768_000, 1_000, 96_000, 2,
+        );
+        assert_eq!(stats.bitrate_kbps, Some(8));
+    }
+
+    #[test]
     fn backup_offer_requires_both_a_bot_check_and_a_refused_stream() {
         let shared = || super::Shared::new(1, 0, None, super::Format::Aac, None, false);
         let ordinary = shared();
@@ -1433,6 +1797,73 @@ mod tests {
         refused.mark_after_bot_check();
         refused.fail("403".into(), true);
         assert!(refused.failure().unwrap().offer_backup);
+    }
+
+    #[test]
+    fn source_spec_enforces_lossless_bit_depth_and_channel_integrity() {
+        // 16-bit local FLAC header yields verified 16-bit lossless spec without addon Info.
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.extend_from_slice(&[0x80, 0x00, 0x00, 34]); // STREAMINFO block len 34
+        let mut si = [0u8; 34];
+        // 44100 Hz (0xAC44), 2 ch (bits 1 -> ch=2), 16-bit (bits 15 -> 16)
+        si[10] = 0x0A;
+        si[11] = 0xC4;
+        si[12] = 0x40 | (1 << 1) | 0; // rate low 4 = 4, ch-1 = 1, bps top = 0
+        si[13] = 15 << 4; // bps low = 15 => 16-bit
+        flac.extend_from_slice(&si);
+        let parsed = super::probe_head_lossless(&flac);
+        assert_eq!(parsed, Some((44_100, 2, 16)));
+
+        // Minimal 24-bit WAV PCM header also parses cleanly.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&(96_000u32 * 6).to_le_bytes());
+        wav.extend_from_slice(&6u16.to_le_bytes());
+        let pcm_len = 256u32 * 6;
+        wav.extend_from_slice(&24u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&pcm_len.to_le_bytes());
+        wav.resize(wav.len() + pcm_len as usize, 0);
+        let len_bytes = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&len_bytes.to_le_bytes());
+        assert_eq!(super::probe_head_lossless(&wav), Some((96_000, 2, 24)));
+
+        // Hi-res 24-bit FLAC (PcmF32) resolves full 24-bit lossless spec; 16-bit and mono mismatch caught too.
+        let flac_24 = crate::hires::Info {
+            source: "fixture".into(), host: String::new(), codec: "FLAC".into(),
+            quality: "Hi-Res Lossless".into(), bitrate_kbps: None, sample_rate: Some(96_000),
+            bit_depth: Some(24), channels: Some(2), atmos: false, size: 16, duration_ms: 1000,
+        };
+        let sh_24 = super::Shared::from_bytes_with_format(
+            vec![0; 16], 1000, None, super::Format::PcmF32 { rate: 96_000, channels: 2 }, Some(flac_24),
+        );
+        let dec_24 = super::decoder(sh_24.clone(), false).unwrap();
+        assert_eq!(dec_24.source_spec(&sh_24), super::SourceSpec {
+            lossless: true,
+            atmos: false,
+            downmixed: false,
+            bit_depth: Some(24),
+        });
+
+        // Dolby Atmos PCM is never treated as bit-perfect lossless.
+        let atmos_info = crate::hires::Info {
+            source: "fixture".into(), host: String::new(), codec: "E-AC-3".into(),
+            quality: "Dolby Atmos".into(), bitrate_kbps: Some(768), sample_rate: Some(48_000),
+            bit_depth: Some(16), channels: Some(2), atmos: true, size: 8, duration_ms: 1000,
+        };
+        let atmos_sh = super::Shared::from_bytes_with_format(
+            vec![0; 16], 1000, None, super::Format::Pcm { rate: 48_000, channels: 2 }, Some(atmos_info),
+        );
+        let dec_atmos = super::decoder(atmos_sh.clone(), false).unwrap();
+        let spec_atmos = dec_atmos.source_spec(&atmos_sh);
+        assert!(!spec_atmos.lossless && spec_atmos.atmos && spec_atmos.downmixed);
     }
 
     #[test]

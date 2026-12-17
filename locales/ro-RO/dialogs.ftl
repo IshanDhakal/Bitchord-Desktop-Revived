@@ -1,0 +1,35 @@
+### Dialog titles, buttons and explanatory text.
+
+dialog-delete-playlist-title = Ștergi playlistul?
+dialog-delete-playlist = Șterge playlistul
+dialog-name = Nume
+dialog-my-playlist = Playlistul meu
+dialog-private-desc = Privat · doar tu îl poți vedea
+dialog-playlist-name = Numele playlistului
+dialog-description = Descriere
+dialog-optional-description = Adaugă o descriere opțională
+dialog-visibility = Vizibilitate
+dialog-private = Privat
+dialog-unlisted = Nelistat
+dialog-public = Public
+dialog-visibility-prompt = Neschimbată. Alege cine poate vedea playlistul.
+dialog-turn-off = Dezactivează
+dialog-stop-collaboration = Dezactivezi colaborarea?
+dialog-stop-collaboration-desc = Colaboratorii vor fi eliminați din playlist. Piesele adăugate de ei vor rămâne.
+dialog-collaboration-allow = Colaboratorii pot adăuga piese.
+dialog-collaboration-allow-private = Colaboratorii pot adăuga piese. Playlistul privat va deveni nelistat.
+dialog-new-collaborators = Permite colaboratori noi
+dialog-new-collaborators-desc = Dezactivează opțiunea pentru a împiedica alte persoane să se alăture prin link.
+dialog-copy-invite = Copiază linkul de invitație
+dialog-invite-copied = Link de invitație copiat. Oricine îl deschide poate adăuga piese.
+dialog-invite-instructions = Trimite linkul persoanelor pe care vrei să le adaugi. Acestea se pot alătura din YouTube Music.
+dialog-collaborators = Colaboratori
+dialog-no-collaborators = Încă nu s-a alăturat nimeni.
+dialog-edit-playlist = Editează playlistul
+dialog-picture = Imagine
+dialog-change-picture = Schimbă imaginea
+dialog-remove-picture = Elimină
+dialog-add-duplicates-title = Deja în playlist
+dialog-add-anyway = Adaugă oricum
+dialog-skip-duplicates = Omite dublurile
+lyrics-source-local-file = Fișier local

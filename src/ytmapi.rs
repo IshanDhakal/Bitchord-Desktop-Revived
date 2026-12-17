@@ -342,7 +342,7 @@ impl Api {
         anyhow::ensure!(self.epoch() == epoch, "The account changed meanwhile; pick the channel again");
         let next = slot.as_ref().ok_or_else(|| anyhow::anyhow!("sign in first"))?.on_channel(page_id);
         // Not switched unless it's kept: the next launch would be on the old channel.
-        anyhow::ensure!(self.file.parent().is_some_and(|dir| next.save(dir)), "Couldn't save the channel choice");
+        anyhow::ensure!(self.file.parent().is_some_and(|dir| next.save(dir)), tr!("backend-channel-not-saved"));
         *slot = Some(Arc::new(next));
         Ok(self.epoch.fetch_add(1, Relaxed) + 1)
     }
@@ -541,7 +541,7 @@ pub struct ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match (self.status, self.msg.is_empty()) {
-            (401, _) => f.write_str("YouTube Music signed this session out; sign in again"),
+            (401, _) => f.write_str(tr!("backend-signed-out")),
             (_, true) => write!(f, "YouTube Music returned HTTP {}", self.status),
             (_, false) => write!(f, "YouTube Music returned HTTP {}: {}", self.status, self.msg),
         }
@@ -605,7 +605,7 @@ fn local_tz() -> (String, i32) {
 }
 
 #[cfg(windows)]
-fn utc_offset_minutes() -> i32 {
+pub(crate) fn utc_offset_minutes() -> i32 {
     #[repr(C)]
     struct SystemTime([u16; 8]);
     #[repr(C)]
@@ -634,7 +634,7 @@ fn utc_offset_minutes() -> i32 {
 }
 
 #[cfg(unix)]
-fn utc_offset_minutes() -> i32 {
+pub(crate) fn utc_offset_minutes() -> i32 {
     // SAFETY: localtime_r fills the out-parameter from a valid time_t.
     unsafe {
         let now = libc::time(std::ptr::null_mut());
