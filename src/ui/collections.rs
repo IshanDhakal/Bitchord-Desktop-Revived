@@ -6,11 +6,34 @@ use std::collections::HashSet;
 use crate::backend::{Collection, Req};
 use crate::model::{Card, ShelfKind, Target, Track};
 
-use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start};
+use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start, Taken};
 use super::queue::QueueFill;
 use super::{App, Dialog, shuffle};
 
 impl App {
+    /// A song unticked in the Add to playlist dialog: out of playlist `id` at once, and
+    /// out of YouTube Music's once the Undo is gone, as rows taken out on its page are.
+    /// The playlist not kept here whole, or the song not in what's kept, it goes by the song.
+    pub(super) fn untick(&mut self, id: String, track: &Track) {
+        let whole = !self.receiving(&id);
+        let taken = match self.lists.collection_mut(&id).filter(|_| whole) {
+            Some(c) => {
+                let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == track.id).collect();
+                let taken = super::lists::taken(c, &rows);
+                c.remove_rows(&rows);
+                taken
+            }
+            None => Vec::new(),
+        };
+        let taken = if taken.is_empty() { vec![Taken::song(track.clone())] } else { taken };
+        if self.page_list() == Some(id.as_str()) {
+            self.selection.clear();
+        }
+        // A song taken out by the song (no setVideoId) has no row to hide.
+        self.lists.edits.remove(&id, taken.iter().filter_map(|t| t.set_id.clone().filter(|s| !s.is_empty())));
+        self.toast_undo(tr!("status-removed-playlist"), super::undo::Undo::Removal { id, rows: taken });
+    }
+
     /// YouTube Music added none of `tracks`, as some are in the playlist already: the
     /// listener chooses — add them anyway, skip those, or not.
     pub(super) fn already_in_playlist(&mut self, playlist_id: String, tracks: Vec<Track>) {
@@ -27,9 +50,16 @@ impl App {
             .map(|c| c.title.clone())
             .or_else(|| self.lists.get(&playlist_id).map(|o| o.c.title.clone()))
             .unwrap_or_default();
-        // Another dialog opened meanwhile stays; the answer is a toast instead.
-        match self.dialog {
+        // Another dialog opened meanwhile stays; the answer is a toast instead. The Add to
+        // playlist dialog gives way to the question for several songs, which ones are
+        // there being the question; for one, it's ticked, and that says it's there.
+        match &self.dialog {
             None => self.dialog = Some(Dialog::ConfirmAddDuplicates { playlist_id, playlist_title, tracks, duplicates }),
+            Some(Dialog::PickPlaylist { tracks: picked, .. })
+                if picked.len() > 1 && picked.len() == tracks.len() && picked.iter().all(|p| tracks.iter().any(|t| t.id == p.id)) =>
+            {
+                self.dialog = Some(Dialog::ConfirmAddDuplicates { playlist_id, playlist_title, tracks, duplicates });
+            }
             Some(_) => self.toast(if tracks.len() == 1 {
                 format!("Not added: it's already in “{playlist_title}”")
             } else {

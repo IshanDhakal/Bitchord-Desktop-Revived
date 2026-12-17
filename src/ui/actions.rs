@@ -302,8 +302,16 @@ impl App {
             }
             Action::CancelDownload(key) => self.backend.cancel_downloads(&key),
             Action::AddToPlaylist(tracks) => {
-                if self.logged_in { self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new() }); }
-                else { self.toast(tr!("status-sign-in-edit")); }
+                if !self.logged_in { return self.toast(tr!("status-sign-in-edit")); }
+                // One song: YouTube Music says which playlists have it, to tick them.
+                let ticks = match &tracks[..] {
+                    [t] => {
+                        self.backend.request(Req::PlaylistsWith(t.id.clone()));
+                        super::dialogs::Ticks::new(super::dialogs::Membership::Asking)
+                    }
+                    _ => super::dialogs::Ticks::new(super::dialogs::Membership::AddOnly),
+                };
+                self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new(), ticks });
             }
             Action::RemoveFromPlaylist(mut rows) => {
                 let Some(c) = self.current_collection().filter(|c| c.owned && !c.is_album) else { return };

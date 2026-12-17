@@ -30,6 +30,13 @@ pub struct Taken {
     below: Option<String>,
 }
 
+impl Taken {
+    /// A song taken out of a list that isn't kept here, by the song: put back, it goes last.
+    pub fn song(track: Track) -> Self {
+        Taken { at: usize::MAX, track, set_id: None, below: None }
+    }
+}
+
 /// Rows `rows` (sorted) of `c`, about to be taken out.
 pub fn taken(c: &Collection, rows: &[usize]) -> Vec<Taken> {
     rows.iter()
@@ -389,9 +396,15 @@ impl RecentEdits {
         }
     }
 
+    /// YouTube Music refused a removal from this playlist: what it lists stands.
+    pub fn removal_failed(&mut self, playlist: &str) {
+        self.removals.remove(playlist);
+    }
+
     pub fn remove(&mut self, playlist: &str, set_ids: impl IntoIterator<Item = String>) {
         let (set, age) = self.removals.entry(playlist.to_owned()).or_insert_with(|| (HashSet::new(), EditAge::new()));
-        set.extend(set_ids);
+        // A song taken out by the song (no setVideoId) has no row to hide.
+        set.extend(set_ids.into_iter().filter(|s| !s.is_empty()));
         *age = EditAge::new();
     }
 

@@ -4,6 +4,7 @@
 //! Playback resolution also lives here: resolve stream → start progressive download →
 //! build the decoder on a blocking thread → hand it to the audio engine.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -163,7 +164,10 @@ pub enum Req {
     /// `cover`: its picture changed too.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
     AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates },
-    /// `(videoId, setVideoId)` entries to take out of the playlist.
+    /// Which of the account's playlists have the song, for the Add to playlist dialog's ticks.
+    PlaylistsWith(String),
+    /// `(videoId, setVideoId)` entries to take out of the playlist (a song without its
+    /// setVideoId, an empty one, goes wherever it is).
     RemoveFromPlaylist { playlist_id: String, items: Vec<(String, String)> },
     DeletePlaylist(String),
     /// A playlist's collaboration settings and invite link.
@@ -227,7 +231,7 @@ impl Req {
             Req::Like { .. } | Req::LikeMany { .. } | Req::Unlike(_) => tr!("ui-like"),
             Req::CreatePlaylist { .. } => tr!("transfer-create-playlist"),
             Req::EditPlaylist { .. } => tr!("dialog-edit-playlist"),
-            Req::AddToPlaylist { .. } => tr!("ui-add-playlist"),
+            Req::AddToPlaylist { .. } | Req::PlaylistsWith(_) => tr!("ui-add-playlist"),
             Req::RemoveFromPlaylist { .. } => tr!("ui-remove-playlist"),
             Req::DeletePlaylist(_) => tr!("dialog-delete-playlist"),
             Req::Collaboration(_) => "Loading collaboration",
@@ -540,6 +544,14 @@ pub enum Resp {
     PlaylistChanged { id: String, message: &'static str },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
     AlreadyInPlaylist { id: String, tracks: Vec<Track> },
+    /// Songs (`video_ids`) weren't added to this playlist. The Add to playlist dialog's
+    /// tick for it comes off.
+    AddFailed { id: String, video_ids: Vec<String>, error: String },
+    /// Songs (`video_ids`) weren't taken out of this playlist, though they've left it here
+    /// already.
+    RemoveFailed { id: String, video_ids: Vec<String>, error: String },
+    /// The playlists that have the song (`None`: YouTube Music didn't say).
+    PlaylistsWith { video_id: String, ids: Option<HashSet<String>> },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
     Collaboration(ytm::Collaboration),
@@ -589,6 +601,7 @@ impl Resp {
                 | Resp::LikeProgress { .. }
                 | Resp::LikedMany { .. }
                 | Resp::AlreadyInPlaylist { .. }
+                | Resp::PlaylistsWith { .. }
                 | Resp::Artist(_)
                 | Resp::Link { .. }
                 | Resp::Subscribed { .. }
@@ -1785,12 +1798,25 @@ impl Backend {
                     match ytm::add_videos(api, &playlist_id, &video_ids, duplicates).await {
                         Ok(true) => Resp::PlaylistChanged { id: playlist_id, message: "status-playlist-added" },
                         Ok(false) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
-                        Err(e) => return Err(e.context("Adding to the playlist failed")),
+                        Err(e) => {
+                            log::warn!("adding to playlist {playlist_id}: {e:#}");
+                            Resp::AddFailed { id: playlist_id, video_ids, error: format!("Couldn't add to the playlist: {e}") }
+                        }
                     }
                 }
+                Req::PlaylistsWith(video_id) => {
+                    let ids = ytm::playlists_with(api, &video_id).await.inspect_err(|e| log::warn!("playlists with {video_id}: {e:#}")).ok();
+                    Resp::PlaylistsWith { video_id, ids }
+                }
                 Req::RemoveFromPlaylist { playlist_id, items } => {
-                    ytm::remove_videos(api, &playlist_id, &items).await?;
-                    Resp::PlaylistChanged { id: playlist_id, message: "status-removed-playlist" }
+                    match ytm::remove_videos(api, &playlist_id, &items).await {
+                        Ok(_) => Resp::PlaylistChanged { id: playlist_id, message: "status-removed-playlist" },
+                        Err(e) => {
+                            log::warn!("removing from playlist {playlist_id}: {e:#}");
+                            let video_ids = items.into_iter().map(|(v, _)| v).collect();
+                            Resp::RemoveFailed { id: playlist_id, video_ids, error: format!("Couldn't remove from the playlist: {e}") }
+                        }
+                    }
                 }
                 Req::DeletePlaylist(id) => match ytm::delete_playlist(api, &id).await {
                     Ok(_) => Resp::PlaylistChanged { id, message: "status-playlist-deleted" },

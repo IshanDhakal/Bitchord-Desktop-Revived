@@ -33,7 +33,7 @@ impl Undo {
 }
 
 /// Rows taken out, as YouTube Music is told of them.
-fn items(rows: &[Taken]) -> Vec<(String, String)> {
+pub(super) fn items(rows: &[Taken]) -> Vec<(String, String)> {
     rows.iter().map(|t| (t.track.id.clone(), t.set_id.clone().unwrap_or_default())).collect()
 }
 
@@ -199,6 +199,12 @@ impl App {
             }
             Undo::Removal { id, rows } => {
                 self.toast = None;
+                // Unticked in the Add to playlist dialog, still open: ticked again.
+                if let Some(super::Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
+                    && tracks.first().is_some_and(|x| rows.iter().any(|t| t.track.id == x.id))
+                {
+                    ticks.put_back(&id);
+                }
                 self.lists.put_back(&id, rows);
                 self.after_put_back(&id);
             }
@@ -216,6 +222,21 @@ impl App {
     /// The playlists the sidebar and Library show: the library's, or last launch's.
     fn playlist_cards(&mut self) -> Option<&mut Vec<Card>> {
         self.library.as_mut().map(|l| &mut l.playlists).or(self.sidebar_cache.as_mut())
+    }
+
+    /// Whether the Undo standing is for song `video_id` taken out of playlist `id`.
+    pub(super) fn removal_pending(&self, id: &str, video_id: &str) -> bool {
+        matches!(&self.undo, Some(Undo::Removal { id: p, rows }) if p == id && rows.iter().any(|r| r.track.id == video_id))
+    }
+
+    /// YouTube Music refused a removal from this playlist: what it lists stands.
+    pub(super) fn removal_failed(&mut self, id: &str) {
+        self.lists.edits.removal_failed(id);
+        if let Some(Undo::Removal { id: p, rows }) = &self.undo
+            && p == id
+        {
+            self.lists.edits.remove(id, items(rows).into_iter().map(|(_, s)| s).filter(|s| !s.is_empty()));
+        }
     }
 
     /// Rows came back into `list`: picks (by row number) on its page.

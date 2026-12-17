@@ -327,6 +327,36 @@ impl Api {
         self.call_as(endpoint, body, &account.on_channel(None)).await
     }
 
+    /// POST `body` to youtube.com's `/youtubei/v1/<endpoint>` as the signed-in account, the
+    /// way its web client does: for what only youtube.com answers.
+    pub async fn call_youtube_signed_in(&self, endpoint: &str, mut body: Value) -> anyhow::Result<Value> {
+        const YOUTUBE: &str = "https://www.youtube.com";
+        const VERSION: &str = "2.20251120.01.00";
+        anyhow::ensure!(!self.unavailable.load(Relaxed), Unavailable);
+        self.wait_if_paused().await;
+        self.take_in_replaced();
+        let account = self.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+        body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": VERSION, "hl": "en", "gl": "US" } });
+        let req = crate::proxy::http()
+            .post(format!("{YOUTUBE}/youtubei/v1/{endpoint}?prettyPrint=false"))
+            .header("User-Agent", webmusic::UA)
+            .header("Origin", YOUTUBE)
+            .header("X-Origin", YOUTUBE)
+            .header("Referer", format!("{YOUTUBE}/"))
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", VERSION)
+            .timeout(Duration::from_secs(15));
+        let resp = account.sign(req, YOUTUBE)?.json(&body).send().await?;
+        self.keep(&account, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_owned));
+            anyhow::bail!(ApiError { status: status.as_u16(), msg: msg.unwrap_or_default() });
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
     async fn call_as(&self, endpoint: &str, mut body: Value, account: &Session) -> anyhow::Result<Value> {
         match self.call_once(endpoint, &mut body, Some(account), false).await {
             Err(e) if is_refused(&e) => self.retry_signed_in(endpoint, &mut body, Some(account), e).await,
