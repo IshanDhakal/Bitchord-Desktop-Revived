@@ -964,7 +964,8 @@ impl<S: rodio::Source> rodio::Source for Meter<S> {
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         let ch = self.inner.channels().get() as usize;
         let pad = (ch - self.phase) % ch;
-        let n = pad + if self.pause > 0.0 { self.samples(SEEK_FADE_MS) as usize / ch * ch } else { 0 };
+        // Bit-perfect alters no samples, crossfades included; the alignment prefix stays.
+        let n = pad + if self.pause > 0.0 && !self.status.bit_perfect() { self.samples(SEEK_FADE_MS) as usize / ch * ch } else { 0 };
         let old: Vec<f32> = std::iter::from_fn(|| self.raw()).take(n).collect();
         let done = self.inner.try_seek(pos);
         let from = if done.is_ok() { pad.min(old.len()) } else { old.len() };
@@ -2603,17 +2604,23 @@ fn clear(player: &mut Player, output: &Output) {
 #[allow(clippy::too_many_arguments)]
 fn put_in<S: rodio::Source + Send + 'static>(player: &mut Player, mixer: &Mixer, fading: &mut Vec<Fading>, fade_out: &mut Arc<AtomicU32>, norm: &Arc<AtomicU32>, status: &Arc<AudioStatus>, song_ms: &Arc<AtomicU64>, analysis: &Arc<OnceLock<Option<f32>>>, song: S, heard: bool) {
     let paused = player.is_paused();
-    let fade = heard && !paused;
+    // Bit-perfect alters no samples, crossfades included.
+    let fade = heard && !paused && !status.bit_perfect();
     let fresh = Player::connect_new(mixer);
     fresh.set_volume(player.volume());
     if paused {
         fresh.pause();
     }
     let old_out = std::mem::replace(fade_out, Arc::new(AtomicU32::new(0)));
+    if fade {
+        // Signal the outgoing fade before the incoming one can start (let alone
+        // finish): the incoming completion clears `meter_ramping`, and an outgoing
+        // fade signaled after it would set the flag with no ramp left to clear it.
+        old_out.store(SEEK_FADE_MS, Ordering::Relaxed);
+    }
     fresh.append(Meter::new(song, status.clone(), if fade { SEEK_FADE_MS } else { 0 }, fade_out.clone(), false, analysis.clone()).with_norm(norm.clone()));
     let old = std::mem::replace(player, fresh);
     if fade {
-        old_out.store(SEEK_FADE_MS, Ordering::Relaxed);
         // Its own `norm`: a volume change sets a fading song's from its `shared`, none here,
         // which would turn the playing one's normalization off.
         let norm = Arc::new(AtomicU32::new(norm.load(Ordering::Relaxed)));
@@ -3423,7 +3430,11 @@ fn run(
                 let analysis = shared.as_ref().expect("a current generation has a stream").tempo.clone();
                 let old_song_ms = std::mem::replace(&mut song_ms, Arc::new(AtomicU64::new(0)));
                 // What went out from the old spot while the decoder was being built.
-                let heard = output.pulled();
+                // A seek the decoder didn't seek for (to the start, built over the
+                // cached first block) doesn't crossfade from it: the old reader could
+                // still be waiting on an undownloaded block at the abandoned spot, and
+                // a fading player in the same mixer pull would stall the new spot on it.
+                let heard = output.pulled() && s;
                 let track = shared.as_ref().map_or_else(
                     || TrackSpec {
                         rate: rodio::Source::sample_rate(&decoder).get(),
@@ -5452,6 +5463,34 @@ mod tests {
         assert!(largest_step(&out) < 0.03, "{}", largest_step(&out));
         // The old spot has faded out and is done.
         assert!(fading.iter().all(|f| f.player.empty()));
+    }
+
+    #[test]
+    fn bit_perfect_seeks_alter_no_samples() {
+        let status = Arc::new(AudioStatus::default());
+        status.active_bit_perfect.store(true, Ordering::Relaxed);
+        let mut m = Meter::new(sine(), status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default());
+        let _: Vec<f32> = m.by_ref().take(48_000).collect();
+        rodio::Source::try_seek(&mut m, Duration::from_millis(213)).unwrap();
+        let out: Vec<f32> = m.by_ref().take(4_800).collect();
+        // The new spot's samples exactly: no old-spot tail blended in.
+        for (i, s) in out.iter().enumerate() {
+            let frame = 10_224 + i / 2;
+            let want = (frame as f32 * 173.3 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
+            assert!((s - want).abs() < 1e-5, "sample {i}: {s} != {want}");
+        }
+        // And a replacement decoder overlaps nothing.
+        use std::num::NonZero;
+        let (mixer, _source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
+        let norm = Arc::new(AtomicU32::new(1f32.to_bits()));
+        let mut fade_out = Arc::new(AtomicU32::new(0));
+        let mut fading = Vec::new();
+        let mut player = Player::connect_new(&mixer);
+        player.append(Meter::new(sine(), status.clone(), 0, fade_out.clone(), false, Default::default()).with_norm(norm.clone()));
+        player.play();
+        let song_ms = Arc::new(AtomicU64::new(0));
+        put_in(&mut player, &mixer, &mut fading, &mut fade_out, &norm, &status, &song_ms, &Default::default(), sine(), true);
+        assert!(fading.is_empty());
     }
 
     #[test]

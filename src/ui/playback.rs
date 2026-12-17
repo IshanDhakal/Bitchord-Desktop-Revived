@@ -1211,6 +1211,14 @@ impl App {
     }
 
     pub(super) fn toggle(&mut self) {
+        let playing = self.playing();
+        self.toggle_from(playing);
+    }
+
+    /// `toggle` against an assumed playing state: a pass that settles two toggles
+    /// before the audio thread moves reads the same state twice, and unstaged
+    /// relative toggles need the first one's intent accounted for.
+    pub(super) fn toggle_from(&mut self, playing: bool) {
         // While steering, play and pause are the phone's.
         if self.steered().is_some() {
             self.connect.link.remote_command(serde_json::json!({ "action": "toggle" }));
@@ -1220,7 +1228,7 @@ impl App {
             return;
         }
         if self.jam.active() {
-            if self.jam.locked() && !self.playing() {
+            if self.jam.locked() && !playing {
                 super::jam::rejoin(self);
                 return;
             }
@@ -1228,7 +1236,7 @@ impl App {
             // sync from walking us straight back to the room's still-unmoved state while
             // our own ask is on its way. In a room only the host drives, a play stays the
             // room's alone, and a pause is ours.
-            self.jam.intent = Some(!self.playing());
+            self.jam.intent = Some(!playing);
         }
         if let Some(at) = self.resume_at {
             // Last session's song, already counted when it started then (unless it was
@@ -1237,7 +1245,6 @@ impl App {
             self.start_current(at, report, false, true);
             return;
         }
-        let playing = self.playing();
         if !playing && self.sleep_blocked_generation == Some(self.generation) {
             self.sleep_blocked_generation = None;
         }

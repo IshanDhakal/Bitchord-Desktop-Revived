@@ -468,6 +468,19 @@ impl App {
     /// the shell can accept it and then never display it (taskbar replacements, a
     /// busy tray cache); and if the icon can't be had at all, a close just quits
     /// instead of hiding.
+    /// Settle one expired single tray click: toggle playback (accounting for any
+    /// toggle this same pass already sent, which the audio thread hasn't applied
+    /// yet) or, with nothing queued, bring the window back.
+    fn tray_single_click(&mut self, ctx: &egui::Context, frame: &eframe::Frame, assumed: &mut Option<bool>) {
+        if self.queue.index.is_some() {
+            let playing = assumed.unwrap_or_else(|| self.playing());
+            self.toggle_from(playing);
+            *assumed = Some(!playing);
+        } else {
+            self.bring_back(ctx, is_wayland(frame));
+        }
+    }
+
     pub(super) fn tray_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         // Shells mid-refresh have been seen to drop a single show request: keep
         // re-asserting it for a few frames, focus last, once. (Before the early
@@ -559,6 +572,7 @@ impl App {
             return;
         }
         // The tray's clicks, handled like the keyboard's own transport keys.
+        let mut assumed_playing: Option<bool> = None;
         for cmd in crate::tray::take() {
             match cmd {
                 crate::tray::Cmd::Click(_) if !self.tray_click_plays => {
@@ -577,17 +591,17 @@ impl App {
                         }
                         // The pending click expired at its own stamp: settle it as
                         // the single click it was before this one becomes pending.
-                        if self.queue.index.is_some() {
-                            self.toggle();
-                        } else {
-                            self.bring_back(ctx, is_wayland(frame));
-                        }
+                        self.tray_single_click(ctx, frame, &mut assumed_playing);
                     }
                     self.tray_click = Some(at);
                     ctx.request_repaint_after(interval.saturating_sub(at.elapsed()));
                 }
                 crate::tray::Cmd::Show => self.bring_back(ctx, is_wayland(frame)),
-                crate::tray::Cmd::PlayPause => self.toggle(),
+                crate::tray::Cmd::PlayPause => {
+                    let playing = assumed_playing.unwrap_or_else(|| self.playing());
+                    self.toggle_from(playing);
+                    assumed_playing = Some(!playing);
+                }
                 crate::tray::Cmd::Next => self.next(),
                 crate::tray::Cmd::Prev => self.prev(),
                 crate::tray::Cmd::Recognize => super::recognize::toggle(self),
@@ -603,12 +617,16 @@ impl App {
                 }
             }
         }
-        if self.tray_click.is_some_and(|at| at.elapsed() >= crate::tray::double_click_time()) {
-            self.tray_click = None;
-            if self.queue.index.is_some() {
-                self.toggle();
+        if let Some(at) = self.tray_click {
+            let interval = crate::tray::double_click_time();
+            if at.elapsed() >= interval {
+                self.tray_click = None;
+                self.tray_single_click(ctx, frame, &mut assumed_playing);
             } else {
-                self.bring_back(ctx, is_wayland(frame));
+                // An immediate repaint (the tray's own wake) can suppress an earlier
+                // one-shot request, so every pass with a click pending re-arms the
+                // remaining interval from the click's own stamp.
+                ctx.request_repaint_after(interval.saturating_sub(at.elapsed()));
             }
         }
     }
