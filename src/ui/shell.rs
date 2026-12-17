@@ -1568,12 +1568,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         glyphs::draw(ui, r.rect.center(), 18.0, if lyrics_on { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if lyrics_on { accent } else { ink(h) });
         if r.clicked() {
-            if lyrics_on {
-                app.np_open = false;
-            } else {
-                app.np_tab = NpTab::Lyrics;
-                app.actions.push(Action::OpenNowPlaying(true));
-            }
+            app.toggle_lyrics();
         }
         // In now playing the queue is its Up next panel; elsewhere, the side panel.
         let r = rbtn(ui, 2, "queue", tr!("ui-up-next"));

@@ -634,16 +634,17 @@ impl App {
         }
     }
 
-    /// Now playing with its lyrics, or back out of it (L): with the panel already up
-    /// it folds back to the artwork instead of reopening it.
+    /// Now playing on its lyrics, or, on them already, on its art (L and the lyrics button).
+    /// It stays open, as for Q, so full screen stays too.
     pub(super) fn toggle_lyrics(&mut self) {
-        if self.current().is_some() {
-            if self.np_open && self.np_tab == NpTab::Lyrics {
-                self.np_tab = NpTab::Art;
-            } else {
-                self.np_open = true;
-                self.np_tab = NpTab::Lyrics;
-            }
+        if self.current().is_none() {
+            return;
+        }
+        // Not on for a song without lyrics: now playing shows its artwork instead.
+        if self.np_open && self.np_tab == NpTab::Lyrics && !self.no_lyrics() {
+            self.np_tab = NpTab::Art;
+        } else {
+            (self.np_open, self.np_tab) = (true, NpTab::Lyrics);
         }
     }
 
