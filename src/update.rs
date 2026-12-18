@@ -4,7 +4,7 @@
 //! it only when the user selects "Restart to update". Ordinary quit and restart
 //! leave it pending. Dev builds never update themselves.
 //!
-//! Linux .deb and Arch packages link to the new package, and Flatpak updates
+//! Linux .deb, .rpm and Arch packages link to the new package, and Flatpak updates
 //! through Flatpak. AppImages link to the new image for manual replacement,
 //! or to the release page if it was published without an image for this system.
 //!
@@ -37,6 +37,13 @@ pub const RELEASES: &str = "https://github.com/LoserDenji/Bitchord-Desktop-Reviv
 /// Release notes by version: `None` while fetching or when there are none.
 type Notes = Arc<Mutex<std::collections::HashMap<String, Option<String>>>>;
 
+/// A package asset a release does not have yet: the release page is linked instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingAsset {
+    AppImage,
+    Rpm,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Idle,
@@ -45,7 +52,7 @@ pub enum State {
     /// A newer version is out, for a copy that can't install it itself (the .deb, the
     /// Arch package, a Flatpak, or an AppImage that needs manual updating). The
     /// URL points to the package or, if unavailable, to the release page.
-    Available { version: String, url: String, appimage_missing: bool },
+    Available { version: String, url: String, missing: Option<MissingAsset> },
     Downloading { version: String, percent: u8 },
     /// `installer` is the setup exe, or for the portable build the new bitchord.exe.
     Ready { version: String, installer: PathBuf },
@@ -114,6 +121,13 @@ pub fn pacman() -> bool {
     *PACMAN.get_or_init(|| cfg!(target_os = "linux") && std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("pacman.txt").exists())).unwrap_or(false))
 }
 
+/// Whether this copy was installed from the .rpm, which marks it with `rpm.txt` beside
+/// the binary. Dnf or zypper owns it, so like the .deb it never replaces itself.
+pub fn rpm() -> bool {
+    static RPM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RPM.get_or_init(|| cfg!(target_os = "linux") && std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("rpm.txt").exists())).unwrap_or(false))
+}
+
 /// Whether this copy runs from the AppImage, which marks it with `appimage.txt` beside
 /// the binary inside it.
 pub fn appimage() -> bool {
@@ -138,7 +152,7 @@ fn in_flatpak(info: &Path, pretend: bool) -> bool {
 /// Whether a package manager owns this copy (the .deb, the Arch package or a Flatpak),
 /// or it's an AppImage: it only says a new version is out.
 pub fn packaged() -> bool {
-    flatpak() || deb() || pacman() || appimage()
+    flatpak() || deb() || pacman() || rpm() || appimage()
 }
 
 /// What to do with the new version, for a copy a package manager owns. A Flatpak
@@ -148,6 +162,8 @@ pub fn package_step() -> &'static str {
         "This copy updates through Flatpak: run flatpak update, or check your software store."
     } else if pacman() {
         "Download the new package and install it over this one with sudo pacman -U."
+    } else if rpm() {
+        tr!("window-package-rpm")
     } else if appimage() {
         tr!("window-package-appimage")
     } else {
@@ -175,19 +191,29 @@ fn pacman_package(version: &str, arch: &str) -> String {
     format!("bitchord-{}-1-{arch}.pkg.tar.zst", version.replace('-', "."))
 }
 
+/// The .rpm's file, as linux/rpm.sh names it: a nightly (`2.0.4-nightly.20261216`) as
+/// `2.0.4.nightly.20261216`, as the Arch package's. Inside, its version is
+/// `2.0.4~nightly.20261216`, which rpm puts before 2.0.4.
+fn rpm_package(version: &str, arch: &str) -> String {
+    format!("bitchord-{}-1.{arch}.rpm", version.replace('-', "."))
+}
+
 /// The release asset this copy updates from. The release workflow names them all
 /// after the app: on Windows a setup exe and a portable zip (x64, plus `-arm64` builds
 /// cross-compiled on the x64 runner), on macOS a per-architecture dmg and portable
 /// zip, and on Linux an installer tarball (installed by `install.sh`), a `-portable-`
-/// one, a .deb and an Arch package; a copy a package manager owns instead points at
+/// one, a .deb, an .rpm and an Arch package; a copy a package manager owns instead points at
 /// the new package, which installs over it. A release without this asset yet reads as
-/// up to date except for supported AppImages, whose release can be published
-/// even when their build failed.
+/// up to date except for supported AppImages and RPM packages, whose release can be
+/// published even when their build failed.
 fn asset_name(version: &str) -> String {
     let portable = portable_dir().is_some();
     let arch = std::env::consts::ARCH;
     if cfg!(target_os = "linux") && pacman() {
         return pacman_package(version, arch);
+    }
+    if cfg!(target_os = "linux") && rpm() {
+        return rpm_package(version, arch);
     }
     if cfg!(target_os = "linux") && appimage() {
         return format!("bitchord-{version}-linux-{arch}.AppImage");
@@ -223,17 +249,23 @@ enum ReleaseAsset<'a> {
 fn release_asset<'a>(release: &'a serde_json::Value, tag: &str, version: &str, want: &str, supported_image: bool, notify_only: bool) -> anyhow::Result<ReleaseAsset<'a>> {
     let Some(asset) = release["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == want)) else {
         log::info!("update: release {tag} has no {want} yet");
-        let state = if supported_image {
-            State::Available { version: version.to_owned(), url: release_page(tag), appimage_missing: true }
+        let missing = if supported_image {
+            Some(MissingAsset::AppImage)
+        } else if notify_only && want.ends_with(".rpm") {
+            Some(MissingAsset::Rpm)
         } else {
-            State::UpToDate
+            None
+        };
+        let state = match missing {
+            Some(missing) => State::Available { version: version.to_owned(), url: release_page(tag), missing: Some(missing) },
+            None => State::UpToDate,
         };
         return Ok(ReleaseAsset::Notice(state));
     };
     let url = asset["browser_download_url"].as_str().ok_or_else(|| anyhow::anyhow!("asset has no URL"))?;
     if supported_image || notify_only {
         log::info!("update: {version} is out");
-        return Ok(ReleaseAsset::Notice(State::Available { version: version.to_owned(), url: url.to_owned(), appimage_missing: false }));
+        return Ok(ReleaseAsset::Notice(State::Available { version: version.to_owned(), url: url.to_owned(), missing: None }));
     }
     Ok(ReleaseAsset::Download { asset, url })
 }
@@ -429,12 +461,13 @@ impl Updater {
         // for every architecture it may run on): the link is to the release's page.
         if flatpak() {
             log::info!("update: {version} is out");
-            return Ok(State::Available { url: release_page(tag), version, appimage_missing: false });
+            return Ok(State::Available { url: release_page(tag), version, missing: None });
         }
         let portable = portable_dir().is_some();
         let want = asset_name(&version);
         let is_image = appimage() && !pacman();
-        let notify_only = deb() || pacman() || is_image;
+        // The .rpm never replaces itself either: only the package notice, like the .deb.
+        let notify_only = deb() || pacman() || rpm() || is_image;
         let supported_image = is_image && cfg!(target_arch = "x86_64");
         let (asset, url) = match release_asset(&release, tag, &version, &want, supported_image, notify_only)? {
             ReleaseAsset::Notice(state) => return Ok(state),
@@ -812,11 +845,11 @@ fn client() -> anyhow::Result<reqwest::Client> {
 
 #[cfg(test)]
 mod tests {
-    use super::{asset_sha256, deb_version, file_sha256, in_flatpak, newer, pacman_package};
+    use super::{asset_sha256, deb_version, file_sha256, in_flatpak, newer, pacman_package, rpm_package};
 
     #[test]
     fn appimage_release_without_asset_notifies_both_modes_and_recovers() {
-        use super::{RELEASES, ReleaseAsset, State, release_asset};
+        use super::{MissingAsset, RELEASES, ReleaseAsset, State, release_asset};
         use serde_json::json;
 
         let tag = "v3.0.0";
@@ -830,12 +863,35 @@ mod tests {
                 release_asset(&missing, tag, version, asset, true, notify_only).unwrap()
             else { panic!("expected a notice") };
             assert_eq!(state, State::Available {
-                version: version.into(), url: format!("{RELEASES}/tag/{tag}"), appimage_missing: true,
+                version: version.into(), url: format!("{RELEASES}/tag/{tag}"), missing: Some(MissingAsset::AppImage),
             });
             match release_asset(&uploaded, tag, version, asset, true, notify_only).unwrap() {
-                ReleaseAsset::Notice(State::Available { url: link, appimage_missing: false, .. }) => assert_eq!(link, url),
+                ReleaseAsset::Notice(State::Available { url: link, missing: None, .. }) => assert_eq!(link, url),
                 _ => panic!("expected the newly uploaded asset"),
             }
+        }
+    }
+
+    #[test]
+    fn rpm_release_without_asset_notifies_with_the_release_page_and_recovers() {
+        use super::{MissingAsset, RELEASES, ReleaseAsset, State, release_asset};
+        use serde_json::json;
+
+        let tag = "v3.0.0";
+        let version = "3.0.0";
+        let asset = "bitchord-3.0.0-1.x86_64.rpm";
+        let missing = json!({"assets": [{"name": "other-package"}]});
+        let url = format!("{RELEASES}/download/{tag}/{asset}");
+        let uploaded = json!({"assets": [{"name": asset, "browser_download_url": url}]});
+        let ReleaseAsset::Notice(state) = release_asset(&missing, tag, version, asset, false, true).unwrap() else {
+            panic!("expected a notice");
+        };
+        assert_eq!(state, State::Available {
+            version: version.into(), url: format!("{RELEASES}/tag/{tag}"), missing: Some(MissingAsset::Rpm),
+        });
+        match release_asset(&uploaded, tag, version, asset, false, true).unwrap() {
+            ReleaseAsset::Notice(State::Available { url: link, missing: None, .. }) => assert_eq!(link, url),
+            _ => panic!("expected the uploaded RPM"),
         }
     }
 
@@ -948,6 +1004,9 @@ mod tests {
         assert_eq!(pacman_package("2.0.2", "x86_64"), "bitchord-2.0.2-1-x86_64.pkg.tar.zst");
         assert_eq!(pacman_package("2.0.3-nightly.20261203", "x86_64"), "bitchord-2.0.3.nightly.20261203-1-x86_64.pkg.tar.zst");
         assert_eq!(pacman_package("2.0.3-nightly.20261203.2", "x86_64"), "bitchord-2.0.3.nightly.20261203.2-1-x86_64.pkg.tar.zst");
+        assert_eq!(rpm_package("2.0.4", "x86_64"), "bitchord-2.0.4-1.x86_64.rpm");
+        assert_eq!(rpm_package("2.0.4-nightly.20261216", "x86_64"), "bitchord-2.0.4.nightly.20261216-1.x86_64.rpm");
+        assert_eq!(rpm_package("2.0.4-nightly.20261216.2", "x86_64"), "bitchord-2.0.4.nightly.20261216.2-1.x86_64.rpm");
     }
 
     #[test]

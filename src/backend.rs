@@ -4,6 +4,7 @@
 //! Playback resolution also lives here: resolve stream → start progressive download →
 //! build the decoder on a blocking thread → hand it to the audio engine.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -135,8 +136,10 @@ pub enum Req {
     /// or `comment/perform_comment_action` (like, unlike). `tag` comes back as the
     /// `CommentsPage` token.
     CommentAction { endpoint: String, body: serde_json::Value, tag: String },
-    /// Fetch an album/playlist and play it from the start.
-    PlayCollection { target: Target },
+    /// Fetch an album/playlist and play it from the start. `ask`: its number, given by
+    /// the UI and echoed back in the answer, so a play or queue intent is matched to the
+    /// request it belongs to — a failed one can't leave a stale intent behind.
+    PlayCollection { target: Target, ask: u64 },
     /// `at`: start position (non-zero when resuming last session's song). `report`: tell
     /// YouTube about the play (not when picking up a song already counted). `song_of`:
     /// the track, when it's a music video to play as its song version if one is found.
@@ -162,9 +165,13 @@ pub enum Req {
     CreatePlaylist { title: String, video_ids: Vec<String> },
     /// `cover`: its picture changed too.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
-    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates },
-    /// `(videoId, setVideoId)` entries to take out of the playlist.
-    RemoveFromPlaylist { playlist_id: String, items: Vec<(String, String)> },
+    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates, ask: Option<u64> },
+    /// Which of the account's playlists have the song, for the Add to playlist dialog's ticks.
+    PlaylistsWith(String),
+    /// `(videoId, setVideoId)` entries to take out of the playlist (a song without its
+    /// setVideoId, an empty one, goes wherever it is). `seq`: the removal intent's
+    /// number, echoed back so its answer is matched to it.
+    RemoveFromPlaylist { playlist_id: String, items: Vec<(String, String)>, seq: u64 },
     DeletePlaylist(String),
     /// A playlist's collaboration settings and invite link.
     Collaboration(String),
@@ -227,7 +234,7 @@ impl Req {
             Req::Like { .. } | Req::LikeMany { .. } | Req::Unlike(_) => tr!("ui-like"),
             Req::CreatePlaylist { .. } => tr!("transfer-create-playlist"),
             Req::EditPlaylist { .. } => tr!("dialog-edit-playlist"),
-            Req::AddToPlaylist { .. } => tr!("ui-add-playlist"),
+            Req::AddToPlaylist { .. } | Req::PlaylistsWith(_) => tr!("ui-add-playlist"),
             Req::RemoveFromPlaylist { .. } => tr!("ui-remove-playlist"),
             Req::DeletePlaylist(_) => tr!("dialog-delete-playlist"),
             Req::Collaboration(_) => "Loading collaboration",
@@ -524,8 +531,12 @@ pub enum Resp {
     CommentsPage { token: String, page: Option<serde_json::Value> },
     /// What a pasted link stood for, or why it can't be opened.
     Link { link: Link, to: LinkUse, found: Result<LinkTo, String> },
-    /// What was asked to play (a `Req::PlayCollection`), its name, and its songs.
-    PlayQueue { target: Target, title: String, tracks: Vec<Track> },
+    /// What was asked to play (a `Req::PlayCollection` as `ask`), its name, and its songs.
+    PlayQueue { ask: u64, target: Target, title: String, tracks: Vec<Track> },
+    /// A `Req::PlayCollection` (`ask`) that failed: the intent waiting on it — a play or
+    /// a queue, kept by its ask — is spent, so a later ask for the same collection keeps
+    /// its own answer.
+    PlayAskFailed { ask: u64 },
     Liked { video_id: String, like: bool },
     SongRating { video_id: String, round: u64, rating: Result<Option<ytm::SongRating>, ()> },
     /// A run of likes or unlikes: `done` of `total` tried.
@@ -537,9 +548,18 @@ pub enum Resp {
     /// A subscribe or unsubscribe went through (`ok`), or didn't.
     Subscribed { channel_id: String, on: bool, ok: bool },
     PlaylistCreated { id: String, songs: usize },
-    PlaylistChanged { id: String, message: &'static str },
+    PlaylistChanged { id: String, message: &'static str, seq: Option<u64> },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
     AlreadyInPlaylist { id: String, tracks: Vec<Track> },
+    /// Songs (`video_ids`) weren't added to this playlist. The Add to playlist dialog's
+    /// tick for it comes off. `ask`: the dialog edit that asked, when one did.
+    AddFailed { id: String, video_ids: Vec<String>, error: String, ask: Option<u64> },
+    /// Songs (`video_ids`) weren't taken out of this playlist, though they've left it here
+    /// already. `set_ids`: their entries, whose hiding here is given up. `seq`: the picker
+    /// edit that asked for the removal.
+    RemoveFailed { id: String, video_ids: Vec<String>, set_ids: Vec<String>, error: String, seq: u64 },
+    /// The playlists that have the song (`None`: YouTube Music didn't say).
+    PlaylistsWith { video_id: String, ids: Option<HashSet<String>> },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
     Collaboration(ytm::Collaboration),
@@ -589,6 +609,13 @@ impl Resp {
                 | Resp::LikeProgress { .. }
                 | Resp::LikedMany { .. }
                 | Resp::AlreadyInPlaylist { .. }
+                | Resp::PlaylistsWith { .. }
+                // A playlist edit's answer belongs to the account and channel it ran as.
+                | Resp::PlaylistChanged { .. }
+                // A failed add or removal says where it didn't land: the last
+                // account's playlist, not this one's to unstick a tick for.
+                | Resp::AddFailed { .. }
+                | Resp::RemoveFailed { .. }
                 | Resp::Artist(_)
                 | Resp::Link { .. }
                 | Resp::Subscribed { .. }
@@ -612,6 +639,19 @@ pub const LIKE_GAP: std::time::Duration = std::time::Duration::from_millis(400);
 /// side, one undoes the other (a transfer skips songs as liked that an unlike run then
 /// takes out).
 pub static LIKES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A playlist's edits — an add and a removal for it — go one after another, like
+/// [`LIKES`]: an untick right behind its own add would otherwise land first, and the
+/// song stays in after all. One lock per playlist, so edits of different playlists
+/// don't wait for each other.
+static PLAYLIST_EDITS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The lock of playlist `id`'s edits: made on first use, kept for the session.
+fn playlist_edits(id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut all = PLAYLIST_EDITS.lock().unwrap();
+    all.entry(id.to_owned()).or_default().clone()
+}
 
 /// How long one like or unlike may take. Taken ones answer in about a quarter second;
 /// ones YouTube Music refuses while it limits the account are held 8–9 s before the 403
@@ -1249,6 +1289,12 @@ impl Backend {
             Req::Album { id, load } | Req::Playlist { id, load, .. } => Some((id.clone(), *load)),
             _ => None,
         };
+        // A collection asked to play or queue: a failed ask ends its intent too (a
+        // pending one would answer a later ask for the same collection instead).
+        let collection_ask = match &req {
+            Req::PlayCollection { ask, .. } => Some(*ask),
+            _ => None,
+        };
         // A subscribe always answers as `Resp::Subscribed`, which lets the next one go.
         let subscribe = match &req {
             Req::Subscribe { channel_id, on } => Some((channel_id.clone(), *on)),
@@ -1262,11 +1308,14 @@ impl Backend {
         let this = self.clone();
         let t0 = std::time::Instant::now();
         let epoch = self.api.epoch();
+        // The sign-in and channel asking now, for edits that may wait on a playlist lock:
+        // they must run as this one, not as whatever channel is picked later.
+        let account = self.api.account();
         if scope.as_ref().is_some_and(|s| *s != self.listening_scope()) {
             return;
         }
         let task = self.rt.spawn(async move {
-            let r = this.handle(req).await;
+            let r = this.handle(req, account).await;
             log::debug!("{what}: done in {:?}", t0.elapsed());
             r
         });
@@ -1291,6 +1340,13 @@ impl Backend {
                 && !matches!(resp, Some(Resp::Collection { .. } | Resp::CollectionMore { .. }))
             {
                 let _ = this.tx.send(Resp::ended(id, load));
+            }
+            // A play or queue collection ask that failed (or was dropped) ends its
+            // intent too, so only the ask whose answer came keeps one.
+            if let Some(ask) = collection_ask
+                && !matches!(resp, Some(Resp::PlayQueue { .. }))
+            {
+                let _ = this.tx.send(Resp::PlayAskFailed { ask });
             }
             // Asked as another sign-in or channel than the one now used: it isn't this one's.
             let resp = resp.filter(|r| {
@@ -1336,7 +1392,7 @@ impl Backend {
     async fn follow(&self, link: &Link, to: LinkUse, me: bool) -> anyhow::Result<Option<LinkTo>> {
         let api = &*self.api;
         match link {
-            Link::Song { id, list } => {
+            Link::Song { id, list, .. } => {
                 if let Some(list) = list.as_ref().filter(|_| to == LinkUse::Open) {
                     let target = match crate::link::playlist(list) {
                         Link::Resolve(url) => ytm::resolve(api, &url).await.ok().flatten(),
@@ -1363,12 +1419,13 @@ impl Backend {
     pub fn request_now(&self, req: Req) {
         let what = req.name();
         // In the runtime: a timeout made outside it panics.
-        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req)).await }).is_err() {
+        let account = self.api.account();
+        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req, account)).await }).is_err() {
             log::warn!("{what}: no answer before closing");
         }
     }
 
-    async fn handle(&self, req: Req) -> Option<Resp> {
+    async fn handle(&self, req: Req, account: Option<Arc<webmusic::Session>>) -> Option<Resp> {
         let api = &*self.api;
         // Personalised pages ask as the account when signed in, like music.youtube.com.
         let me = self.is_logged_in();
@@ -1704,9 +1761,9 @@ impl Backend {
                     Resp::Link { link, to, found }
                 }
                 Req::AutoRadio { seed, song_of, taste } => self.radio(seed, song_of, taste, true).await?,
-                Req::PlayCollection { target } => {
+                Req::PlayCollection { target, ask } => {
                     let (title, tracks) = self.tracks_of(&target, me).await?;
-                    Resp::PlayQueue { target, title, tracks }
+                    Resp::PlayQueue { ask, target, title, tracks }
                 }
                 Req::Download { track: t, for_video } => {
                     let (path, _) = self.download(&t, for_video, false).await?;
@@ -1774,26 +1831,55 @@ impl Backend {
                         };
                         if let Err(e) = changed.await {
                             log::warn!("playlist picture failed: {e:#}");
-                            let _ = self.tx.send(Resp::PlaylistChanged { id, message: "status-playlist-updated" });
+                            let _ = self.tx.send(Resp::PlaylistChanged { id, message: "status-playlist-updated", seq: None });
                             return Ok(Some(Resp::Error(format!("Change picture failed: {e}"))));
                         }
                     }
-                    Resp::PlaylistChanged { id, message: "status-playlist-updated" }
+                    Resp::PlaylistChanged { id, message: "status-playlist-updated", seq: None }
                 }
-                Req::AddToPlaylist { playlist_id, tracks, duplicates } => {
+                Req::AddToPlaylist { playlist_id, tracks, duplicates, ask } => {
+                    // One at a time with the removals: this completing first is what keeps
+                    // an untick behind it from landing before it. The request runs as the
+                    // sign-in and channel that asked, not one picked while it waited.
+                    let _edits = playlist_edits(&playlist_id).lock_owned().await;
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
-                    match ytm::add_videos(api, &playlist_id, &video_ids, duplicates).await {
-                        Ok(true) => Resp::PlaylistChanged { id: playlist_id, message: "status-playlist-added" },
+                    let Some(account) = account else {
+                        return Ok(Some(Resp::AddFailed { id: playlist_id, video_ids, error: tr!("status-playlist-add-failed", error = "sign in first".to_owned()), ask }));
+                    };
+                    match ytm::add_videos_as(api, &account, &playlist_id, &video_ids, duplicates).await {
+                        Ok(true) => Resp::PlaylistChanged { id: playlist_id, message: "status-playlist-added", seq: None },
                         Ok(false) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
-                        Err(e) => return Err(e.context("Adding to the playlist failed")),
+                        Err(e) => {
+                            log::warn!("adding to playlist {playlist_id}: {e:#}");
+                            Resp::AddFailed { id: playlist_id, video_ids, error: tr!("status-playlist-add-failed", error = e.to_string()), ask }
+                        }
                     }
                 }
-                Req::RemoveFromPlaylist { playlist_id, items } => {
-                    ytm::remove_videos(api, &playlist_id, &items).await?;
-                    Resp::PlaylistChanged { id: playlist_id, message: "status-removed-playlist" }
+                Req::PlaylistsWith(video_id) => {
+                    let ids = ytm::playlists_with(api, &video_id).await.inspect_err(|e| log::warn!("playlists with {video_id}: {e:#}")).ok();
+                    Resp::PlaylistsWith { video_id, ids }
+                }
+                Req::RemoveFromPlaylist { playlist_id, items, seq } => {
+                    // One at a time with the adds: behind one, this waits for it to land.
+                    // The request runs as the sign-in and channel that asked.
+                    let _edits = playlist_edits(&playlist_id).lock_owned().await;
+                    let video_ids = items.iter().map(|(v, _)| v.clone()).collect();
+                    // The entries, for only their hiding to be given up: a song taken
+                    // out by the song has no row to hide.
+                    let set_ids = items.iter().map(|(_, s)| s.clone()).filter(|s| !s.is_empty()).collect();
+                    let Some(account) = account else {
+                        return Ok(Some(Resp::RemoveFailed { id: playlist_id, video_ids, set_ids, error: tr!("status-playlist-remove-failed", error = "sign in first".to_owned()), seq }));
+                    };
+                    match ytm::remove_videos_as(api, &account, &playlist_id, &items).await {
+                        Ok(_) => Resp::PlaylistChanged { id: playlist_id, message: "status-removed-playlist", seq: Some(seq) },
+                        Err(e) => {
+                            log::warn!("removing from playlist {playlist_id}: {e:#}");
+                            Resp::RemoveFailed { id: playlist_id, video_ids, set_ids, error: tr!("status-playlist-remove-failed", error = e.to_string()), seq }
+                        }
+                    }
                 }
                 Req::DeletePlaylist(id) => match ytm::delete_playlist(api, &id).await {
-                    Ok(_) => Resp::PlaylistChanged { id, message: "status-playlist-deleted" },
+                    Ok(_) => Resp::PlaylistChanged { id, message: "status-playlist-deleted", seq: None },
                     Err(e) => {
                         log::warn!("deleting playlist {id}: {e:#}");
                         Resp::DeleteFailed { error: format!("Couldn't delete the playlist: {e}") }
@@ -1806,14 +1892,14 @@ impl Backend {
                 }
                 Req::SaveCollection { id, save } => {
                     ytm::save_collection(api, &id, save).await?;
-                    Resp::PlaylistChanged { id, message: if save { "status-library-saved" } else { "status-library-removed" } }
+                    Resp::PlaylistChanged { id, message: if save { "status-library-saved" } else { "status-library-removed" }, seq: None }
                 }
                 // A failure is answered too, so the Sort button comes back.
                 Req::SortPlaylist { id, actions } => match ytm::sort_playlist(api, &id, actions).await {
-                    Ok(()) => Resp::PlaylistChanged { id, message: "status-playlist-sorted" },
+                    Ok(()) => Resp::PlaylistChanged { id, message: "status-playlist-sorted", seq: None },
                     Err(e) => {
                         log::warn!("sort playlist failed: {e:#}");
-                        Resp::PlaylistChanged { id, message: "status-playlist-sort-failed" }
+                        Resp::PlaylistChanged { id, message: "status-playlist-sort-failed", seq: None }
                     }
                 },
                 Req::MusicVideo(song) => Resp::MusicVideo { video: self.music_video(&song).await?, song: song.id },

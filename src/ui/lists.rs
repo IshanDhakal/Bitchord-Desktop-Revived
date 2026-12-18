@@ -30,6 +30,20 @@ pub struct Taken {
     below: Option<String>,
 }
 
+impl Taken {
+    /// A song taken out of a list that isn't kept here, by the song: put back, it goes last.
+    pub fn song(track: Track) -> Self {
+        Taken { at: usize::MAX, track, set_id: None, below: None }
+    }
+
+    /// A row's own snapshot (from somewhere in a kept list), not the by-the-song
+    /// fallback: the fallback stands for the song, a row for one row of it — a
+    /// duplicate without an entry is a row of its own, not the song again.
+    fn is_row(&self) -> bool {
+        self.at != usize::MAX
+    }
+}
+
 /// Rows `rows` (sorted) of `c`, about to be taken out.
 pub fn taken(c: &Collection, rows: &[usize]) -> Vec<Taken> {
     rows.iter()
@@ -262,10 +276,42 @@ impl Lists {
             }
         }
         let Some(c) = self.collection_mut(list) else { return };
+        // How many rows of each song the undo brings back (entries and none both): a
+        // row without its entry can't be told from a load's copy of the same row, so
+        // the count is what says the song is fully back.
+        let mut back: HashMap<String, usize> = HashMap::new();
+        for t in &rows {
+            *back.entry(t.track.id.clone()).or_default() += 1;
+        }
+        // Entries first: an entry-backed row comes back by its entry, then the
+        // entry-less copies fill only the count still missing. A load can list an
+        // entry-less row while its entry-backed twin is still hidden; without this
+        // order that row would be added again, then the entry restored later, giving
+        // three copies of a song taken out twice.
+        let mut rows = rows;
+        rows.sort_by_key(|t| match (t.is_row(), t.set_id.is_some()) {
+            (true, true) => 0,
+            (true, false) => 1,
+            _ => 2,
+        });
         for t in rows {
-            // Already back, from a load since.
-            let same = |(x, s): (&Track, &Option<String>)| if t.set_id.is_some() { *s == t.set_id } else { x.id == t.track.id };
-            if c.tracks.iter().zip(&c.set_ids).any(same) {
+            if t.is_row() {
+                if t.set_id.is_some() {
+                    // Already back, from a load since: by its entry.
+                    if c.tracks.iter().zip(&c.set_ids).any(|(_, s)| *s == t.set_id) {
+                        continue;
+                    }
+                } else {
+                    // A row without its entry is back once as many rows of its song are
+                    // in as were taken out — so a song listed twice comes back twice,
+                    // and once a load has listed it twice again, neither again.
+                    let want = back.get(&t.track.id).copied().unwrap_or(0);
+                    if c.tracks.iter().filter(|x| x.id == t.track.id).count() >= want {
+                        continue;
+                    }
+                }
+            } else if c.tracks.iter().any(|x| x.id == t.track.id) {
+                // The song-only fallback is back when the song is.
                 continue;
             }
             let i = t.below.as_ref().and_then(|b| c.set_ids.iter().position(|s| s.as_ref() == Some(b))).map_or(t.at, |i| i + 1).min(c.tracks.len());
@@ -389,9 +435,22 @@ impl RecentEdits {
         }
     }
 
+    /// YouTube Music refused to take these entries (`setVideoId`s) out of this playlist:
+    /// what it lists of them stands. Other removals asked of it — pending or taken —
+    /// keep their hiding here.
+    pub fn removal_failed(&mut self, playlist: &str, set_ids: &[String]) {
+        if let Some((set, _)) = self.removals.get_mut(playlist) {
+            set.retain(|s| !set_ids.contains(s));
+            if set.is_empty() {
+                self.removals.remove(playlist);
+            }
+        }
+    }
+
     pub fn remove(&mut self, playlist: &str, set_ids: impl IntoIterator<Item = String>) {
         let (set, age) = self.removals.entry(playlist.to_owned()).or_insert_with(|| (HashSet::new(), EditAge::new()));
-        set.extend(set_ids);
+        // A song taken out by the song (no setVideoId) has no row to hide.
+        set.extend(set_ids.into_iter().filter(|s| !s.is_empty()));
         *age = EditAge::new();
     }
 
@@ -596,6 +655,111 @@ mod tests {
         lists.collection_mut("PL1").unwrap().set_ids.insert(0, Some("set-a".into()));
         lists.put_back("PL1", gone);
         assert_eq!(songs(&lists, "PL1"), ["a", "b"]);
+    }
+
+    #[test]
+    fn duplicate_rows_without_entries_each_come_back() {
+        let mut lists = Lists::default();
+        let load = lists.load("PL1", false, false).unwrap().load;
+        let mut c = collection("PL1", &["a", "b", "a"]);
+        // The rows carry no entry ids, as a streaming copy's do even once it's in.
+        c.set_ids = vec![None, Some("set-b".into()), None];
+        lists.arrived(load, c, false, &[]).unwrap();
+        // The way an untick takes the song: every row of it.
+        let c = lists.collection_mut("PL1").unwrap();
+        let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == "a").collect();
+        let gone = taken(c, &rows);
+        c.remove_rows(&rows);
+        lists.edits.remove("PL1", gone.iter().filter_map(|t| t.set_id.clone()));
+        assert_eq!(songs(&lists, "PL1"), ["b"]);
+        lists.put_back("PL1", gone);
+        assert_eq!(songs(&lists, "PL1"), ["a", "b", "a"]);
+        assert_eq!(lists.get("PL1").unwrap().c.count, Some(3));
+    }
+
+    #[test]
+    fn rows_a_load_brought_back_arent_put_back_again() {
+        let mut lists = Lists::default();
+        let load = lists.load("PL1", false, false).unwrap().load;
+        let twice = |ids: &[&str]| {
+            let mut c = collection("PL1", ids);
+            // The twice-listed song's rows have no entries, as a streaming copy's do.
+            c.set_ids = ids.iter().map(|s| (s != &"a").then(|| format!("set-{s}"))).collect();
+            c
+        };
+        lists.arrived(load, twice(&["a", "b", "a"]), false, &[]).unwrap();
+        let c = lists.collection_mut("PL1").unwrap();
+        let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == "a").collect();
+        let gone = taken(c, &rows);
+        c.remove_rows(&rows);
+        lists.edits.remove("PL1", gone.iter().filter_map(|t| t.set_id.clone()));
+        // A load within the Undo's window lists the song's rows again.
+        let load = lists.load("PL1", false, false).unwrap().load;
+        lists.arrived(load, twice(&["a", "b", "a"]), false, &[]).unwrap();
+        lists.put_back("PL1", gone);
+        assert_eq!(songs(&lists, "PL1"), ["a", "b", "a"]);
+        assert_eq!(lists.get("PL1").unwrap().c.count, Some(3));
+    }
+
+    #[test]
+    fn a_row_without_an_entry_back_from_a_load_leaves_the_missing_one() {
+        let mut lists = Lists::default();
+        let load = lists.load("PL1", false, false).unwrap().load;
+        let mut c = collection("PL1", &["a", "b", "a"]);
+        c.set_ids = vec![None, Some("set-b".into()), None];
+        lists.arrived(load, c, false, &[]).unwrap();
+        let c = lists.collection_mut("PL1").unwrap();
+        let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == "a").collect();
+        let gone = taken(c, &rows);
+        c.remove_rows(&rows);
+        // A load within the Undo's window listed only one of the two rows again.
+        let load = lists.load("PL1", false, false).unwrap().load;
+        lists.arrived(load, collection("PL1", &["a", "b"]), false, &[]).unwrap();
+        lists.put_back("PL1", gone);
+        // The song's second row comes back: two again, not three.
+        assert_eq!(songs(&lists, "PL1"), ["a", "a", "b"]);
+        assert_eq!(lists.get("PL1").unwrap().c.count, Some(3));
+    }
+
+    #[test]
+    fn entry_backed_rows_return_before_entryless_duplicates() {
+        let mut lists = Lists::default();
+        let load = lists.load("PL1", false, false).unwrap().load;
+        // Two copies of a: one with its entry, one without.
+        let mut c = collection("PL1", &["a", "a", "b"]);
+        c.set_ids = vec![None, Some("set-a".into()), Some("set-b".into())];
+        lists.arrived(load, c, false, &[]).unwrap();
+        let c = lists.collection_mut("PL1").unwrap();
+        let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == "a").collect();
+        let gone = taken(c, &rows);
+        c.remove_rows(&rows);
+        lists.edits.remove("PL1", gone.iter().filter_map(|t| t.set_id.clone()));
+        // A reload lists the entry-less row while set-a is still hidden.
+        let mut from_server = collection("PL1", &["a", "a", "b"]);
+        from_server.set_ids = vec![None, Some("set-a".into()), Some("set-b".into())];
+        let load = lists.load("PL1", false, false).unwrap().load;
+        lists.arrived(load, from_server, false, &[]).unwrap();
+        assert_eq!(songs(&lists, "PL1"), ["a", "b"]);
+        lists.put_back("PL1", gone);
+        // Two copies again, not three: the entry-backed row is restored and the
+        // entry-less one is not added again.
+        assert_eq!(songs(&lists, "PL1"), ["a", "a", "b"]);
+        assert_eq!(lists.get("PL1").unwrap().c.set_ids.iter().filter(|s| s.as_deref() == Some("set-a")).count(), 1);
+        assert_eq!(lists.get("PL1").unwrap().c.count, Some(3));
+    }
+
+    #[test]
+    fn a_refused_removal_gives_up_only_its_own_hiding() {
+        let mut lists = Lists::default();
+        let load = lists.load("PL1", false, false).unwrap().load;
+        lists.arrived(load, collection("PL1", &["a", "b", "c"]), false, &[]).unwrap();
+        // Two removals asked: b's still out when a's is refused.
+        lists.edits.remove("PL1", ["set-a".to_owned(), "set-b".to_owned()]);
+        lists.edits.removal_failed("PL1", &["set-a".to_owned()]);
+        // A load lists a again, and keeps b hidden.
+        let load = lists.load("PL1", false, false).unwrap().load;
+        lists.arrived(load, collection("PL1", &["a", "b", "c"]), false, &[]).unwrap();
+        assert_eq!(songs(&lists, "PL1"), ["a", "c"]);
     }
 
     #[test]

@@ -14,8 +14,8 @@ pub enum Undo {
     Queue(queue::Saved),
     /// Likes taken away: the effective likes and Liked Music membership can differ.
     Unlike { liked: Vec<String>, members: Vec<String>, was: Unliked, taste: Vec<(usize, Track)>, send: Req },
-    /// Rows taken out of a playlist.
-    Removal { id: String, rows: Vec<Taken> },
+    /// Rows taken out of a playlist. `seq`: the removal intent's number.
+    Removal { id: String, rows: Vec<Taken>, seq: u64 },
     /// A playlist deleted, and its card with its place in the library.
     Delete { id: String, card: Option<(usize, Card)> },
 }
@@ -26,14 +26,14 @@ impl Undo {
         match self {
             Undo::Queue(_) => None,
             Undo::Unlike { send, .. } => Some(send),
-            Undo::Removal { id, rows } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id }),
+            Undo::Removal { id, rows, seq } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id, seq }),
             Undo::Delete { id, .. } => Some(Req::DeletePlaylist(id)),
         }
     }
 }
 
 /// Rows taken out, as YouTube Music is told of them.
-fn items(rows: &[Taken]) -> Vec<(String, String)> {
+pub(super) fn items(rows: &[Taken]) -> Vec<(String, String)> {
     rows.iter().map(|t| (t.track.id.clone(), t.set_id.clone().unwrap_or_default())).collect()
 }
 
@@ -48,7 +48,9 @@ impl App {
     pub(super) fn settle(&mut self) {
         let Some(req) = self.undo.take().and_then(Undo::into_req) else { return };
         // Hidden through loads until YouTube Music lists them gone: it's only told now.
-        if let Req::RemoveFromPlaylist { playlist_id, items } = &req {
+        // The removal intent stays until its answer comes, so the dialog's tick and
+        // membership answer keep honouring the untick while the request is in flight.
+        if let Req::RemoveFromPlaylist { playlist_id, items, .. } = &req {
             self.lists.edits.remove(playlist_id, items.iter().map(|(_, set)| set.clone()));
         }
         self.send_rating_edit(req);
@@ -197,8 +199,16 @@ impl App {
                 }
                 self.after_put_back(LIKED_MUSIC);
             }
-            Undo::Removal { id, rows } => {
+            Undo::Removal { id, rows, seq } => {
                 self.toast = None;
+                self.removal_reverted(&id, &rows, seq);
+                // Unticked in the Add to playlist dialog, still open: ticked again.
+                if let Some(super::Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
+                    && tracks.first().is_some_and(|x| rows.iter().any(|t| t.track.id == x.id))
+                {
+                    ticks.put_back(&id);
+                    ticks.clear_add(&id);
+                }
                 self.lists.put_back(&id, rows);
                 self.after_put_back(&id);
             }
@@ -216,6 +226,83 @@ impl App {
     /// The playlists the sidebar and Library show: the library's, or last launch's.
     fn playlist_cards(&mut self) -> Option<&mut Vec<Card>> {
         self.library.as_mut().map(|l| &mut l.playlists).or(self.sidebar_cache.as_mut())
+    }
+
+    /// Whether the Undo standing is for song `video_id` taken out of playlist `id`.
+    pub(super) fn removal_pending(&self, id: &str, video_id: &str) -> bool {
+        matches!(&self.undo, Some(Undo::Removal { id: p, rows, .. }) if p == id && rows.iter().any(|r| r.track.id == video_id))
+    }
+
+    /// Every playlist whose removal of song `video_id` is pending here — its Undo
+    /// standing or its request in flight: YouTube Music would still say it has the
+    /// song, but here it's on its way out. Returned by id, for the picker's answer.
+    pub(super) fn removal_pending_playlists(&self, video_id: &str) -> std::collections::HashSet<String> {
+        self.removal_intents
+            .iter()
+            .filter(|((_, song), _)| song == video_id)
+            .map(|((playlist, _), _)| playlist.clone())
+            .collect()
+    }
+
+    /// Starts a removal intent for `rows` out of playlist `id`, and returns its number.
+    pub(super) fn start_removal(&mut self, id: &str, rows: &[Taken]) -> u64 {
+        self.playlist_edit_counter += 1;
+        let seq = self.playlist_edit_counter;
+        for row in rows {
+            self.removal_intents.insert((id.to_owned(), row.track.id.clone()), seq);
+        }
+        seq
+    }
+
+    /// The Undo of removal `seq` put its rows back: its intent is gone.
+    pub(super) fn removal_reverted(&mut self, id: &str, rows: &[Taken], seq: u64) {
+        for row in rows {
+            let key = (id.to_owned(), row.track.id.clone());
+            if self.removal_intents.get(&key) == Some(&seq) {
+                self.removal_intents.remove(&key);
+            }
+        }
+    }
+
+    /// A newer add of these songs replaces any removal intent for them.
+    pub(super) fn clear_removal_intents(&mut self, id: &str, video_ids: &[String]) {
+        for video_id in video_ids {
+            self.removal_intents.remove(&(id.to_owned(), video_id.clone()));
+        }
+    }
+
+    /// Whether removal `seq` of song `video_id` is still the latest intent for that
+    /// playlist and song: an older answer can't clear or re-tick a newer one.
+    pub(super) fn removal_owned(&self, id: &str, video_id: &str, seq: u64) -> bool {
+        self.removal_intents.get(&(id.to_owned(), video_id.to_owned())) == Some(&seq)
+    }
+
+    /// YouTube Music refused removal `seq`: only intents still owned by it are gone.
+    pub(super) fn removal_failed_result(&mut self, id: &str, video_ids: &[String], seq: u64) {
+        for video_id in video_ids {
+            let key = (id.to_owned(), video_id.clone());
+            if self.removal_intents.get(&key) == Some(&seq) {
+                self.removal_intents.remove(&key);
+            }
+        }
+    }
+
+    /// YouTube Music took removal `seq`: its intent is done. A newer removal for
+    /// another entry keeps its own.
+    pub(super) fn removal_succeeded(&mut self, id: &str, seq: u64) {
+        self.removal_intents.retain(|(playlist, _), intent| !(*playlist == id && *intent == seq));
+    }
+
+    /// YouTube Music refused to take these entries out of this playlist: what it lists
+    /// stands. The Undo's own ask of them, still to go when it settles, stays hidden
+    /// until its own answer comes.
+    pub(super) fn removal_failed(&mut self, id: &str, set_ids: &[String]) {
+        self.lists.edits.removal_failed(id, set_ids);
+        if let Some(Undo::Removal { id: p, rows, .. }) = &self.undo
+            && p == id
+        {
+            self.lists.edits.remove(id, items(rows).into_iter().map(|(_, s)| s).filter(|s| !s.is_empty()));
+        }
     }
 
     /// Rows came back into `list`: picks (by row number) on its page.

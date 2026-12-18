@@ -3,6 +3,8 @@
 status-waiting-transfer = Waiting for the transfer to finish adding to Liked Music…
 status-playlist-created = Playlist created
 status-playlist-added = Added to playlist
+# { $error } is why YouTube Music refused the add.
+status-playlist-add-failed = Couldn't add to the playlist: { $error }
 status-playlist-updated = Playlist updated
 status-picture-unreadable = Couldn't read that picture. Try a JPEG, PNG or WebP.
 status-playlist-sorted = Playlist sorted
@@ -15,6 +17,8 @@ status-unsubscribe-failed = Couldn't unsubscribe
 status-removed-liked = Removed from liked songs
 status-download-already = Downloaded already
 status-age-restricted = it's age-restricted
+# { $error } is why YouTube Music refused the removal.
+status-playlist-remove-failed = Couldn't remove from the playlist: { $error }
 # { $shown } is { $count } written short: "1.2M".
 status-plays = { $count ->
     [one] { $shown } play

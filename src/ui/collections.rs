@@ -6,11 +6,35 @@ use std::collections::HashSet;
 use crate::backend::{Collection, Req};
 use crate::model::{Card, ShelfKind, Target, Track};
 
-use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start};
+use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start, Taken};
 use super::queue::QueueFill;
 use super::{App, Dialog, shuffle};
 
 impl App {
+    /// A song unticked in the Add to playlist dialog: out of playlist `id` at once, and
+    /// out of YouTube Music's once the Undo is gone, as rows taken out on its page are.
+    /// The playlist not kept here whole, or the song not in what's kept, it goes by the song.
+    pub(super) fn untick(&mut self, id: String, track: &Track) {
+        let whole = !self.receiving(&id);
+        let taken = match self.lists.collection_mut(&id).filter(|_| whole) {
+            Some(c) => {
+                let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == track.id).collect();
+                let taken = super::lists::taken(c, &rows);
+                c.remove_rows(&rows);
+                taken
+            }
+            None => Vec::new(),
+        };
+        let taken = if taken.is_empty() { vec![Taken::song(track.clone())] } else { taken };
+        if self.page_list() == Some(id.as_str()) {
+            self.selection.clear();
+        }
+        // A song taken out by the song (no setVideoId) has no row to hide.
+        self.lists.edits.remove(&id, taken.iter().filter_map(|t| t.set_id.clone().filter(|s| !s.is_empty())));
+        let seq = self.start_removal(&id, &taken);
+        self.toast_undo(tr!("status-removed-playlist"), super::undo::Undo::Removal { id, rows: taken, seq });
+    }
+
     /// YouTube Music added none of `tracks`, as some are in the playlist already: the
     /// listener chooses — add them anyway, skip those, or not.
     pub(super) fn already_in_playlist(&mut self, playlist_id: String, tracks: Vec<Track>) {
@@ -27,15 +51,35 @@ impl App {
             .map(|c| c.title.clone())
             .or_else(|| self.lists.get(&playlist_id).map(|o| o.c.title.clone()))
             .unwrap_or_default();
-        // Another dialog opened meanwhile stays; the answer is a toast instead.
-        match self.dialog {
-            None => self.dialog = Some(Dialog::ConfirmAddDuplicates { playlist_id, playlist_title, tracks, duplicates }),
-            Some(_) => self.toast(if tracks.len() == 1 {
+        // Another dialog opened meanwhile stays, and the mini player shows none: the answer
+        // is a toast instead. The Add to playlist dialog gives way to the question for
+        // several songs, which ones are there being the question; for one, it's ticked,
+        // and that says it's there.
+        match &self.dialog {
+            None if !self.mini.busy() => self.dialog = Some(Dialog::ConfirmAddDuplicates { playlist_id, playlist_title, tracks, duplicates }),
+            Some(Dialog::PickPlaylist { tracks: picked, .. })
+                if picked.len() > 1 && picked.len() == tracks.len() && picked.iter().all(|p| tracks.iter().any(|t| t.id == p.id)) =>
+            {
+                self.dialog = Some(Dialog::ConfirmAddDuplicates { playlist_id, playlist_title, tracks, duplicates });
+            }
+            _ => self.toast(if tracks.len() == 1 {
                 format!("Not added: it's already in “{playlist_title}”")
             } else {
                 "Nothing added: some of these songs are already in the playlist".to_owned()
             }),
         }
+    }
+
+    /// The listener's playlists songs can be added to, pinned ones first, that `query` matches.
+    pub(super) fn playlists_to_add_to(&self, query: &str) -> Vec<Card> {
+        let cards = self.library.as_ref().map_or(&[][..], |l| &l.playlists[..]);
+        pinned_first(&self.pinned, cards, 0..cards.len())
+            .into_iter()
+            .map(|i| &cards[i])
+            .filter(|c| matches!(&c.target, Target::Playlist(id) if id.starts_with("PL")))
+            .filter(|c| query.trim().is_empty() || super::sorts::has_words(&c.title, query))
+            .cloned()
+            .collect()
     }
 
     /// What the queue was started from, while the song playing is one of it: what kind
@@ -180,7 +224,7 @@ impl App {
             self.load_done(&id, done);
         }
         // Its card's play button was pressed before it was here.
-        if let Some((Target::Playlist(p), shuffled)) = &self.play_pending
+        if let Some((Target::Playlist(p), shuffled, _)) = &self.play_pending
             && *p == id
         {
             let shuffled = *shuffled;
@@ -214,7 +258,7 @@ impl App {
             Done::Kept => {}
             Done::Reload(s) => self.start_load(s),
             Done::NotKept => {
-                if matches!(&self.play_pending, Some((Target::Playlist(p), _)) if p == id) {
+                if matches!(&self.play_pending, Some((Target::Playlist(p), ..)) if p == id) {
                     self.play_pending = None;
                 }
                 if self.page_list() == Some(id) {

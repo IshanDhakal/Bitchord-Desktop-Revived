@@ -25,6 +25,7 @@ window-dismiss = Dismiss
 window-all-notes = See all notes
 window-got-it = Got it
 window-package-download = Download the new .deb and open it to install it over this one.
+window-package-rpm = Download the new .rpm and install it over this one, with sudo dnf install on Fedora or sudo zypper install --oldpackage --allow-unsigned-rpm on openSUSE.
 window-package-appimage = Download the new AppImage and use it in place of this one.
 widget-pin-playlist = Pin playlist
 widget-unpin-playlist = Unpin playlist

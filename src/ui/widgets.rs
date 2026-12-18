@@ -8,6 +8,13 @@ use crate::model::{Card, Link, Target, Thumb, Track, pick_thumb, sized};
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
 
+/// The pointer is over `resp` with no other layer on top there. egui's own `contains_pointer`
+/// looks past the edge of a thin target on a higher layer, so whatever's under it would
+/// light up as if pointed at.
+pub fn pointer_on(resp: &Response) -> bool {
+    resp.contains_pointer() && resp.ctx.input(|i| i.pointer.latest_pos()).and_then(|p| resp.ctx.layer_id_at(p)).is_none_or(|l| l == resp.layer_id)
+}
+
 pub fn named(resp: Response, name: &str) -> Response {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     resp
@@ -790,9 +797,9 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
         return;
     }
     let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-    // contains_pointer, not hovered: the play button on top takes the hover, and the
+    // `pointer_on`, not hovered: the play button on top takes the hover, and the
     // card must stay "hovered" while the pointer is on it or the button would vanish.
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.contains_pointer(), 0.22);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), pointer_on(&resp), 0.22);
     let img = Rect::from_min_size(rect.min, Vec2::splat(width));
     let radius = if c.round { width / 2.0 } else { theme::card_radius().min(width / 2.0) };
     paint_cover(ui, img, &c.thumbs, radius, 1.0 + 0.06 * h * theme::hover_k());
@@ -855,7 +862,7 @@ pub fn video_card(ui: &mut Ui, c: &Card, width: f32, acts: &mut Vec<Action>) {
         return;
     }
     let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.contains_pointer(), 0.22);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), pointer_on(&resp), 0.22);
     let radius = theme::card_radius().min(width / 2.0);
     paint_cover(ui, rect, &c.thumbs, radius, 1.0 + 0.04 * h * theme::hover_k());
     // dark at the top where the words sit, clear by the middle so the frame itself shows
@@ -1005,6 +1012,14 @@ pub(crate) fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option
             }
             if menu_action(ui, Some(icon::SHUFFLE), tr!("ui-shuffle-play")) {
                 acts.push(Action::PlayCollection(t.clone(), true));
+            }
+            if matches!(t, Target::Album(_) | Target::Playlist(_)) {
+                if menu_action(ui, Some(icon::SKIP_FORWARD), tr!("player-play-next")) {
+                    acts.push(Action::QueueCollection(t.clone(), true));
+                }
+                if menu_action(ui, Some(icon::LIST_MUSIC), tr!("ui-add-queue")) {
+                    acts.push(Action::QueueCollection(t.clone(), false));
+                }
             }
             if menu_action(ui, None, tr!("settings-open")) {
                 acts.push(Action::Open(t.clone()));
@@ -1426,7 +1441,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let hit_rect = Rect::from_min_max(pos2(hit_left, rect.top()), pos2(rect.right() - 42.0, rect.bottom()));
     let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &song_name(&t.title, t.explicit)).on_hover_cursor(egui::CursorIcon::PointingHand);
     // Not while something's being dragged over it: only the drop place should show.
-    let h = theme::anim_bool(ui.ctx(), base.id.with("h"), base.contains_pointer() && ui.ctx().dragged_id().is_none(), 0.15);
+    let h = theme::anim_bool(ui.ctx(), base.id.with("h"), pointer_on(&base) && ui.ctx().dragged_id().is_none(), 0.15);
     if h > 0.0 || o.current {
         let a = if o.current { 0.07 + 0.05 * h } else { 0.07 * h };
         ui.painter().rect_filled(rect, 8.0, theme::glass(a));
@@ -1483,7 +1498,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let right = rect.right() - 51.0;
     let dur_w = 52.0;
     // A star for the song's rating, when the list shows them.
-    let (rating, show_rating) = super::ratings::row(ui, t, o.liked, base.contains_pointer() && ui.ctx().dragged_id().is_none() && !o.pick && o.selected.is_none());
+    let (rating, show_rating) = super::ratings::row(ui, t, o.liked, pointer_on(&base) && ui.ctx().dragged_id().is_none() && !o.pick && o.selected.is_none());
     let rating_w = if show_rating { 28.0 } else { 0.0 };
     let avail = right - dur_w - rating_w - x;
     let wide = avail > 520.0;
@@ -1567,7 +1582,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         }
     }
     if let Some(d) = t.duration
-        && !(o.hide_duration_hover && base.contains_pointer())
+        && !(o.hide_duration_hover && pointer_on(&base))
     {
         ui.painter().text(pos2(right, cy), Align2::RIGHT_CENTER, super::fmt_time(d), theme::regular(13.0), theme::text_dim());
     }
@@ -2407,5 +2422,49 @@ mod shelf_touch_tests {
             p.idle(90);
         }
         assert_eq!(p.arrows, (false, true));
+    }
+}
+
+#[cfg(test)]
+mod pointer_on_tests {
+    use egui::{Area, CentralPanel, Event, Order, Pos2, RawInput, Rect, Sense, pos2, vec2};
+
+    /// A card on the page, and a thin target on a layer above along its bottom edge, as a
+    /// bar's strip over the page, at the bottom of the window: (egui's contains_pointer,
+    /// `pointer_on`) for the card, and the target's layer's rect.
+    fn card_with_pointer_at(y: f32) -> (bool, bool, Rect) {
+        let ctx = egui::Context::default();
+        let card = Rect::from_min_max(pos2(0.0, 400.0), pos2(200.0, 540.0));
+        let strip = Rect::from_min_max(pos2(0.0, 534.0), pos2(800.0, 540.0));
+        let (mut seen, mut layer) = ((false, false), Rect::NOTHING);
+        for i in 0..5 {
+            // Moving a little every frame: egui forgets a pointer that sends nothing.
+            let events = if i == 0 { vec![] } else { vec![Event::PointerMoved(pos2(100.0 + i as f32 * 0.1, y))] };
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 560.0))), time: Some(f64::from(i) / 10.0), predicted_dt: 1.0 / 60.0, events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    let resp = ui.interact(card, egui::Id::unique("card"), Sense::click());
+                    seen = (resp.contains_pointer(), super::pointer_on(&resp));
+                });
+                layer = Area::new(egui::Id::unique("strip")).order(Order::Middle).constrain(false).fixed_pos(strip.min).show(ui.ctx(), |ui| ui.allocate_rect(strip, Sense::click_and_drag())).response.rect;
+            });
+            out.textures_delta.clear();
+        }
+        (seen.0, seen.1, layer)
+    }
+
+    #[test]
+    fn a_card_under_a_thin_target_on_top_isnt_pointed_at() {
+        // egui alone counts the card as pointed at through the strip.
+        assert_eq!(card_with_pointer_at(537.0), (true, false, Rect::from_min_max(pos2(0.0, 534.0), pos2(800.0, 540.0))));
+    }
+
+    #[test]
+    fn a_card_with_nothing_on_top_is_pointed_at() {
+        // Just above the strip too: its area covers only the strip, not as far up as egui
+        // would have moved it to keep it on screen.
+        for y in [470.0, 531.0] {
+            assert!(card_with_pointer_at(y).1, "at {y}");
+        }
     }
 }

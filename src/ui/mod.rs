@@ -167,6 +167,8 @@ pub enum Action {
     /// Start the found songs as the whole queue, even if the first is already playing.
     PlayFound(Vec<Track>),
     PlayCollection(Target, bool),
+    /// An album's or playlist's songs after the current one (`true`), or at the end of the queue.
+    QueueCollection(Target, bool),
     /// Click on a card: songs start a radio, everything else opens its page.
     Open(Target),
     /// A pasted link: a song plays (with true, it goes to the queue's end), the rest opens.
@@ -245,7 +247,7 @@ enum NewCover {
 
 enum Dialog {
     /// `query` narrows the list down to the playlists whose names have its words.
-    PickPlaylist { tracks: Vec<Track>, query: String },
+    PickPlaylist { tracks: Vec<Track>, query: String, ticks: dialogs::Ticks },
     NewPlaylist { title: String, tracks: Vec<Track> },
     /// `thumbs`: its cover now; `cover`: what Save does to it.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover>, pending_cover: Option<Receiver<anyhow::Result<Vec<u8>>>> },
@@ -536,10 +538,18 @@ pub struct App {
     /// The name of a source played straight from its card, which isn't kept (see `playing_from`).
     played_title: Option<(Target, String)>,
     /// Asked to play (shuffled?) before its songs are here: a playlist's first page, or
-    /// an album's or artist's songs (`Req::PlayCollection`).
-    play_pending: Option<(Target, bool)>,
+    /// an album's or artist's songs (`Req::PlayCollection`). The number is the ask's,
+    /// whose answer (`Resp::PlayQueue`) — or failure (`Resp::PlayAskFailed`) — is its own.
+    play_pending: Option<(Target, bool, u64)>,
+    /// Asked to queue (after the current one?) before its songs are here: the same ask as
+    /// `play_pending`'s, each intent kept by its ask's number, so the two can't answer
+    /// each other's requests.
+    queue_pending: Vec<(Target, bool, u64)>,
     /// The last link to play or open whose answer (`Req::Link`) isn't here yet.
     link_pending: Option<Link>,
+    /// The song a link is playing and where in it the link starts it, while it's started
+    /// (`play_from_link`).
+    link_start: Option<(String, Duration)>,
     /// The last song link in the search box that was looked up: its song, or why there's none.
     link_preview: Option<(Link, Result<Track, String>)>,
     bg: Option<Background>,
@@ -681,6 +691,15 @@ pub struct App {
     generation: u64,
     /// Monotonic counter for assigning play and staged-gapless generation numbers without collisions.
     gen_counter: u64,
+    /// Monotonic counter for the numbers given to play/queue collection asks (see
+    /// `play_pending`), each answered — or ended — as its own.
+    ask_counter: u64,
+    /// Monotonic counter for playlist edits made here, so an answer is matched to the
+    /// edit that asked for it.
+    playlist_edit_counter: u64,
+    /// Latest removal intent for each (playlist, song): kept from an untick through
+    /// dispatch until YouTube Music answers that removal.
+    removal_intents: HashMap<(String, String), u64>,
     /// Next song staged into the audio engine ahead of the current track's end for gapless playback.
     staged: Option<StagedNext>,
     buffering: bool,
@@ -1341,7 +1360,9 @@ impl App {
             queue_source: None,
             played_title: None,
             play_pending: None,
+            queue_pending: Vec::new(),
             link_pending: None,
+            link_start: None,
             link_preview: None,
             bg,
             glass,
@@ -1417,6 +1438,9 @@ impl App {
             }),
             generation: 0,
             gen_counter: 0,
+            ask_counter: 0,
+            playlist_edit_counter: 0,
+            removal_intents: HashMap::new(),
             staged: None,
             buffering: false,
             skip_streak: 0,
@@ -2811,6 +2835,8 @@ impl eframe::App for App {
         }
         // Mid-switch to or from the mini player, the frame stays as it is.
         titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));
+        // Before the mini player's early returns: its card's menu copies links too.
+        if let Some(url) = self.share_pending.take() { ctx.copy_text(url); }
         // Picture in picture comes before the rest: the video fills the window, and the
         // window keeps square corners.
         if layout == mini::Layout::Mini && mini::video_active() {
@@ -2975,7 +3001,6 @@ impl eframe::App for App {
         palette::show(self, &ctx);
         notes::card(self, &ctx);
         notes::dialog(self, &ctx);
-        if let Some(url) = self.share_pending.take() { ctx.copy_text(url); }
         shell::suggestions(self, &ctx);
         recognize::inline(self, &ctx);
         shell::toast(self, &ctx, now);

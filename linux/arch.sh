@@ -45,10 +45,13 @@ pkgdesc='Native BitChord music client'
 arch=('x86_64')
 url='https://github.com/LoserDenji/Bitchord-Desktop-Revived'
 license=('GPL-3.0-only' 'Apache-2.0')
-# The libraries it links. The tray's appindicator is loaded at run time.
+# The libraries it links. The tray's appindicator is loaded at run time, and so are the
+# window's libraries: GTK brings Wayland's, EGL and most of X11's, but not
+# libxkbcommon-x11, without which the app can't open on X11 (webkit2gtk-4.1's
+# GStreamer plugins happen to bring it today).
 # OpenSSL is built into the app (#496), so it doesn't depend on the system's (#331).
 # desktop-file-utils builds the MIME cache that `bitchord://` links are found through.
-depends=('alsa-lib' 'gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'dbus' 'desktop-file-utils')
+depends=('alsa-lib' 'gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'libxkbcommon-x11' 'dbus' 'desktop-file-utils')
 optdepends=('libpulse: Recognize song, through its parec')
 options=('!debug')
 

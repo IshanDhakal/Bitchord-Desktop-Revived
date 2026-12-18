@@ -70,6 +70,53 @@ fn same_artists(wanted: &[String], credited: &str) -> bool {
     !wanted.is_empty() && wanted.iter().all(|w| credited.contains(w))
 }
 
+/// An album's name without its edition: "(Remastered)", "- Deluxe Edition", "[Bonus Track
+/// Version]", a trailing "20th Anniversary Edition", "- Single" and the like. Only edition
+/// words go: "Fearless (Taylor's Version)" isn't "Fearless".
+fn clean_album(album: &str) -> String {
+    const EDITION: [&str; 20] = ["deluxe", "edition", "expanded", "remastered", "remaster", "version", "bonus", "track", "tracks", "special", "anniversary", "super", "explicit", "clean", "complete", "reissue", "box", "set", "single", "ep"];
+    let name = normalize(album);
+    let mut words: Vec<&str> = name.split(' ').collect();
+    // A year or an ordinal ("2011", "20th") belongs to the edition too; a bare "2" doesn't ("Vol. 2").
+    let digits = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+    let dated = |w: &str| w.len() == 4 && (w.starts_with("19") || w.starts_with("20")) && digits(w) || ["st", "nd", "rd", "th"].iter().any(|s| w.strip_suffix(s).is_some_and(digits));
+    // "Deluxe", "1989 (Deluxe)": the first word is the name.
+    while words.len() > 1 && words.last().is_some_and(|w| EDITION.contains(w) || dated(w)) {
+        words.pop();
+    }
+    words.join(" ")
+}
+
+/// The same album, in whichever edition. An animated cover from the right artist's other
+/// album would be the wrong cover.
+fn same_album(a: &str, b: &str) -> bool {
+    let (a, b) = (clean_album(a), clean_album(b));
+    !a.is_empty() && a == b
+}
+
+/// An album's name without a trailing release-format suffix ("- Single", "- EP",
+/// "(Single)"). Only the format goes: a year or an edition word is part of the name.
+fn without_release_format(album: &str) -> String {
+    let name = normalize(album);
+    let mut words: Vec<&str> = name.split(' ').collect();
+    while words.len() > 1 && matches!(words.last(), Some(&"single" | &"ep")) {
+        words.pop();
+    }
+    words.join(" ")
+}
+
+/// A hit from the song's own album. A single (its album named after the song) takes the
+/// album's clip when the album has the very same song: "Love Story (Taylor's Version)",
+/// not "Master of Puppets (Live at the Troubadour)". A single's album name carries its
+/// format ("Not Like Us - Single"), which goes like an edition on either side, without
+/// reducing meaningful title words ("Summer 2020" isn't "Summer 2024").
+fn own_album(hit_album: &str, hit_title: &str, album: &str, title: &str) -> bool {
+    same_album(hit_album, album)
+        || !title.is_empty()
+            && without_release_format(album) == normalize(title)
+            && normalize(hit_title) == normalize(title)
+}
+
 fn compilation(album: &str) -> bool {
     let a = album.to_lowercase();
     ["playlist", "essentials", "dj mix", "mixed", "apple music", "today's hits", "set list"].iter().any(|w| a.contains(w))
@@ -151,8 +198,9 @@ async fn apple(http: &reqwest::Client, track: &Track) -> Option<String> {
     let title = clean_title(&track.title);
     let artist = track.artists.first()?.name.clone();
     let wanted = split_artists(&artist);
-    let album = track.album.as_ref().map(|a| a.name.as_str()).filter(|a| !a.is_empty() && !title.to_lowercase().contains(&a.to_lowercase()));
-    let term = [Some(artist.as_str()), Some(title.as_str()), album].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let album = track.album.as_ref().map(|a| a.name.as_str()).filter(|a| !a.is_empty())?;
+    let in_term = (!title.to_lowercase().contains(&album.to_lowercase())).then_some(album);
+    let term = [Some(artist.as_str()), Some(title.as_str()), in_term].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let get = |url: String| {
         let token = token.clone();
         async move {
@@ -165,7 +213,9 @@ async fn apple(http: &reqwest::Client, track: &Track) -> Option<String> {
     let found = get(url.into()).await?;
     for hit in found["results"]["songs"]["data"].as_array()? {
         let a = &hit["attributes"];
-        if compilation(a["albumName"].as_str().unwrap_or("")) || !same_artists(&wanted, a["artistName"].as_str().unwrap_or("")) || !same_title(a["name"].as_str().unwrap_or(""), &title) {
+        let hit_album = a["albumName"].as_str().unwrap_or("");
+        let hit_title = a["name"].as_str().unwrap_or("");
+        if compilation(hit_album) || !own_album(hit_album, hit_title, album, &track.title) || !same_artists(&wanted, a["artistName"].as_str().unwrap_or("")) || !same_title(hit_title, &title) {
             continue;
         }
         if let Some(clip) = motion(&a["editorialVideo"]) {
@@ -210,7 +260,9 @@ static INDEX: Mutex<Option<Index>> = Mutex::new(None);
 fn with_index<R>(data_dir: &Path, f: impl FnOnce(&mut Index) -> R) -> R {
     let mut g = INDEX.lock().unwrap();
     let index = g.get_or_insert_with(|| {
-        let path = data_dir.join("animated_covers.json");
+        // The first index also holds clips of the song's other albums: start again.
+        let _ = std::fs::remove_file(data_dir.join("animated_covers.json"));
+        let path = data_dir.join("animated_covers2.json");
         let songs = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Index { path, songs }
     });
@@ -222,6 +274,11 @@ fn with_index<R>(data_dir: &Path, f: impl FnOnce(&mut Index) -> R) -> R {
 pub async fn find(http: &reqwest::Client, data_dir: &Path, track: &Track) -> Option<String> {
     if let Ok(url) = std::env::var("YTM_CANVAS") {
         return Some(url);
+    }
+    // Without the album, a clip can't be told from another album's: none, and nothing kept
+    // that would stand when the album is known.
+    if track.album.as_ref().is_none_or(|a| a.name.is_empty()) {
+        return None;
     }
     let now = crate::unix_secs();
     if let Some(e) = with_index(data_dir, |i| i.songs.get(&track.id).filter(|e| e.fresh(now)).cloned()) {
@@ -407,6 +464,61 @@ mod tests {
         assert!(same_artists(&split_artists("Lady Gaga"), "Lady Gaga, Bruno Mars"));
         assert!(!same_artists(&split_artists("Bruno"), "Bruno Mars"));
         assert!(!same_artists(&[], "Anyone"));
+    }
+
+    #[test]
+    fn a_clip_is_only_taken_from_the_same_album() {
+        // Master of Puppets has no clip; a live "Master of Puppets" on ...And Justice for All's
+        // box set (same title once "(Live …)" is gone, same artist) led to that album's.
+        assert!(!same_album("...And Justice for All (Deluxe Box Set)", "Master of Puppets"));
+        assert!(!same_album("...And Justice For All", "Master Of Puppets (Remastered)"));
+        assert!(same_album("Master of Puppets (Remastered)", "Master of Puppets"));
+        assert!(same_album("Master Of Puppets (Deluxe Box Set)", "master of puppets"));
+        assert!(same_album("Master of Puppets Deluxe Box Set", "Master of Puppets"));
+        assert!(same_album("Hybrid Theory (20th Anniversary Edition)", "Hybrid Theory"));
+        assert!(same_album("Hybrid Theory 20th Anniversary Edition", "Hybrid Theory"));
+        assert!(same_album("Rumours - 2004 Remaster", "Rumours"));
+        assert!(same_album("Future Nostalgia Deluxe", "Future Nostalgia"));
+        assert!(same_album("A Night At The Opera [2011 Remaster]", "A Night at the Opera"));
+        assert!(same_album("Not Like Us - Single", "Not Like Us"));
+        assert!(same_album("Not Like Us – Single", "Not Like Us"));
+        assert!(same_album("Abbey Road (Remastered 2019)", "Abbey Road (2009 Remaster)"));
+        // A re-recording is another album, and so is a live one.
+        assert!(!same_album("Fearless (Taylor’s Version)", "Fearless"));
+        assert!(!same_album("Fearless (Taylor's Version) [Deluxe]", "Fearless (Platinum Edition)"));
+        assert!(same_album("Fearless (Taylor's Version)", "Fearless (Taylor’s Version)"));
+        assert!(!same_album("S&M (Live)", "S&M"));
+        assert!(same_album("Café Bleu", "Cafe Bleu"));
+        // A name that is all edition words or a year is still a name.
+        assert!(same_album("1989", "1989 (Deluxe Edition)"));
+        assert!(same_album("1989 Deluxe", "1989"));
+        assert!(!same_album("1989", "21"));
+        assert!(!same_album("Awesome Mix Vol. 1", "Awesome Mix Vol. 2"));
+        assert!(!same_album("", ""));
+    }
+
+    #[test]
+    fn a_single_takes_its_albums_clip_only_for_the_same_take() {
+        let ls = "Love Story (Taylor’s Version)";
+        assert!(own_album("Fearless (Taylor's Version)", "Love Story (Taylor's Version)", ls, ls));
+        // The album named after the song (a title track) is no single to the live take.
+        assert!(!own_album("...And Justice for All (Remastered Deluxe Box Set)", "Master of Puppets (Live at the Troubadour)", "Master of Puppets", "Master of Puppets"));
+        // Not a single: only its own album.
+        assert!(!own_album("Fearless (Taylor's Version)", "Love Story (Taylor's Version)", "Fearless", "Love Story (Taylor's Version)"));
+        assert!(own_album("Lover", "Cruel Summer", "Lover", "Cruel Summer"));
+        // A single's album is the song named with its format appended: the format goes
+        // like an edition, and the clip of the same take from a differently named album
+        // is still the song's own.
+        assert!(own_album("Midnights", "Anti-Hero", "Anti-Hero - Single", "Anti-Hero"));
+        assert!(own_album("The Rise and Fall of a Midwest Princess", "Pink Pony Club", "Pink Pony Club - Single", "Pink Pony Club"));
+        // The single itself, the album named after the song exactly: its own clip too.
+        assert!(own_album("Anti-Hero - Single", "Anti-Hero", "Anti-Hero - Single", "Anti-Hero"));
+        // A title with a meaningful year keeps it: only the format suffix goes.
+        assert!(own_album("Other Album", "Summer 2020", "Summer 2020 - Single", "Summer 2020"));
+        assert!(!own_album("Other Album", "Summer 2020", "Summer 2024 - Single", "Summer 2020"));
+        // A suffixed single of the same take is the song's own; another take isn't.
+        assert!(own_album("Fearless (Taylor's Version)", "Love Story (Taylor's Version)", "Love Story (Taylor's Version) - Single", "Love Story (Taylor's Version)"));
+        assert!(!own_album("Fearless (Taylor's Version)", "Love Story", "Love Story (Taylor's Version) - Single", "Love Story (Taylor's Version)"));
     }
 
     #[test]

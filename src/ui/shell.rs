@@ -548,7 +548,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     app.actions.push(Action::Like(t, true));
                     app.toast(tr!("status-added-liked"));
                 }
-                Some((playlist_id, t)) => app.backend.request(Req::AddToPlaylist { playlist_id, tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask }),
+                Some((playlist_id, t)) => app.backend.request(Req::AddToPlaylist { playlist_id, tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask, ask: None }),
                 None => {}
             }
         });
@@ -1568,12 +1568,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         glyphs::draw(ui, r.rect.center(), 18.0, if lyrics_on { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if lyrics_on { accent } else { ink(h) });
         if r.clicked() {
-            if lyrics_on {
-                app.np_open = false;
-            } else {
-                app.np_tab = NpTab::Lyrics;
-                app.actions.push(Action::OpenNowPlaying(true));
-            }
+            app.toggle_lyrics();
         }
         // In now playing the queue is its Up next panel; elsewhere, the side panel.
         let r = rbtn(ui, 2, "queue", tr!("ui-up-next"));
@@ -1697,16 +1692,45 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         tempo_button(app, ui, resp, accent, cap.bottom());
     }
 
+    // This line's own drag, kept for itself and cleared when it ends: a position
+    // another surface left in the shared `seek_drag` is never this line's to commit.
+    // The generation alone doesn't tell a steered phone's songs apart, so the
+    // displayed song and the steered phone ride along too.
+    type BarSeekDrag = (u64, Option<String>, Option<String>, f32);
+    let own_id = egui::Id::new("bar-seek-own");
     if total > 0.0
         && let Some(p) = sresp.interact_pointer_pos()
     {
         if sresp.dragged() {
             app.seek_drag = Some(at(p));
+            let drag = (app.generation, app.steered().map(|r| r.id), app.shown().map(|t| t.id.clone()), at(p));
+            ui.ctx().data_mut(|d| *d.get_temp_mut_or_default::<Option<BarSeekDrag>>(own_id) = Some(drag));
         }
         if sresp.drag_stopped() || sresp.clicked() {
             app.seek_drag = None;
+            ui.ctx().data_mut(|d| *d.get_temp_mut_or_default::<Option<BarSeekDrag>>(own_id) = None);
             app.actions.push(Action::Seek(at(p)));
         }
+    }
+    // A drag here whose target went away under it (the island's hold moving its strip,
+    // as the pill grows) ends with no drag stopped: seek to where it got to, rather than
+    // leave the line there. Only this line's own drag — its position is its own, not
+    // whatever now playing's or the mini player's left in the shared one — and only on
+    // the generation, displayed song and steered phone it was dragged on: a bar that
+    // comes back after any of them moved on drops it.
+    let dragging = sresp.dragged_by(egui::PointerButton::Primary);
+    // Literal ids, not the scope's: the bar is drawn from two places (the island's Area,
+    // and the panel under Now playing), and the drag must carry across the swap.
+    let was_id = egui::Id::new("bar-seek-was-dragged");
+    if ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(was_id), dragging))
+        && !dragging
+        && let Some((song_gen, phone, song, t)) = ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<BarSeekDrag>>(own_id), None))
+        && song_gen == app.generation
+        && phone == app.steered().map(|r| r.id)
+        && song == app.shown().map(|t| t.id.clone())
+    {
+        app.seek_drag = None;
+        app.actions.push(Action::Seek(t));
     }
 }
 

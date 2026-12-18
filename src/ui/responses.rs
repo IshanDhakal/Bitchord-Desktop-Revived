@@ -690,19 +690,21 @@ impl App {
                 match found {
                     Err(e) => self.toast(e),
                     Ok(LinkTo::Page(target)) => self.apply(Action::Open(target)),
-                    Ok(LinkTo::Song(t)) => self.play_linked(t),
+                    Ok(LinkTo::Song(t)) => self.play_from_link(&link, |app| app.play_linked(t)),
                     // Someone else's party takes just the song.
-                    Ok(LinkTo::InList(_, mut tracks, i)) if self.jam.follows() => self.play_linked(tracks.swap_remove(i)),
-                    Ok(LinkTo::InList(source, tracks, i)) => {
-                        self.queue_source = Some(source);
-                        self.play_list(tracks, i);
-                    }
+                    Ok(LinkTo::InList(_, mut tracks, i)) if self.jam.follows() => self.play_from_link(&link, |app| app.play_linked(tracks.swap_remove(i))),
+                    Ok(LinkTo::InList(source, tracks, i)) => self.play_from_link(&link, |app| {
+                        app.queue_source = Some(source);
+                        app.play_list(tracks, i);
+                    }),
                 }
             }
             // Unless something else was asked to play meanwhile; shuffled as last asked.
-            Resp::PlayQueue { target, title, mut tracks } => {
-                if let Some((p, shuffled)) = &self.play_pending
-                    && *p == target
+            // The answer is matched by its ask's number: a play intent and a queue
+            // intent for the same collection each take their own.
+            Resp::PlayQueue { ask, target, title, mut tracks } => {
+                if let Some((_, shuffled, a)) = &self.play_pending
+                    && *a == ask
                 {
                     if *shuffled {
                         shuffle(&mut tracks);
@@ -717,7 +719,16 @@ impl App {
                         self.queue_source = Some(target);
                         self.play_list(tracks, 0);
                     }
+                } else if let Some(i) = self.queue_pending.iter().position(|(_, _, a)| *a == ask) {
+                    let (_, next, _) = self.queue_pending.remove(i);
+                    self.queue_tracks(tracks, next);
                 }
+            }
+            Resp::PlayAskFailed { ask } => {
+                // The ask whose songs never came is spent — only it: another ask's
+                // intent would otherwise answer a later ask for the same collection.
+                self.play_pending = self.play_pending.take_if(|(_, _, a)| *a != ask);
+                self.queue_pending.retain(|(_, _, a)| *a != ask);
             }
             Resp::Liked { video_id, like } => {
                 self.ratings.finish_write(&video_id, like, true);
@@ -762,8 +773,53 @@ impl App {
                 });
                 self.go(Page::Playlist(id));
             }
-            Resp::PlaylistChanged { id, message } => self.on_playlist_changed(id, message),
+            Resp::PlaylistChanged { id, message, seq } => self.on_playlist_changed(id, message, seq),
             Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
+            Resp::AddFailed { id, video_ids, error, ask } => {
+                // Ticked in the Add to playlist dialog: not after all — but only while
+                // this edit owns the tick. An older add's failure leaves a newer picker's
+                // tick as the listener left it; its error still shows.
+                if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
+                    && tracks.iter().any(|t| video_ids.contains(&t.id))
+                    && ask.is_some_and(|ask| ticks.owns_add(&id, ask))
+                {
+                    ticks.on.remove(&id);
+                    ticks.clear_add(&id);
+                }
+                self.toast(error);
+            }
+            Resp::PlaylistsWith { video_id, ids } => {
+                // A playlist the song was just unticked out of still says it has it —
+                // its Undo stands or its removal is still in flight — but its box stays off.
+                let pending = self.removal_pending_playlists(&video_id);
+                if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
+                    && matches!(&tracks[..], [t] if t.id == video_id)
+                {
+                    ticks.answered(ids, &pending);
+                }
+            }
+            Resp::RemoveFailed { id, video_ids, set_ids, error, seq } => {
+                // Its songs are still there: they come back with a reload, and the song's
+                // tick in the Add to playlist dialog with them — only when this is still
+                // the latest removal intent for it. An older failure can't re-tick a newer
+                // untick, nor clear the intent that newer untick owns.
+                let tick_back = match &self.dialog {
+                    Some(Dialog::PickPlaylist { tracks, .. }) => tracks.first().is_some_and(|t| video_ids.contains(&t.id) && self.removal_owned(&id, &t.id, seq)),
+                    _ => false,
+                };
+                if tick_back
+                    && let Some(Dialog::PickPlaylist { ticks, .. }) = &mut self.dialog
+                {
+                    ticks.put_back(&id);
+                    ticks.clear_add(&id);
+                }
+                self.removal_failed_result(&id, &video_ids, seq);
+                self.removal_failed(&id, &set_ids);
+                if self.lists.known(&id) {
+                    self.load_list(&id, false, true);
+                }
+                self.toast(error);
+            }
             Resp::DeleteFailed { error } => {
                 // It's still there: the library lists it again.
                 self.request_library();
@@ -1143,8 +1199,8 @@ impl App {
     }
 
     /// A playlist was edited, added to, removed from, saved or deleted; `message` is the
-    /// locale id that says which.
-    fn on_playlist_changed(&mut self, id: String, message: &'static str) {
+    /// locale id that says which. `seq`: for a removal that succeeded, its edit number.
+    fn on_playlist_changed(&mut self, id: String, message: &'static str, seq: Option<u64>) {
         self.request_library();
         // A sort taken waits on, for the reload in its order; anything else ends it.
         match self.sorting.get_mut(&id) {
@@ -1163,6 +1219,9 @@ impl App {
         } else {
             if message == "status-removed-playlist" {
                 self.lists.edits.confirm_removal(&id);
+                if let Some(seq) = seq {
+                    self.removal_succeeded(&id, seq);
+                }
             }
             // Kept for going back (or playing): reload it. What YouTube Music still
             // lists after a removal is dropped as it arrives.
@@ -1245,6 +1304,7 @@ impl App {
         }
         // An Undo made meanwhile was the last account's: it isn't sent as this one.
         self.undo = None;
+        self.removal_intents.clear();
         self.logged_in = v;
         self.channels = None;
         self.channels_asked = None;
@@ -1276,6 +1336,7 @@ impl App {
         // this one's, which has the same id.
         self.queue_source = None;
         self.play_pending = None;
+        self.queue_pending.clear();
         (self.link_pending, self.link_preview) = (None, None);
         if self.page_list().is_some() || matches!(self.page, Page::Artist(_)) {
             self.refresh();

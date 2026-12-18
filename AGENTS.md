@@ -248,6 +248,7 @@ seconds from the first frame. Steps (see `src/ui/dev.rs`):
 | `u:x,y` | let go at x,y — moves between a `d:` and its `u:` make a drag |
 | `r:w,h` | resize the window |
 | `t:text` | type text |
+| `k:<key>` | press a key (`k:esc`, `k:enter`, `k:ArrowLeft`…) |
 | `f:n` | touchpad flick of n px down (scroll), sent the way Wayland sends it |
 | `s:name` | screenshot to `$YTM_SCRIPT_DIR/name.png` |
 | `q` | quit |

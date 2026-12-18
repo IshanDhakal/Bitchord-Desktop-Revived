@@ -325,6 +325,9 @@ impl App {
             self.toast(if played { tr!("status-explicit-skipped") } else { tr!("status-no-clean-tracks") });
         }
         if !played {
+            // The ask is answered even though nothing plays: its pending is spent, so a
+            // queue ask behind it still gets its own answer.
+            self.drop_pending_play();
             return;
         }
         self.drop_pending_play();
@@ -627,9 +630,11 @@ impl App {
         // Noted again once it's playing: one that fails to start has got nowhere.
         self.left_from = None;
         let Some(track) = self.current().cloned() else { return };
+        // A link's time goes before where it was left.
+        let linked = if at.is_zero() && !as_song && !resume_held { self.link_start(&track.id, track.duration) } else { None };
         // A long track picked again picks up where it was left (not in a party, which plays
         // at the host's position). Come to by Next, the queue or radio, it starts over.
-        let resumed = (picked && at.is_zero() && report && !as_song && !self.jam.active()).then(|| self.resume.at(&track.id)).flatten();
+        let resumed = (linked.is_none() && picked && at.is_zero() && report && !as_song && !self.jam.active()).then(|| self.resume.at(&track.id)).flatten();
         let at = resumed.unwrap_or(at);
         // A natural Automix handoff keeps the outgoing song on screen until the next one
         // is louder (see `MixFrom`); any other play switches at once.
@@ -640,6 +645,8 @@ impl App {
         // A held play keeps its selected upload even if buffering stopped at 0:00.
         // A mid-song restart uses the upload whose timeline the position refers to.
         let carried = if !at.is_zero() || (resume_held && !as_song) { self.playing_as().cloned() } else { None };
+        // A link's time is a new play starting partway in: no picking up, as from 0:00.
+        let from = linked.unwrap_or(at);
         self.queue.started();
         self.clear_staged();
         self.resume_at = None;
@@ -656,7 +663,7 @@ impl App {
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades, and so does a skip when blend skips is
         // on (the Transition section); going back or picking a song cuts over.
-        let blend = !self.bit_perfect_active() && (self.handoff.is_some() || self.transition.blend_skips) && at.is_zero();
+        let blend = !self.bit_perfect_active() && (self.handoff.is_some() || self.transition.blend_skips) && from.is_zero();
         self.audio.send(if blend { AudioCmd::Handoff { natural: self.handoff } } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
@@ -664,7 +671,7 @@ impl App {
         // A carried song version goes with its music video, which plays if the song won't.
         let song_of = if carried.is_none() && (at.is_zero() || as_song) { self.song_of(&track) } else { None };
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
-        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at, report, song_of, song: carried, track: Some(track.clone()) });
+        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried, track: Some(track.clone()) });
         if mixing {
             // The outgoing song keeps the art, lyrics and media info it still deserves.
         } else {
@@ -674,7 +681,7 @@ impl App {
             self.refresh_lyrics(shown);
         }
         if let Some(m) = &mut self.media {
-            m.start(at);
+            m.start(from);
         }
         self.top_up();
         if let Some(at) = resumed {
@@ -826,6 +833,18 @@ impl App {
     pub(super) fn alloc_generation(&mut self) -> u64 {
         self.gen_counter += 1;
         self.gen_counter
+    }
+
+    /// The number of the next play/queue collection ask: every ask its own, so the
+    /// answer — or the failure — is matched to the intent that asked.
+    pub(super) fn alloc_collection_ask(&mut self) -> u64 {
+        self.alloc_ask()
+    }
+
+    /// The next number for an answer matched to the edit that asked for it.
+    pub(super) fn alloc_ask(&mut self) -> u64 {
+        self.ask_counter += 1;
+        self.ask_counter
     }
 
     /// Stops any in-flight decoder for the previous generation and holds the current track
