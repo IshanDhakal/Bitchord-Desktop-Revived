@@ -791,7 +791,7 @@ impl App {
                     ticks.answered(ids);
                 }
             }
-            Resp::RemoveFailed { id, video_ids, error } => {
+            Resp::RemoveFailed { id, video_ids, set_ids, error } => {
                 // Its songs are still there: they come back with a reload, and the song's
                 // tick in the Add to playlist dialog with them.
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
@@ -799,7 +799,7 @@ impl App {
                 {
                     ticks.put_back(&id);
                 }
-                self.removal_failed(&id);
+                self.removal_failed(&id, &set_ids);
                 if self.lists.known(&id) {
                     self.load_list(&id, false, true);
                 }

@@ -554,8 +554,8 @@ pub enum Resp {
     /// tick for it comes off.
     AddFailed { id: String, video_ids: Vec<String>, error: String },
     /// Songs (`video_ids`) weren't taken out of this playlist, though they've left it here
-    /// already.
-    RemoveFailed { id: String, video_ids: Vec<String>, error: String },
+    /// already. `set_ids`: their entries, whose hiding here is given up.
+    RemoveFailed { id: String, video_ids: Vec<String>, set_ids: Vec<String>, error: String },
     /// The playlists that have the song (`None`: YouTube Music didn't say).
     PlaylistsWith { video_id: String, ids: Option<HashSet<String>> },
     /// A playlist wasn't deleted, though it's left the library here already.
@@ -1836,8 +1836,11 @@ impl Backend {
                         Ok(_) => Resp::PlaylistChanged { id: playlist_id, message: "status-removed-playlist" },
                         Err(e) => {
                             log::warn!("removing from playlist {playlist_id}: {e:#}");
-                            let video_ids = items.into_iter().map(|(v, _)| v).collect();
-                            Resp::RemoveFailed { id: playlist_id, video_ids, error: tr!("status-playlist-remove-failed", error = e.to_string()) }
+                            let video_ids = items.iter().map(|(v, _)| v.clone()).collect();
+                            // The entries, for only their hiding to be given up: a song taken
+                            // out by the song has no row to hide.
+                            let set_ids = items.iter().map(|(_, s)| s.clone()).filter(|s| !s.is_empty()).collect();
+                            Resp::RemoveFailed { id: playlist_id, video_ids, set_ids, error: tr!("status-playlist-remove-failed", error = e.to_string()) }
                         }
                     }
                 }

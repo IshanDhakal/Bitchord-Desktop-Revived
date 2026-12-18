@@ -229,9 +229,11 @@ impl App {
         matches!(&self.undo, Some(Undo::Removal { id: p, rows }) if p == id && rows.iter().any(|r| r.track.id == video_id))
     }
 
-    /// YouTube Music refused a removal from this playlist: what it lists stands.
-    pub(super) fn removal_failed(&mut self, id: &str) {
-        self.lists.edits.removal_failed(id);
+    /// YouTube Music refused to take these entries out of this playlist: what it lists
+    /// stands. The Undo's own ask of them, still to go when it settles, stays hidden
+    /// until its own answer comes.
+    pub(super) fn removal_failed(&mut self, id: &str, set_ids: &[String]) {
+        self.lists.edits.removal_failed(id, set_ids);
         if let Some(Undo::Removal { id: p, rows }) = &self.undo
             && p == id
         {

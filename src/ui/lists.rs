@@ -416,9 +416,16 @@ impl RecentEdits {
         }
     }
 
-    /// YouTube Music refused a removal from this playlist: what it lists stands.
-    pub fn removal_failed(&mut self, playlist: &str) {
-        self.removals.remove(playlist);
+    /// YouTube Music refused to take these entries (`setVideoId`s) out of this playlist:
+    /// what it lists of them stands. Other removals asked of it — pending or taken —
+    /// keep their hiding here.
+    pub fn removal_failed(&mut self, playlist: &str, set_ids: &[String]) {
+        if let Some((set, _)) = self.removals.get_mut(playlist) {
+            set.retain(|s| !set_ids.contains(s));
+            if set.is_empty() {
+                self.removals.remove(playlist);
+            }
+        }
     }
 
     pub fn remove(&mut self, playlist: &str, set_ids: impl IntoIterator<Item = String>) {
@@ -693,6 +700,20 @@ mod tests {
         // The song's second row comes back: two again, not three.
         assert_eq!(songs(&lists, "PL1"), ["a", "a", "b"]);
         assert_eq!(lists.get("PL1").unwrap().c.count, Some(3));
+    }
+
+    #[test]
+    fn a_refused_removal_gives_up_only_its_own_hiding() {
+        let mut lists = Lists::default();
+        let load = lists.load("PL1", false, false).unwrap().load;
+        lists.arrived(load, collection("PL1", &["a", "b", "c"]), false, &[]).unwrap();
+        // Two removals asked: b's still out when a's is refused.
+        lists.edits.remove("PL1", ["set-a".to_owned(), "set-b".to_owned()]);
+        lists.edits.removal_failed("PL1", &["set-a".to_owned()]);
+        // A load lists a again, and keeps b hidden.
+        let load = lists.load("PL1", false, false).unwrap().load;
+        lists.arrived(load, collection("PL1", &["a", "b", "c"]), false, &[]).unwrap();
+        assert_eq!(songs(&lists, "PL1"), ["a", "c"]);
     }
 
     #[test]
