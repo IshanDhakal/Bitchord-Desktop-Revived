@@ -835,6 +835,13 @@ impl App {
         self.gen_counter
     }
 
+    /// The number of the next play/queue collection ask: every ask its own, so the
+    /// answer — or the failure — is matched to the intent that asked.
+    pub(super) fn alloc_collection_ask(&mut self) -> u64 {
+        self.ask_counter += 1;
+        self.ask_counter
+    }
+
     /// Stops any in-flight decoder for the previous generation and holds the current track
     /// paused at `at` so pressing Play later resumes cleanly from that spot.
     /// When `preserve_upload` is true (holding the same selection), carries any selected

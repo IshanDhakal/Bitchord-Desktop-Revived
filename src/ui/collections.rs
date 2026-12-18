@@ -223,7 +223,7 @@ impl App {
             self.load_done(&id, done);
         }
         // Its card's play button was pressed before it was here.
-        if let Some((Target::Playlist(p), shuffled)) = &self.play_pending
+        if let Some((Target::Playlist(p), shuffled, _)) = &self.play_pending
             && *p == id
         {
             let shuffled = *shuffled;
@@ -257,7 +257,7 @@ impl App {
             Done::Kept => {}
             Done::Reload(s) => self.start_load(s),
             Done::NotKept => {
-                if matches!(&self.play_pending, Some((Target::Playlist(p), _)) if p == id) {
+                if matches!(&self.play_pending, Some((Target::Playlist(p), ..)) if p == id) {
                     self.play_pending = None;
                 }
                 if self.page_list() == Some(id) {

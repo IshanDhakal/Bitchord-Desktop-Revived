@@ -136,8 +136,10 @@ pub enum Req {
     /// or `comment/perform_comment_action` (like, unlike). `tag` comes back as the
     /// `CommentsPage` token.
     CommentAction { endpoint: String, body: serde_json::Value, tag: String },
-    /// Fetch an album/playlist and play it from the start.
-    PlayCollection { target: Target },
+    /// Fetch an album/playlist and play it from the start. `ask`: its number, given by
+    /// the UI and echoed back in the answer, so a play or queue intent is matched to the
+    /// request it belongs to — a failed one can't leave a stale intent behind.
+    PlayCollection { target: Target, ask: u64 },
     /// `at`: start position (non-zero when resuming last session's song). `report`: tell
     /// YouTube about the play (not when picking up a song already counted). `song_of`:
     /// the track, when it's a music video to play as its song version if one is found.
@@ -528,8 +530,12 @@ pub enum Resp {
     CommentsPage { token: String, page: Option<serde_json::Value> },
     /// What a pasted link stood for, or why it can't be opened.
     Link { link: Link, to: LinkUse, found: Result<LinkTo, String> },
-    /// What was asked to play (a `Req::PlayCollection`), its name, and its songs.
-    PlayQueue { target: Target, title: String, tracks: Vec<Track> },
+    /// What was asked to play (a `Req::PlayCollection` as `ask`), its name, and its songs.
+    PlayQueue { ask: u64, target: Target, title: String, tracks: Vec<Track> },
+    /// A `Req::PlayCollection` (`ask`) that failed: the intent waiting on it — a play or
+    /// a queue, kept by its ask — is spent, so a later ask for the same collection keeps
+    /// its own answer.
+    PlayAskFailed { ask: u64 },
     Liked { video_id: String, like: bool },
     SongRating { video_id: String, round: u64, rating: Result<Option<ytm::SongRating>, ()> },
     /// A run of likes or unlikes: `done` of `total` tried.
@@ -1266,6 +1272,12 @@ impl Backend {
             Req::Album { id, load } | Req::Playlist { id, load, .. } => Some((id.clone(), *load)),
             _ => None,
         };
+        // A collection asked to play or queue: a failed ask ends its intent too (a
+        // pending one would answer a later ask for the same collection instead).
+        let collection_ask = match &req {
+            Req::PlayCollection { ask, .. } => Some(*ask),
+            _ => None,
+        };
         // A subscribe always answers as `Resp::Subscribed`, which lets the next one go.
         let subscribe = match &req {
             Req::Subscribe { channel_id, on } => Some((channel_id.clone(), *on)),
@@ -1308,6 +1320,13 @@ impl Backend {
                 && !matches!(resp, Some(Resp::Collection { .. } | Resp::CollectionMore { .. }))
             {
                 let _ = this.tx.send(Resp::ended(id, load));
+            }
+            // A play or queue collection ask that failed (or was dropped) ends its
+            // intent too, so only the ask whose answer came keeps one.
+            if let Some(ask) = collection_ask
+                && !matches!(resp, Some(Resp::PlayQueue { .. }))
+            {
+                let _ = this.tx.send(Resp::PlayAskFailed { ask });
             }
             // Asked as another sign-in or channel than the one now used: it isn't this one's.
             let resp = resp.filter(|r| {
@@ -1721,9 +1740,9 @@ impl Backend {
                     Resp::Link { link, to, found }
                 }
                 Req::AutoRadio { seed, song_of, taste } => self.radio(seed, song_of, taste, true).await?,
-                Req::PlayCollection { target } => {
+                Req::PlayCollection { target, ask } => {
                     let (title, tracks) = self.tracks_of(&target, me).await?;
-                    Resp::PlayQueue { target, title, tracks }
+                    Resp::PlayQueue { ask, target, title, tracks }
                 }
                 Req::Download { track: t, for_video } => {
                     let (path, _) = self.download(&t, for_video, false).await?;

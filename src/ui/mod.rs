@@ -538,11 +538,13 @@ pub struct App {
     /// The name of a source played straight from its card, which isn't kept (see `playing_from`).
     played_title: Option<(Target, String)>,
     /// Asked to play (shuffled?) before its songs are here: a playlist's first page, or
-    /// an album's or artist's songs (`Req::PlayCollection`).
-    play_pending: Option<(Target, bool)>,
+    /// an album's or artist's songs (`Req::PlayCollection`). The number is the ask's,
+    /// whose answer (`Resp::PlayQueue`) — or failure (`Resp::PlayAskFailed`) — is its own.
+    play_pending: Option<(Target, bool, u64)>,
     /// Asked to queue (after the current one?) before its songs are here: the same ask as
-    /// `play_pending`'s, whose answer (`Resp::PlayQueue`) tells the two apart.
-    queue_pending: Vec<(Target, bool)>,
+    /// `play_pending`'s, each intent kept by its ask's number, so the two can't answer
+    /// each other's requests.
+    queue_pending: Vec<(Target, bool, u64)>,
     /// The last link to play or open whose answer (`Req::Link`) isn't here yet.
     link_pending: Option<Link>,
     /// The song a link is playing and where in it the link starts it, while it's started
@@ -689,6 +691,9 @@ pub struct App {
     generation: u64,
     /// Monotonic counter for assigning play and staged-gapless generation numbers without collisions.
     gen_counter: u64,
+    /// Monotonic counter for the numbers given to play/queue collection asks (see
+    /// `play_pending`), each answered — or ended — as its own.
+    ask_counter: u64,
     /// Next song staged into the audio engine ahead of the current track's end for gapless playback.
     staged: Option<StagedNext>,
     buffering: bool,
@@ -1427,6 +1432,7 @@ impl App {
             }),
             generation: 0,
             gen_counter: 0,
+            ask_counter: 0,
             staged: None,
             buffering: false,
             skip_streak: 0,

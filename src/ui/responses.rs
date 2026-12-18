@@ -700,9 +700,11 @@ impl App {
                 }
             }
             // Unless something else was asked to play meanwhile; shuffled as last asked.
-            Resp::PlayQueue { target, title, mut tracks } => {
-                if let Some((p, shuffled)) = &self.play_pending
-                    && *p == target
+            // The answer is matched by its ask's number: a play intent and a queue
+            // intent for the same collection each take their own.
+            Resp::PlayQueue { ask, target, title, mut tracks } => {
+                if let Some((_, shuffled, a)) = &self.play_pending
+                    && *a == ask
                 {
                     if *shuffled {
                         shuffle(&mut tracks);
@@ -717,11 +719,16 @@ impl App {
                         self.queue_source = Some(target);
                         self.play_list(tracks, 0);
                     }
-                } else if let Some(i) = self.queue_pending.iter().position(|(p, _)| *p == target) {
-                    // A Play asked first takes the first answer, and a queue ask after it the next.
-                    let (_, next) = self.queue_pending.remove(i);
+                } else if let Some(i) = self.queue_pending.iter().position(|(_, _, a)| *a == ask) {
+                    let (_, next, _) = self.queue_pending.remove(i);
                     self.queue_tracks(tracks, next);
                 }
+            }
+            Resp::PlayAskFailed { ask } => {
+                // The ask whose songs never came is spent — only it: another ask's
+                // intent would otherwise answer a later ask for the same collection.
+                self.play_pending = self.play_pending.take_if(|(_, _, a)| *a != ask);
+                self.queue_pending.retain(|(_, _, a)| *a != ask);
             }
             Resp::Liked { video_id, like } => {
                 self.ratings.finish_write(&video_id, like, true);

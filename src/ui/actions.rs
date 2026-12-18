@@ -88,14 +88,13 @@ impl App {
             // Kept already: at once. A playlist that isn't starts with its first page.
             Action::PlayCollection(Target::Album(id) | Target::Playlist(id), shuffle) if self.opened(&id).is_some() => self.play_opened(id, shuffle),
             Action::PlayCollection(target, shuffle) => {
-                // Its answer plays it, and doesn't also queue it for a request of before that failed.
-                self.queue_pending.retain(|(p, _)| *p != target);
                 self.toast(tr!("status-starting-playback"));
                 self.drop_pending_play();
-                self.play_pending = Some((target.clone(), shuffle));
+                let ask = self.alloc_collection_ask();
+                self.play_pending = Some((target.clone(), shuffle, ask));
                 match target {
                     Target::Playlist(id) => self.load_list(&id, false, false),
-                    target => self.backend.request(Req::PlayCollection { target }),
+                    target => self.backend.request(Req::PlayCollection { target, ask }),
                 }
             }
             // All of it here already: at once. Otherwise its songs are fetched in full first.
@@ -104,10 +103,11 @@ impl App {
                 self.queue_tracks(tracks, next);
             }
             Action::QueueCollection(target, next) => {
-                // One answer each: an ask whose answer never came (it failed) gives way.
-                self.queue_pending.retain(|(p, _)| *p != target);
-                self.queue_pending.push((target.clone(), next));
-                self.backend.request(Req::PlayCollection { target });
+                // Each ask is its own live request — Play next and Add to queue for the
+                // same album each keep their intent — and its failure clears only it.
+                let ask = self.alloc_collection_ask();
+                self.queue_pending.push((target.clone(), next, ask));
+                self.backend.request(Req::PlayCollection { target, ask });
             }
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.explicit_hidden(&t) => {}
             // The player shows a phone: a picked song or a radio seed plays there,
