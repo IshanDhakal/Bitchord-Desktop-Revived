@@ -96,9 +96,10 @@ fn same_album(a: &str, b: &str) -> bool {
 
 /// A hit from the song's own album. A single (its album named after the song) takes the
 /// album's clip when the album has the very same song: "Love Story (Taylor's Version)",
-/// not "Master of Puppets (Live at the Troubadour)".
+/// not "Master of Puppets (Live at the Troubadour)". A single's album name carries its
+/// format ("Not Like Us - Single"), which goes like an edition on either side.
 fn own_album(hit_album: &str, hit_title: &str, album: &str, title: &str) -> bool {
-    same_album(hit_album, album) || normalize(album) == normalize(title) && !title.is_empty() && normalize(hit_title) == normalize(title)
+    same_album(hit_album, album) || clean_album(album) == clean_album(title) && !title.is_empty() && normalize(hit_title) == normalize(title)
 }
 
 fn compilation(album: &str) -> bool {
@@ -490,6 +491,13 @@ mod tests {
         // Not a single: only its own album.
         assert!(!own_album("Fearless (Taylor's Version)", "Love Story (Taylor's Version)", "Fearless", "Love Story (Taylor's Version)"));
         assert!(own_album("Lover", "Cruel Summer", "Lover", "Cruel Summer"));
+        // A single's album is the song named with its format appended: the format goes
+        // like an edition, and the clip of the same take from a differently named album
+        // is still the song's own.
+        assert!(own_album("Midnights", "Anti-Hero", "Anti-Hero - Single", "Anti-Hero"));
+        assert!(own_album("The Rise and Fall of a Midwest Princess", "Pink Pony Club", "Pink Pony Club - Single", "Pink Pony Club"));
+        // The single itself, the album named after the song exactly: its own clip too.
+        assert!(own_album("Anti-Hero - Single", "Anti-Hero", "Anti-Hero - Single", "Anti-Hero"));
     }
 
     #[test]
