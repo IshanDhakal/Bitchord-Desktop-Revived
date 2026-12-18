@@ -2316,8 +2316,9 @@ fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, shown
     if !menu_open(app, &ctx) {
         app.mini.picking = None;
     }
-    // What's heard, as the card's own buttons take it: a song version standing in for the video.
-    let t = app.playing_track().cloned().unwrap_or_else(|| t.clone());
+    // The displayed song, kept through a handoff; otherwise what's heard, as the card's
+    // own buttons take it: a song version standing in for the video.
+    let t = if app.mix_hold().is_some() { t.clone() } else { app.playing_track().cloned().unwrap_or_else(|| t.clone()) };
     let mut pick = None;
     // Centered under the ⋮, the one place the whole menu fits inside the card.
     glass::popup(egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
