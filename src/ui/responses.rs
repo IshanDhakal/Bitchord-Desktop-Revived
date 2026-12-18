@@ -793,9 +793,14 @@ impl App {
             }
             Resp::RemoveFailed { id, video_ids, set_ids, error } => {
                 // Its songs are still there: they come back with a reload, and the song's
-                // tick in the Add to playlist dialog with them.
-                if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
-                    && tracks.first().is_some_and(|t| video_ids.contains(&t.id))
+                // tick in the Add to playlist dialog with them — unless a newer untick of
+                // it is still to go, whose box stays as the listener left it.
+                let tick_back = match &self.dialog {
+                    Some(Dialog::PickPlaylist { tracks, .. }) => tracks.first().is_some_and(|t| video_ids.contains(&t.id) && !self.removal_pending(&id, &t.id)),
+                    _ => false,
+                };
+                if tick_back
+                    && let Some(Dialog::PickPlaylist { ticks, .. }) = &mut self.dialog
                 {
                     ticks.put_back(&id);
                 }
