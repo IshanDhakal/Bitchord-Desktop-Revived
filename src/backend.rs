@@ -1800,7 +1800,7 @@ impl Backend {
                         Ok(false) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
                         Err(e) => {
                             log::warn!("adding to playlist {playlist_id}: {e:#}");
-                            Resp::AddFailed { id: playlist_id, video_ids, error: format!("Couldn't add to the playlist: {e}") }
+                            Resp::AddFailed { id: playlist_id, video_ids, error: tr!("status-playlist-add-failed", error = e.to_string()) }
                         }
                     }
                 }
@@ -1814,7 +1814,7 @@ impl Backend {
                         Err(e) => {
                             log::warn!("removing from playlist {playlist_id}: {e:#}");
                             let video_ids = items.into_iter().map(|(v, _)| v).collect();
-                            Resp::RemoveFailed { id: playlist_id, video_ids, error: format!("Couldn't remove from the playlist: {e}") }
+                            Resp::RemoveFailed { id: playlist_id, video_ids, error: tr!("status-playlist-remove-failed", error = e.to_string()) }
                         }
                     }
                 }
