@@ -639,14 +639,16 @@ impl Ticks {
     }
 
     /// YouTube Music's answer: the playlists that have the song, or `None` if it didn't
-    /// say. Ones ticked meanwhile stay.
-    pub fn answered(&mut self, ids: Option<HashSet<String>>) {
+    /// say. Ones ticked meanwhile stay. `pending` — a playlist whose removal of the song
+    /// is still to go here — isn't one that has it, whatever YouTube Music hasn't heard
+    /// yet: its box stays off.
+    pub fn answered(&mut self, ids: Option<HashSet<String>>, pending: Option<&str>) {
         if self.known != Membership::Asking {
             return;
         }
         match ids {
             Some(ids) => {
-                self.on.extend(ids);
+                self.on.extend(ids.into_iter().filter(|p| Some(p.as_str()) != pending));
                 self.known = Membership::Known;
             }
             None => self.known = Membership::AddOnly,

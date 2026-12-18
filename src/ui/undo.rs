@@ -229,6 +229,16 @@ impl App {
         matches!(&self.undo, Some(Undo::Removal { id: p, rows }) if p == id && rows.iter().any(|r| r.track.id == video_id))
     }
 
+    /// The playlist whose removal of song `video_id` is still waiting to go (its Undo
+    /// standing): YouTube Music would still say it has the song, but here it's on its
+    /// way out.
+    pub(super) fn removal_pending_of(&self, video_id: &str) -> Option<&str> {
+        match &self.undo {
+            Some(Undo::Removal { id, rows }) if rows.iter().any(|r| r.track.id == video_id) => Some(id),
+            _ => None,
+        }
+    }
+
     /// YouTube Music refused to take these entries out of this playlist: what it lists
     /// stands. The Undo's own ask of them, still to go when it settles, stays hidden
     /// until its own answer comes.

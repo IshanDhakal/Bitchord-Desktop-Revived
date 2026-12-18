@@ -785,10 +785,13 @@ impl App {
                 self.toast(error);
             }
             Resp::PlaylistsWith { video_id, ids } => {
+                // A playlist the song was just unticked out of still says it has it —
+                // the removal hasn't gone — but its box stays off.
+                let pending = self.removal_pending_of(&video_id).map(str::to_owned);
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && matches!(&tracks[..], [t] if t.id == video_id)
                 {
-                    ticks.answered(ids);
+                    ticks.answered(ids, pending.as_deref());
                 }
             }
             Resp::RemoveFailed { id, video_ids, set_ids, error } => {
