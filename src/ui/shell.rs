@@ -1692,28 +1692,38 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         tempo_button(app, ui, resp, accent, cap.bottom());
     }
 
+    // This line's own drag, kept for itself and cleared when it ends: a position
+    // another surface left in the shared `seek_drag` is never this line's to commit.
+    let own_id = egui::Id::new("bar-seek-own");
     if total > 0.0
         && let Some(p) = sresp.interact_pointer_pos()
     {
         if sresp.dragged() {
             app.seek_drag = Some(at(p));
+            // The song it was dragged on, so a drag outlived a song change unstated.
+            ui.ctx().data_mut(|d| *d.get_temp_mut_or_default::<Option<(u64, f32)>>(own_id) = Some((app.generation, at(p))));
         }
         if sresp.drag_stopped() || sresp.clicked() {
             app.seek_drag = None;
+            ui.ctx().data_mut(|d| *d.get_temp_mut_or_default::<Option<(u64, f32)>>(own_id) = None);
             app.actions.push(Action::Seek(at(p)));
         }
     }
     // A drag here whose target went away under it (the island's hold moving its strip,
     // as the pill grows) ends with no drag stopped: seek to where it got to, rather than
-    // leave the line there. Only this line's drag: now playing's and the mini player's set the same.
+    // leave the line there. Only this line's own drag — its position is its own, not
+    // whatever now playing's or the mini player's left in the shared one — and only on
+    // the song it was dragged on: a bar that comes back after the song moved on drops it.
     let dragging = sresp.dragged_by(egui::PointerButton::Primary);
-    // A literal id, not the scope's: the bar is drawn from two places (the island's Area,
+    // Literal ids, not the scope's: the bar is drawn from two places (the island's Area,
     // and the panel under Now playing), and the drag must carry across the swap.
     let was_id = egui::Id::new("bar-seek-was-dragged");
     if ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(was_id), dragging))
         && !dragging
-        && let Some(t) = app.seek_drag.take()
+        && let Some((song, t)) = ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<(u64, f32)>>(own_id), None))
+        && song == app.generation
     {
+        app.seek_drag = None;
         app.actions.push(Action::Seek(t));
     }
 }
