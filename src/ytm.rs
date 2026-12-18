@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::backend::{ArtistPage, Collection, ShelfLink};
 use crate::model::{Card, Chip, Link, Shelf, ShelfKind, Target, Thumb, Track};
+use crate::webmusic::Session;
 use crate::ytmapi::Api;
 
 pub struct HomePage {
@@ -1914,6 +1915,15 @@ async fn write(api: &Api, endpoint: &str, body: Value) -> anyhow::Result<Value> 
     Ok(value)
 }
 
+/// Like [`write`], as `account`: the sign-in and channel that asked for it.
+async fn write_as(api: &Api, account: &Session, endpoint: &str, body: Value) -> anyhow::Result<Value> {
+    let value = api.call_signed_in_as(account, endpoint, body).await?;
+    if value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")) {
+        anyhow::bail!("YouTube Music rejected the change");
+    }
+    Ok(value)
+}
+
 pub async fn create_playlist(api: &Api, title: &str, video_id: Option<&str>) -> anyhow::Result<String> {
     let mut body = json!({"title": title, "description": "", "privacyStatus": "PRIVATE"});
     if let Some(id) = video_id {
@@ -1945,6 +1955,12 @@ pub enum Duplicates {
 /// Add songs to a playlist in one request: `Ok(false)` when [`Duplicates::Ask`] found
 /// some there already, and none went in.
 pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<bool> {
+    let account = api.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+    add_videos_as(api, &account, playlist_id, video_ids, duplicates).await
+}
+
+/// Like [`add_videos`], as `account`: the sign-in and channel that asked for it.
+pub async fn add_videos_as(api: &Api, account: &Session, playlist_id: &str, video_ids: &[String], duplicates: Duplicates) -> anyhow::Result<bool> {
     // DEDUPE_OPTION_SKIP skips the check, not the songs: it's the one that adds twice.
     let option = match duplicates {
         Duplicates::Ask => "DEDUPE_OPTION_CHECK",
@@ -1952,7 +1968,7 @@ pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], dupl
         Duplicates::Add => "DEDUPE_OPTION_SKIP",
     };
     let actions: Vec<Value> = video_ids.iter().map(|v| json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": v, "dedupeOption": option})).collect();
-    let value = api.call_signed_in("browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
+    let value = api.call_signed_in_as(account, "browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
     if duplicates == Duplicates::Ask && asks_about_duplicates(&value) {
         return Ok(false);
     }
@@ -2040,6 +2056,12 @@ pub async fn remove_playlist_cover(api: &Api, id: &str) -> anyhow::Result<()> {
 /// Take entries out of a playlist, `(videoId, setVideoId)` pairs, in one request. Without
 /// a setVideoId (an empty one), the song goes, wherever it is in the playlist.
 pub async fn remove_videos(api: &Api, playlist_id: &str, items: &[(String, String)]) -> anyhow::Result<()> {
+    let account = api.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+    remove_videos_as(api, &account, playlist_id, items).await
+}
+
+/// Like [`remove_videos`], as `account`: the sign-in and channel that asked for it.
+pub async fn remove_videos_as(api: &Api, account: &Session, playlist_id: &str, items: &[(String, String)]) -> anyhow::Result<()> {
     let actions: Vec<Value> = items
         .iter()
         .map(|(v, set)| match set.is_empty() {
@@ -2047,7 +2069,7 @@ pub async fn remove_videos(api: &Api, playlist_id: &str, items: &[(String, Strin
             false => json!({"action": "ACTION_REMOVE_VIDEO", "removedVideoId": v, "setVideoId": set}),
         })
         .collect();
-    write(api, "browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
+    write_as(api, account, "browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
     Ok(())
 }
 

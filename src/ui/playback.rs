@@ -838,6 +838,11 @@ impl App {
     /// The number of the next play/queue collection ask: every ask its own, so the
     /// answer — or the failure — is matched to the intent that asked.
     pub(super) fn alloc_collection_ask(&mut self) -> u64 {
+        self.alloc_ask()
+    }
+
+    /// The next number for an answer matched to the edit that asked for it.
+    pub(super) fn alloc_ask(&mut self) -> u64 {
         self.ask_counter += 1;
         self.ask_counter
     }

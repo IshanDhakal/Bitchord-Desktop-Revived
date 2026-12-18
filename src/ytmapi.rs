@@ -320,6 +320,12 @@ impl Api {
         self.call_as(endpoint, body, &account).await
     }
 
+    /// Like `call_signed_in`, as `account`: the sign-in and channel that asked for the
+    /// request, even if the app's own changed while the request waited.
+    pub async fn call_signed_in_as(&self, account: &Session, endpoint: &str, body: Value) -> anyhow::Result<Value> {
+        self.call_as(endpoint, body, account).await
+    }
+
     /// Like `call_signed_in`, as the Google account's own channel whichever channel the
     /// app acts as.
     pub async fn call_as_google_account(&self, endpoint: &str, body: Value) -> anyhow::Result<Value> {

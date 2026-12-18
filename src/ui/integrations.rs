@@ -30,8 +30,12 @@ fn new_update_notice(
     use crate::update::State;
     let (version, key, persist) = match state {
         State::Ready { version, .. } => (version.clone(), format!("ready:{version}"), false),
-        State::Available { version, appimage_missing, .. } => {
-            let key = if appimage_missing { format!("appimage-missing:{version}") } else { version.clone() };
+        State::Available { version, missing, .. } => {
+            let key = match missing {
+                Some(crate::update::MissingAsset::AppImage) => format!("appimage-missing:{version}"),
+                Some(crate::update::MissingAsset::Rpm) => format!("rpm-missing:{version}"),
+                None => version.clone(),
+            };
             (version, key, true)
         }
         _ => return None,
@@ -47,8 +51,12 @@ mod update_notice_tests {
     fn notices_follow_the_release_and_asset_availability() {
         let mut last = Some("1".to_owned());
         let mut seen = last.clone().into_iter().collect();
-        let mut notice = |version: &str, missing| super::new_update_notice(
-            crate::update::State::Available { version: version.into(), appimage_missing: missing, url: String::new() },
+        let mut notice = |version: &str, missing: bool| super::new_update_notice(
+            crate::update::State::Available {
+                version: version.into(),
+                missing: missing.then_some(crate::update::MissingAsset::AppImage),
+                url: String::new(),
+            },
             &mut seen, &mut last,
         ).is_some();
         assert!(!notice("1", false));

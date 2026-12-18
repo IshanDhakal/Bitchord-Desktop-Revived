@@ -331,7 +331,8 @@ impl App {
                 log::debug!("list {playlist}: removing {} entries", items.len());
                 self.lists.edits.remove(&playlist, items.iter().map(|(_, set)| set.clone()));
                 self.selection.clear();
-                self.toast_undo("Removed from playlist", Undo::Removal { id: playlist, rows: taken });
+                let seq = self.start_removal(&playlist, &taken);
+                self.toast_undo("Removed from playlist", Undo::Removal { id: playlist, rows: taken, seq });
             }
             Action::NewPlaylist(tracks) => {
                 if self.logged_in { self.dialog = Some(Dialog::NewPlaylist { title: String::new(), tracks }); }

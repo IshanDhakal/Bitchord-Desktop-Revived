@@ -1,6 +1,6 @@
 //! Dialogs: new and edited playlists, collaborators, confirmations, and their parts.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, Rect, Ui};
 
@@ -143,13 +143,20 @@ impl App {
                                                 if tracks.len() == 1 && self.removal_pending(id, &tracks[0].id) {
                                                     self.undo();
                                                 } else {
-                                                    self.backend.request(Req::AddToPlaylist { playlist_id: id.clone(), tracks: tracks.clone(), duplicates: crate::ytm::Duplicates::Ask });
+                                                    // A newer add replaces any pending removal; its
+                                                    // failure takes this tick off only while it owns it.
+                                                    let ask = self.alloc_ask();
+                                                    let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                                                    self.clear_removal_intents(id, &ids);
+                                                    ticks.begin_add(id, ask);
+                                                    self.backend.request(Req::AddToPlaylist { playlist_id: id.clone(), tracks: tracks.clone(), duplicates: crate::ytm::Duplicates::Ask, ask: Some(ask) });
                                                 }
                                                 ticks.on.insert(id.clone());
                                             }
                                             Tick::On if ticks.held => {}
                                             Tick::On => {
                                                 ticks.on.remove(id);
+                                                ticks.clear_add(id);
                                                 self.untick(id.clone(), &tracks[0]);
                                             }
                                             Tick::Stays => {}
@@ -260,7 +267,7 @@ impl App {
                         };
                         if add || skip {
                             let how = if add { crate::ytm::Duplicates::Add } else { crate::ytm::Duplicates::Skip };
-                            self.backend.request(Req::AddToPlaylist { playlist_id: playlist_id.clone(), tracks: tracks.clone(), duplicates: how });
+                            self.backend.request(Req::AddToPlaylist { playlist_id: playlist_id.clone(), tracks: tracks.clone(), duplicates: how, ask: None });
                         }
                         done = add || skip || cancel;
                     }
@@ -601,6 +608,9 @@ pub(super) struct Ticks {
     known: Membership,
     /// The pointer went down while YouTube was being asked, and hasn't come up.
     held: bool,
+    /// The add this dialog last sent for each playlist: only that add's failure
+    /// takes its tick off, and a newer add of it replaces the number.
+    adds: HashMap<String, u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -627,28 +637,44 @@ enum Tick {
 
 impl Ticks {
     pub fn new(known: Membership) -> Self {
-        Ticks { on: HashSet::new(), known, held: false }
+        Ticks { on: HashSet::new(), known, held: false, adds: HashMap::new() }
     }
 
     /// Playlist `id` has the song after all (an untick undone or refused): ticked again.
-    /// Only where unticks take songs out, one song's, YouTube having said which have it.
+    /// Only where unticks take songs out, one song's, YouTube having said which have it
+    /// (or while it's still being asked: the answer then keeps this tick).
     pub fn put_back(&mut self, id: &str) {
-        if self.known == Membership::Known {
+        if matches!(self.known, Membership::Known | Membership::Asking) {
             self.on.insert(id.to_owned());
         }
     }
 
+    /// This dialog sent an add to `id` with `ask`; a stale add's failure must not clear it.
+    pub fn begin_add(&mut self, id: &str, ask: u64) {
+        self.adds.insert(id.to_owned(), ask);
+    }
+
+    /// Whether `ask` is still the add that owns `id`'s tick in this dialog.
+    pub fn owns_add(&self, id: &str, ask: u64) -> bool {
+        self.adds.get(id) == Some(&ask)
+    }
+
+    /// The add of `id` is done or replaced: no later failure need match it.
+    pub fn clear_add(&mut self, id: &str) {
+        self.adds.remove(id);
+    }
+
     /// YouTube Music's answer: the playlists that have the song, or `None` if it didn't
-    /// say. Ones ticked meanwhile stay. `pending` — a playlist whose removal of the song
-    /// is still to go here — isn't one that has it, whatever YouTube Music hasn't heard
-    /// yet: its box stays off.
-    pub fn answered(&mut self, ids: Option<HashSet<String>>, pending: Option<&str>) {
+    /// say. Ones ticked meanwhile stay. `pending` — playlists whose removal of the song
+    /// is still to go or in flight here — aren't ones that have it, whatever YouTube
+    /// Music hasn't heard yet: their boxes stay off.
+    pub fn answered(&mut self, ids: Option<HashSet<String>>, pending: &HashSet<String>) {
         if self.known != Membership::Asking {
             return;
         }
         match ids {
             Some(ids) => {
-                self.on.extend(ids.into_iter().filter(|p| Some(p.as_str()) != pending));
+                self.on.extend(ids.into_iter().filter(|p| !pending.contains(p)));
                 self.known = Membership::Known;
             }
             None => self.known = Membership::AddOnly,

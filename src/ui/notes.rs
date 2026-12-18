@@ -1143,7 +1143,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     // For a packaged copy, which can't install it itself: the new package to download,
     // except in a Flatpak, which Flatpak updates.
     let available = app.updater.as_ref().and_then(|u| match u.state() {
-        crate::update::State::Available { version, url, appimage_missing } if d.ready && version == d.version => Some((url, appimage_missing)),
+        crate::update::State::Available { version, url, missing } if d.ready && version == d.version => Some((url, missing)),
         _ => None,
     });
     let package_link = available.as_ref().filter(|_| !crate::update::flatpak());
@@ -1173,11 +1173,11 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(3.0);
                 ui.label(egui::RichText::new("by Loserdenji").font(theme::semibold(13.0)).color(accent));
                 ui.add_space(3.0);
-                let sub = if let Some((_, appimage_missing)) = &available {
-                    let step = if *appimage_missing {
-                        "This release does not currently include an AppImage for your system."
-                    } else {
-                        crate::update::package_step()
+                let sub = if let Some((_, missing)) = &available {
+                    let step = match *missing {
+                        Some(crate::update::MissingAsset::AppImage) => "This release does not currently include an AppImage for your system.",
+                        Some(crate::update::MissingAsset::Rpm) => "This release does not currently include an RPM package for your system.",
+                        None => crate::update::package_step(),
                     };
                     format!("You're on {}. {step}", crate::update::current_version())
                 } else if ready {
@@ -1212,8 +1212,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 16, bottom: 16 }).show(ui, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if let Some((url, appimage_missing)) = package_link {
-                    let label = if *appimage_missing { "View release" } else { tr!("settings-download") };
+                if let Some((url, missing)) = package_link {
+                    let label = if missing.is_some() { "View release" } else { tr!("settings-download") };
                     if widgets::pill(ui, label, None, true).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         close = true;

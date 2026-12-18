@@ -31,7 +31,8 @@ impl App {
         }
         // A song taken out by the song (no setVideoId) has no row to hide.
         self.lists.edits.remove(&id, taken.iter().filter_map(|t| t.set_id.clone().filter(|s| !s.is_empty())));
-        self.toast_undo(tr!("status-removed-playlist"), super::undo::Undo::Removal { id, rows: taken });
+        let seq = self.start_removal(&id, &taken);
+        self.toast_undo(tr!("status-removed-playlist"), super::undo::Undo::Removal { id, rows: taken, seq });
     }
 
     /// YouTube Music added none of `tracks`, as some are in the playlist already: the

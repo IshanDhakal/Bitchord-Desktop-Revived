@@ -694,6 +694,12 @@ pub struct App {
     /// Monotonic counter for the numbers given to play/queue collection asks (see
     /// `play_pending`), each answered — or ended — as its own.
     ask_counter: u64,
+    /// Monotonic counter for playlist edits made here, so an answer is matched to the
+    /// edit that asked for it.
+    playlist_edit_counter: u64,
+    /// Latest removal intent for each (playlist, song): kept from an untick through
+    /// dispatch until YouTube Music answers that removal.
+    removal_intents: HashMap<(String, String), u64>,
     /// Next song staged into the audio engine ahead of the current track's end for gapless playback.
     staged: Option<StagedNext>,
     buffering: bool,
@@ -1433,6 +1439,8 @@ impl App {
             generation: 0,
             gen_counter: 0,
             ask_counter: 0,
+            playlist_edit_counter: 0,
+            removal_intents: HashMap::new(),
             staged: None,
             buffering: false,
             skip_streak: 0,

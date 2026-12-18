@@ -37,6 +37,13 @@ pub const RELEASES: &str = "https://github.com/LoserDenji/Bitchord-Desktop-Reviv
 /// Release notes by version: `None` while fetching or when there are none.
 type Notes = Arc<Mutex<std::collections::HashMap<String, Option<String>>>>;
 
+/// A package asset a release does not have yet: the release page is linked instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingAsset {
+    AppImage,
+    Rpm,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Idle,
@@ -45,7 +52,7 @@ pub enum State {
     /// A newer version is out, for a copy that can't install it itself (the .deb, the
     /// Arch package, a Flatpak, or an AppImage that needs manual updating). The
     /// URL points to the package or, if unavailable, to the release page.
-    Available { version: String, url: String, appimage_missing: bool },
+    Available { version: String, url: String, missing: Option<MissingAsset> },
     Downloading { version: String, percent: u8 },
     /// `installer` is the setup exe, or for the portable build the new bitchord.exe.
     Ready { version: String, installer: PathBuf },
@@ -197,8 +204,8 @@ fn rpm_package(version: &str, arch: &str) -> String {
 /// zip, and on Linux an installer tarball (installed by `install.sh`), a `-portable-`
 /// one, a .deb, an .rpm and an Arch package; a copy a package manager owns instead points at
 /// the new package, which installs over it. A release without this asset yet reads as
-/// up to date except for supported AppImages, whose release can be published
-/// even when their build failed.
+/// up to date except for supported AppImages and RPM packages, whose release can be
+/// published even when their build failed.
 fn asset_name(version: &str) -> String {
     let portable = portable_dir().is_some();
     let arch = std::env::consts::ARCH;
@@ -242,17 +249,23 @@ enum ReleaseAsset<'a> {
 fn release_asset<'a>(release: &'a serde_json::Value, tag: &str, version: &str, want: &str, supported_image: bool, notify_only: bool) -> anyhow::Result<ReleaseAsset<'a>> {
     let Some(asset) = release["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == want)) else {
         log::info!("update: release {tag} has no {want} yet");
-        let state = if supported_image {
-            State::Available { version: version.to_owned(), url: release_page(tag), appimage_missing: true }
+        let missing = if supported_image {
+            Some(MissingAsset::AppImage)
+        } else if notify_only && want.ends_with(".rpm") {
+            Some(MissingAsset::Rpm)
         } else {
-            State::UpToDate
+            None
+        };
+        let state = match missing {
+            Some(missing) => State::Available { version: version.to_owned(), url: release_page(tag), missing: Some(missing) },
+            None => State::UpToDate,
         };
         return Ok(ReleaseAsset::Notice(state));
     };
     let url = asset["browser_download_url"].as_str().ok_or_else(|| anyhow::anyhow!("asset has no URL"))?;
     if supported_image || notify_only {
         log::info!("update: {version} is out");
-        return Ok(ReleaseAsset::Notice(State::Available { version: version.to_owned(), url: url.to_owned(), appimage_missing: false }));
+        return Ok(ReleaseAsset::Notice(State::Available { version: version.to_owned(), url: url.to_owned(), missing: None }));
     }
     Ok(ReleaseAsset::Download { asset, url })
 }
@@ -448,7 +461,7 @@ impl Updater {
         // for every architecture it may run on): the link is to the release's page.
         if flatpak() {
             log::info!("update: {version} is out");
-            return Ok(State::Available { url: release_page(tag), version, appimage_missing: false });
+            return Ok(State::Available { url: release_page(tag), version, missing: None });
         }
         let portable = portable_dir().is_some();
         let want = asset_name(&version);
@@ -836,7 +849,7 @@ mod tests {
 
     #[test]
     fn appimage_release_without_asset_notifies_both_modes_and_recovers() {
-        use super::{RELEASES, ReleaseAsset, State, release_asset};
+        use super::{MissingAsset, RELEASES, ReleaseAsset, State, release_asset};
         use serde_json::json;
 
         let tag = "v3.0.0";
@@ -850,12 +863,35 @@ mod tests {
                 release_asset(&missing, tag, version, asset, true, notify_only).unwrap()
             else { panic!("expected a notice") };
             assert_eq!(state, State::Available {
-                version: version.into(), url: format!("{RELEASES}/tag/{tag}"), appimage_missing: true,
+                version: version.into(), url: format!("{RELEASES}/tag/{tag}"), missing: Some(MissingAsset::AppImage),
             });
             match release_asset(&uploaded, tag, version, asset, true, notify_only).unwrap() {
-                ReleaseAsset::Notice(State::Available { url: link, appimage_missing: false, .. }) => assert_eq!(link, url),
+                ReleaseAsset::Notice(State::Available { url: link, missing: None, .. }) => assert_eq!(link, url),
                 _ => panic!("expected the newly uploaded asset"),
             }
+        }
+    }
+
+    #[test]
+    fn rpm_release_without_asset_notifies_with_the_release_page_and_recovers() {
+        use super::{MissingAsset, RELEASES, ReleaseAsset, State, release_asset};
+        use serde_json::json;
+
+        let tag = "v3.0.0";
+        let version = "3.0.0";
+        let asset = "bitchord-3.0.0-1.x86_64.rpm";
+        let missing = json!({"assets": [{"name": "other-package"}]});
+        let url = format!("{RELEASES}/download/{tag}/{asset}");
+        let uploaded = json!({"assets": [{"name": asset, "browser_download_url": url}]});
+        let ReleaseAsset::Notice(state) = release_asset(&missing, tag, version, asset, false, true).unwrap() else {
+            panic!("expected a notice");
+        };
+        assert_eq!(state, State::Available {
+            version: version.into(), url: format!("{RELEASES}/tag/{tag}"), missing: Some(MissingAsset::Rpm),
+        });
+        match release_asset(&uploaded, tag, version, asset, false, true).unwrap() {
+            ReleaseAsset::Notice(State::Available { url: link, missing: None, .. }) => assert_eq!(link, url),
+            _ => panic!("expected the uploaded RPM"),
         }
     }
 

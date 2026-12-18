@@ -94,12 +94,27 @@ fn same_album(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// An album's name without a trailing release-format suffix ("- Single", "- EP",
+/// "(Single)"). Only the format goes: a year or an edition word is part of the name.
+fn without_release_format(album: &str) -> String {
+    let name = normalize(album);
+    let mut words: Vec<&str> = name.split(' ').collect();
+    while words.len() > 1 && matches!(words.last(), Some(&"single" | &"ep")) {
+        words.pop();
+    }
+    words.join(" ")
+}
+
 /// A hit from the song's own album. A single (its album named after the song) takes the
 /// album's clip when the album has the very same song: "Love Story (Taylor's Version)",
 /// not "Master of Puppets (Live at the Troubadour)". A single's album name carries its
-/// format ("Not Like Us - Single"), which goes like an edition on either side.
+/// format ("Not Like Us - Single"), which goes like an edition on either side, without
+/// reducing meaningful title words ("Summer 2020" isn't "Summer 2024").
 fn own_album(hit_album: &str, hit_title: &str, album: &str, title: &str) -> bool {
-    same_album(hit_album, album) || clean_album(album) == clean_album(title) && !title.is_empty() && normalize(hit_title) == normalize(title)
+    same_album(hit_album, album)
+        || !title.is_empty()
+            && without_release_format(album) == normalize(title)
+            && normalize(hit_title) == normalize(title)
 }
 
 fn compilation(album: &str) -> bool {
@@ -498,6 +513,12 @@ mod tests {
         assert!(own_album("The Rise and Fall of a Midwest Princess", "Pink Pony Club", "Pink Pony Club - Single", "Pink Pony Club"));
         // The single itself, the album named after the song exactly: its own clip too.
         assert!(own_album("Anti-Hero - Single", "Anti-Hero", "Anti-Hero - Single", "Anti-Hero"));
+        // A title with a meaningful year keeps it: only the format suffix goes.
+        assert!(own_album("Other Album", "Summer 2020", "Summer 2020 - Single", "Summer 2020"));
+        assert!(!own_album("Other Album", "Summer 2020", "Summer 2024 - Single", "Summer 2020"));
+        // A suffixed single of the same take is the song's own; another take isn't.
+        assert!(own_album("Fearless (Taylor's Version)", "Love Story (Taylor's Version)", "Love Story (Taylor's Version) - Single", "Love Story (Taylor's Version)"));
+        assert!(!own_album("Fearless (Taylor's Version)", "Love Story", "Love Story (Taylor's Version) - Single", "Love Story (Taylor's Version)"));
     }
 
     #[test]

@@ -283,16 +283,35 @@ impl Lists {
         for t in &rows {
             *back.entry(t.track.id.clone()).or_default() += 1;
         }
+        // Entries first: an entry-backed row comes back by its entry, then the
+        // entry-less copies fill only the count still missing. A load can list an
+        // entry-less row while its entry-backed twin is still hidden; without this
+        // order that row would be added again, then the entry restored later, giving
+        // three copies of a song taken out twice.
+        let mut rows = rows;
+        rows.sort_by_key(|t| match (t.is_row(), t.set_id.is_some()) {
+            (true, true) => 0,
+            (true, false) => 1,
+            _ => 2,
+        });
         for t in rows {
-            // Already back, from a load since: a row with its entry by the entry, one
-            // without when as many rows of its song are in as were taken out — so a
-            // song listed twice comes back twice, and once a load has listed it twice
-            // again, neither again — and the song-only fallback by the song.
-            let same = |(x, s): (&Track, &Option<String>)| if t.set_id.is_some() { *s == t.set_id } else if t.is_row() { false } else { x.id == t.track.id };
-            let enough = t.is_row()
-                && t.set_id.is_none()
-                && back.get(&t.track.id).is_some_and(|&out| c.tracks.iter().filter(|x| x.id == t.track.id).count() >= out);
-            if c.tracks.iter().zip(&c.set_ids).any(same) || enough {
+            if t.is_row() {
+                if t.set_id.is_some() {
+                    // Already back, from a load since: by its entry.
+                    if c.tracks.iter().zip(&c.set_ids).any(|(_, s)| *s == t.set_id) {
+                        continue;
+                    }
+                } else {
+                    // A row without its entry is back once as many rows of its song are
+                    // in as were taken out — so a song listed twice comes back twice,
+                    // and once a load has listed it twice again, neither again.
+                    let want = back.get(&t.track.id).copied().unwrap_or(0);
+                    if c.tracks.iter().filter(|x| x.id == t.track.id).count() >= want {
+                        continue;
+                    }
+                }
+            } else if c.tracks.iter().any(|x| x.id == t.track.id) {
+                // The song-only fallback is back when the song is.
                 continue;
             }
             let i = t.below.as_ref().and_then(|b| c.set_ids.iter().position(|s| s.as_ref() == Some(b))).map_or(t.at, |i| i + 1).min(c.tracks.len());
@@ -699,6 +718,33 @@ mod tests {
         lists.put_back("PL1", gone);
         // The song's second row comes back: two again, not three.
         assert_eq!(songs(&lists, "PL1"), ["a", "a", "b"]);
+        assert_eq!(lists.get("PL1").unwrap().c.count, Some(3));
+    }
+
+    #[test]
+    fn entry_backed_rows_return_before_entryless_duplicates() {
+        let mut lists = Lists::default();
+        let load = lists.load("PL1", false, false).unwrap().load;
+        // Two copies of a: one with its entry, one without.
+        let mut c = collection("PL1", &["a", "a", "b"]);
+        c.set_ids = vec![None, Some("set-a".into()), Some("set-b".into())];
+        lists.arrived(load, c, false, &[]).unwrap();
+        let c = lists.collection_mut("PL1").unwrap();
+        let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == "a").collect();
+        let gone = taken(c, &rows);
+        c.remove_rows(&rows);
+        lists.edits.remove("PL1", gone.iter().filter_map(|t| t.set_id.clone()));
+        // A reload lists the entry-less row while set-a is still hidden.
+        let mut from_server = collection("PL1", &["a", "a", "b"]);
+        from_server.set_ids = vec![None, Some("set-a".into()), Some("set-b".into())];
+        let load = lists.load("PL1", false, false).unwrap().load;
+        lists.arrived(load, from_server, false, &[]).unwrap();
+        assert_eq!(songs(&lists, "PL1"), ["a", "b"]);
+        lists.put_back("PL1", gone);
+        // Two copies again, not three: the entry-backed row is restored and the
+        // entry-less one is not added again.
+        assert_eq!(songs(&lists, "PL1"), ["a", "a", "b"]);
+        assert_eq!(lists.get("PL1").unwrap().c.set_ids.iter().filter(|s| s.as_deref() == Some("set-a")).count(), 1);
         assert_eq!(lists.get("PL1").unwrap().c.count, Some(3));
     }
 
