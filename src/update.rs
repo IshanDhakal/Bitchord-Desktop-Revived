@@ -453,7 +453,8 @@ impl Updater {
         let portable = portable_dir().is_some();
         let want = asset_name(&version);
         let is_image = appimage() && !pacman();
-        let notify_only = deb() || pacman() || is_image;
+        // The .rpm never replaces itself either: only the package notice, like the .deb.
+        let notify_only = deb() || pacman() || rpm() || is_image;
         let supported_image = is_image && cfg!(target_arch = "x86_64");
         let (asset, url) = match release_asset(&release, tag, &version, &want, supported_image, notify_only)? {
             ReleaseAsset::Notice(state) => return Ok(state),
