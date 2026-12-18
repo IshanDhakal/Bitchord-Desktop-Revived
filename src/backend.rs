@@ -636,6 +636,19 @@ pub const LIKE_GAP: std::time::Duration = std::time::Duration::from_millis(400);
 /// takes out).
 pub static LIKES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A playlist's edits — an add and a removal for it — go one after another, like
+/// [`LIKES`]: an untick right behind its own add would otherwise land first, and the
+/// song stays in after all. One lock per playlist, so edits of different playlists
+/// don't wait for each other.
+static PLAYLIST_EDITS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The lock of playlist `id`'s edits: made on first use, kept for the session.
+fn playlist_edits(id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut all = PLAYLIST_EDITS.lock().unwrap();
+    all.entry(id.to_owned()).or_default().clone()
+}
+
 /// How long one like or unlike may take. Taken ones answer in about a quarter second;
 /// ones YouTube Music refuses while it limits the account are held 8–9 s before the 403
 /// (two of ten unlikes cost 17 of 27 s; in a transfer one like in six or so hangs).
@@ -1817,6 +1830,9 @@ impl Backend {
                     Resp::PlaylistChanged { id, message: "status-playlist-updated" }
                 }
                 Req::AddToPlaylist { playlist_id, tracks, duplicates } => {
+                    // One at a time with the removals: this completing first is what keeps
+                    // an untick behind it from landing before it.
+                    let _edits = playlist_edits(&playlist_id).lock_owned().await;
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
                     match ytm::add_videos(api, &playlist_id, &video_ids, duplicates).await {
                         Ok(true) => Resp::PlaylistChanged { id: playlist_id, message: "status-playlist-added" },
@@ -1832,6 +1848,8 @@ impl Backend {
                     Resp::PlaylistsWith { video_id, ids }
                 }
                 Req::RemoveFromPlaylist { playlist_id, items } => {
+                    // One at a time with the adds: behind one, this waits for it to land.
+                    let _edits = playlist_edits(&playlist_id).lock_owned().await;
                     match ytm::remove_videos(api, &playlist_id, &items).await {
                         Ok(_) => Resp::PlaylistChanged { id: playlist_id, message: "status-removed-playlist" },
                         Err(e) => {
