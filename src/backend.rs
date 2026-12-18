@@ -602,6 +602,10 @@ impl Resp {
                 | Resp::LikedMany { .. }
                 | Resp::AlreadyInPlaylist { .. }
                 | Resp::PlaylistsWith { .. }
+                // A failed add or removal says where it didn't land: the last
+                // account's playlist, not this one's to unstick a tick for.
+                | Resp::AddFailed { .. }
+                | Resp::RemoveFailed { .. }
                 | Resp::Artist(_)
                 | Resp::Link { .. }
                 | Resp::Subscribed { .. }
