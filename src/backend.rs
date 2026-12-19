@@ -1080,11 +1080,11 @@ impl SongQuality {
 /// Past it the command is left to see a dropped acknowledgement and stand down.
 const UPGRADE_ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn finish_upgrade_wait(rx: &mut tokio::sync::oneshot::Receiver<()>) -> bool {
+fn finish_upgrade_wait(rx: &mut tokio::sync::oneshot::Receiver<Option<u64>>) -> Option<u64> {
     // Close first: a send that won the race remains readable, and a later
     // one must fail before we cancel the prepared decoder.
     rx.close();
-    rx.try_recv().is_ok()
+    rx.try_recv().ok().flatten()
 }
 
 /// The playlists made lately, and when.
@@ -1152,6 +1152,11 @@ pub struct Backend {
     /// an overlapping attempt (a manual ask during the automatic one) ending can't
     /// clear the one still preparing.
     upgrading: Arc<std::sync::Mutex<UpgradeProgress>>,
+    /// The last upgrade published for its generation, by the engine's commit order:
+    /// a publication older than it is refused, so a task acknowledged late cannot
+    /// overwrite a later commit (an Atmos answer losing to a lossless choice that
+    /// already replaced it).
+    published: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
     /// Music providers, ported from Mochy-Music: Monochrome's FLAC and JioSaavn's AAC.
     monochrome: Arc<providers::Monochrome>,
     jiosaavn: Arc<providers::JioSaavn>,
@@ -1234,7 +1239,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -4219,27 +4224,29 @@ impl Backend {
         let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
         self.audio.send(AudioCmd::Upgrade { generation, decoder, shared: shared.clone(), at: actual_pos, seekable, seek, accepted: Some(accepted_tx), revision, mode });
         let accepted = match tokio::time::timeout(UPGRADE_ACCEPT_WAIT, &mut accepted_rx).await {
-            Ok(Ok(())) => true,
-            Ok(Err(_)) => false,
+            Ok(Ok(order)) => order,
+            Ok(Err(_)) => None,
             // The engine may have answered just as the wait expired.
             Err(_) => finish_upgrade_wait(&mut accepted_rx),
         };
-        if !accepted {
+        let Some(order) = accepted else {
             shared.cancel();
-            log::info!("{video_id}: the audio engine didn't take the upgrade; keeping the playing copy");
+            log::info!("{video_id}: the audio engine didn't take the upgrade, or couldn't open its output; keeping the playing copy");
             return;
-        }
+        };
 
         let mut current = self.current.lock().unwrap();
         let reverted = self.reverted.lock().unwrap();
         let active = current.as_ref().filter(|(id, _)| id == video_id).map(|(_, s)| s.as_ref());
-        if !publish_upgrade(accepted, &shared, active, mode)
+        let mut published = self.published.lock().unwrap();
+        if !publish_upgrade(*published, generation, order, &shared, active, mode)
             || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
             || reverted.contains(video_id)
         {
             log::debug!("hi-res upgrade for {video_id} dropped after the engine took it: a better copy or another song won");
             return;
         }
+        *published = Some((generation, order));
         *current = Some((video_id.to_owned(), shared.clone()));
         // Committed and published: the indicator's end may now say an upgrade happened.
         progress.succeed();
@@ -4597,11 +4604,17 @@ fn begin_upgrade(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Res
     UpgradeAttempt { state: state.clone(), tx: tx.clone(), wake: wake.clone(), generation, id, upgraded: false }
 }
 
-/// Whether a committed upgrade may be published: the engine accepted it, and the
-/// active stream is still no better (a concurrent upgrade may have installed a
-/// finer copy while this one waited for its acknowledgement).
-fn publish_upgrade(accepted: bool, new: &Shared, active: Option<&Shared>, mode: UpgradeMode) -> bool {
-    accepted && active.is_some_and(|active| new.preferred_over(active, mode))
+/// Whether a committed upgrade may be published: it was taken after the last one
+/// published for the song (the engine's commit order, not the order the
+/// acknowledgements arrive in — a slower Atmos answer must not overwrite a lossless
+/// commit that already replaced it), and the active stream is still no better (a
+/// concurrent upgrade may have installed a finer copy while this one waited for its
+/// acknowledgement).
+fn publish_upgrade(last: Option<(u64, u64)>, generation: u64, order: u64, new: &Shared, active: Option<&Shared>, mode: UpgradeMode) -> bool {
+    if last.is_some_and(|(last_gen, was)| last_gen == generation && was >= order) {
+        return false;
+    }
+    active.is_some_and(|active| new.preferred_over(active, mode))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5219,12 +5232,12 @@ mod upgrade_tests {
 
     #[test]
     fn an_expired_handoff_cannot_be_committed_after_the_stream_is_cancelled() {
-        let (send, mut wait) = tokio::sync::oneshot::channel();
-        assert!(!finish_upgrade_wait(&mut wait));
-        assert!(send.send(()).is_err(), "engine still allowed to take the cancelled decoder");
-        let (send, mut wait) = tokio::sync::oneshot::channel();
-        send.send(()).unwrap();
-        assert!(finish_upgrade_wait(&mut wait), "an already committed handoff must stand");
+        let (send, mut wait) = tokio::sync::oneshot::channel::<Option<u64>>();
+        assert_eq!(finish_upgrade_wait(&mut wait), None);
+        assert!(send.send(None).is_err(), "engine still allowed to take the cancelled decoder");
+        let (send, mut wait) = tokio::sync::oneshot::channel::<Option<u64>>();
+        send.send(Some(1)).unwrap();
+        assert_eq!(finish_upgrade_wait(&mut wait), Some(1), "an already committed handoff must stand");
     }
 
     #[test]
@@ -5283,8 +5296,8 @@ mod upgrade_tests {
         assert!(!dolby.preferred_over(&flac, UpgradeMode::Lossless));
         assert!(dolby.preferred_over(&flac, UpgradeMode::Better));
         assert!(!flac.preferred_over(&flac, UpgradeMode::Lossless));
-        assert!(!publish_upgrade(false, &flac, Some(&dolby), UpgradeMode::Lossless));
-        assert!(publish_upgrade(true, &flac, Some(&dolby), UpgradeMode::Lossless));
+        assert!(!publish_upgrade(Some((1, 2)), 1, 1, &flac, Some(&dolby), UpgradeMode::Lossless));
+        assert!(publish_upgrade(None, 1, 1, &flac, Some(&dolby), UpgradeMode::Lossless));
         assert!(!dolby.preferred_over(&flac, UpgradeMode::DolbyFallback));
         assert!(dolby.preferred_over(&aac, UpgradeMode::DolbyFallback));
         assert!(!aac.preferred_over(&dolby, UpgradeMode::DolbyFallback));
@@ -5429,12 +5442,28 @@ mod upgrade_tests {
         let active = playing("AAC", Some(192), 0, 0);
         let better = playing("FLAC", None, 0, 0);
         let worse = playing("MP3", Some(128), 0, 0);
-        assert!(publish_upgrade(true, &better, Some(&active), UpgradeMode::Better));
-        assert!(!publish_upgrade(false, &better, Some(&active), UpgradeMode::Better));
-        assert!(!publish_upgrade(true, &worse, Some(&active), UpgradeMode::Better));
-        assert!(!publish_upgrade(true, &better, None, UpgradeMode::Better));
+        assert!(publish_upgrade(None, 1, 1, &better, Some(&active), UpgradeMode::Better));
+        // An order older than the last published one is refused, whatever it carries.
+        assert!(!publish_upgrade(Some((1, 2)), 1, 1, &better, Some(&active), UpgradeMode::Better));
+        assert!(!publish_upgrade(None, 1, 1, &worse, Some(&active), UpgradeMode::Better));
+        assert!(!publish_upgrade(None, 1, 1, &better, None, UpgradeMode::Better));
         // A same-rung copy is not published over the one already playing.
-        assert!(!publish_upgrade(true, &playing("FLAC", None, 0, 0), Some(&better), UpgradeMode::Better));
+        assert!(!publish_upgrade(None, 1, 1, &playing("FLAC", None, 0, 0), Some(&better), UpgradeMode::Better));
+    }
+
+    #[test]
+    fn an_older_commit_cannot_publish_over_a_newer_one() {
+        let mut joc = info("E-AC-3", Some(768));
+        joc.atmos = true;
+        let dolby = Shared::new(0, 0, None, stream::Format::Aac, Some(joc), false);
+        let flac = playing("FLAC", None, 0, 0);
+        // An earlier Atmos commit (order 1) after a later lossless publication (order 2):
+        assert!(!publish_upgrade(Some((7, 2)), 7, 1, &dolby, Some(&flac), UpgradeMode::Better));
+        // A newer lossless selection (order 2) may replace a published Atmos (order 1):
+        assert!(publish_upgrade(Some((7, 1)), 7, 2, &flac, Some(&dolby), UpgradeMode::Lossless));
+        // A new song's first commit is not held back by the previous song's order:
+        assert!(publish_upgrade(Some((7, 5)), 8, 1, &flac, Some(&dolby), UpgradeMode::Lossless));
+        assert!(publish_upgrade(None, 7, 1, &flac, Some(&dolby), UpgradeMode::Lossless));
     }
 
     #[test]

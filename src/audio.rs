@@ -140,9 +140,12 @@ pub enum AudioCmd {
     /// song, a better copy of it. Sent by the backend once an addon answers after
     /// playback already started from YouTube. `seek` is the seek revision the decoder
     /// was positioned against: a seek that landed since rejects the handoff instead of
-    /// overriding it. `accepted` hears whether the engine committed, so the backend
-    /// publishes the new badge only then.
-    Upgrade { generation: u64, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration, seekable: bool, seek: u64, accepted: Option<tokio::sync::oneshot::Sender<()>>, revision: u64, mode: stream::UpgradeMode },
+    /// overriding it. `accepted` hears the engine's answer: `Some(order)` once the new
+    /// decoder is committed with a working output — `order` is the commit's identity in
+    /// the order the engine took it, so the backend publishes in that order — and
+    /// `None` when the output the new format needs wouldn't open, which leaves the
+    /// previous stream in place.
+    Upgrade { generation: u64, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration, seekable: bool, seek: u64, accepted: Option<tokio::sync::oneshot::Sender<Option<u64>>>, revision: u64, mode: stream::UpgradeMode },
     Pause,
     Resume,
     Stop,
@@ -3359,6 +3362,10 @@ fn run(
     let mut seekable = false;
     // Latest seek; a slower, older seek's decoder must not land after a newer one.
     let mut seek_seq: u64 = 0;
+    // Upgrades commit in the order they are taken; the identity goes back with the
+    // acknowledgement, so the backend publishes in commit order, not in the order
+    // the acknowledgements happen to arrive.
+    let mut upgrade_seq: u64 = 0;
     let seek_job: Arc<std::sync::Mutex<Option<SeekJob>>> = Default::default();
     let seek_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Dev hook: YTM_DEVICE_LOST=<secs> acts as if the output device disconnected that
@@ -3724,14 +3731,6 @@ fn run(
                     s.cancel();
                     continue;
                 }
-                // Every rejection is behind us: tell the backend to publish the
-                // handoff. If it stopped waiting, don't commit silently.
-                if let Some(accepted) = accepted
-                    && accepted.send(()).is_err()
-                {
-                    s.cancel();
-                    continue;
-                }
                 log::debug!("audio: upgrade generation {generation} to hi-res stream at {at:?}");
                 let track = TrackSpec::from_decoder(&s, &decoder);
                 if !output.is_open() {
@@ -3745,6 +3744,29 @@ fn run(
                     || (output.remote_target().is_none()
                         && output.mode.is_exclusive()
                         && !output.matches_exclusive_track(track));
+                // The output the new format needs is opened before anything is let go
+                // of. A refusal here leaves the previous stream untouched: the backend
+                // hears it as `None` and keeps its copy, instead of being told the
+                // upgrade landed and then playing into a device that isn't there.
+                if need_reopen && !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track) {
+                    let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
+                    wake();
+                    if let Some(accepted) = accepted {
+                        let _ = accepted.send(None);
+                    }
+                    s.cancel();
+                    continue;
+                }
+                // Every rejection is behind us and the output works, so the commit is
+                // certain now: hand the backend its identity in the order taken. If it
+                // stopped waiting, don't commit silently.
+                upgrade_seq += 1;
+                if let Some(accepted) = accepted
+                    && accepted.send(Some(upgrade_seq)).is_err()
+                {
+                    s.cancel();
+                    continue;
+                }
                 let can_xfade = !paused && !player.empty() && !status.bit_perfect() && !need_reopen;
                 if can_xfade {
                     // The YouTube copy fades out under the hi-res one, like a short crossfade.
@@ -3761,12 +3783,7 @@ fn run(
                     if let Some(old) = shared.take() {
                         old.cancel();
                     }
-                    if need_reopen {
-                        if !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track) {
-                            let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
-                            wake();
-                        }
-                    } else {
+                    if !need_reopen {
                         pure_from = None;
                         output.flush();
                     }
