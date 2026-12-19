@@ -502,10 +502,10 @@ impl App {
                     self.reco.new_from = cards;
                 }
             }
-            Resp::DailyDiscover(found) => {
+            Resp::DailyDiscover(discoveries) => {
                 // An empty answer is a failed fetch: the cards already showing stay.
-                if !found.is_empty() {
-                    self.discover = found;
+                if !discoveries.is_empty() {
+                    self.discover = discoveries;
                     self.rebuild_gacha_pool();
                 }
             }
@@ -1088,7 +1088,7 @@ impl App {
     fn rebuild_gacha_pool(&mut self) {
         let mut pool: Vec<Track> = self.listening.most_played(30, 0, 10);
         pool.extend(self.listening.forgotten_favorites().into_iter().take(5));
-        pool.extend(self.discover.iter().map(|(_, found)| found.clone()));
+        pool.extend(self.discover.iter().map(|d| d.found.clone()));
         pool.extend(self.listening.recently_played(10));
         pool.extend(self.home_rows.keep.iter().filter_map(|c| match &c.target {
             crate::model::Target::Song(t) => Some(t.clone()),

@@ -16,6 +16,7 @@ use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
 use super::widgets::{self, icon_at};
 use super::{Action, App};
+use crate::backend::Discovery;
 use crate::model::{Card, Target, Thumb, Track, pick, pick_thumb, sized};
 use crate::theme::{self, icon};
 
@@ -147,7 +148,7 @@ fn cards(app: &App) -> Vec<CardKind> {
     // carried its playlist cards with their play controls, and discoveries and keep
     // songs filling the cap first would quietly drop them off the hero.
     let reserved = playlists.len().min(2);
-    for (seed, found) in app.discover.iter() {
+    for Discovery { seed, found, .. } in app.discover.iter() {
         if cards.len() >= 6 - reserved {
             break;
         }
@@ -259,13 +260,30 @@ fn grid_items(app: &App, kind: Option<&CardKind>, max: usize) -> (String, Vec<Gr
         Some(CardKind::Greeting(None)) => {
             label = "Pick back up";
         }
-        // the other discoveries, each grown from its own seed; when the day's few
-        // discoveries run out, the recommendation rows carry the grid on — their
-        // songs are the unheard picks off the same taste, grown the same way
+        // the card's own seed's radio first, then the other discoveries; when the
+        // day's few discoveries run out, the recommendation rows carry the grid
+        // on — their songs are the unheard picks off the same taste, grown the
+        // same way
         Some(CardKind::Discover { seed, found }) => {
             label = "More discoveries";
             seen.push(found.id.clone());
-            for (s, f) in app.discover.iter() {
+            // the seed itself never fills a row, whichever list it comes from
+            seen.push(seed.id.clone());
+            // the rest of this card's seed's own radio grows its rows, so two
+            // discovery cards don't show the same songs
+            if let Some(Discovery { more, .. }) = app.discover.iter().find(|d| d.seed.id == seed.id) {
+                for t in more.iter() {
+                    if rows.len() >= max {
+                        break;
+                    }
+                    if seen.contains(&t.id) {
+                        continue;
+                    }
+                    seen.push(t.id.clone());
+                    rows.push(GridRow { thumbs: t.thumbs.clone(), title: t.title.clone(), sub: format!("Grown from {}", seed.title), action: Some(GridAction::Radio(t.clone())) });
+                }
+            }
+            for Discovery { seed: s, found: f, .. } in app.discover.iter() {
                 if rows.len() >= max {
                     break;
                 }
@@ -290,7 +308,6 @@ fn grid_items(app: &App, kind: Option<&CardKind>, max: usize) -> (String, Vec<Gr
                     rows.push(GridRow { thumbs: t.thumbs.clone(), title: t.title.clone(), sub: format!("Grown from {}", r.title), action: Some(GridAction::Radio(t.clone())) });
                 }
             }
-            let _ = seed;
         }
         // the playlists beside the one on the cover
         Some(CardKind::Playlist(c)) => {

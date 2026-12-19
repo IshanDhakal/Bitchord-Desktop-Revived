@@ -70,7 +70,7 @@ use egui::{Color32, Ui};
 use souvlaki::MediaControlEvent;
 
 use crate::audio::{AudioEvent, AudioHandle};
-use crate::backend::{ArtistPage, Backend, Explore, Library, Req, Resp, SearchResults};
+use crate::backend::{ArtistPage, Backend, Discovery, Explore, Library, Req, Resp, SearchResults};
 use crate::link::Link;
 use crate::lyrics::LyricsSet;
 use crate::media::Media;
@@ -636,8 +636,9 @@ pub struct App {
     hero: hero::Hero,
     /// The songs a gacha rolls from, rebuilt with the local rows.
     gacha_pool: Vec<Track>,
-    /// The hero's discoveries: what each grew from and what it found.
-    discover: Vec<(Track, Track)>,
+    /// The hero's discoveries: what each grew from, what it found and the rest of
+    /// its seed's radio — the card's own rows.
+    discover: Vec<Discovery>,
     /// "All time hits", the charts page's most played, as cards.
     all_time_hits: Vec<Card>,
     /// "From the community": playlists off the artists you play, not YouTube's own.

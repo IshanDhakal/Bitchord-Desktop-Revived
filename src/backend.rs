@@ -465,6 +465,15 @@ pub enum CoverChange {
     Remove,
 }
 
+/// One of the hero's discoveries: the seed it grew from, the unheard song the card
+/// shows, and the rest of that seed's radio — the card's own rows, so two
+/// discovery cards don't show the same songs.
+pub struct Discovery {
+    pub seed: Track,
+    pub found: Track,
+    pub more: Vec<Track>,
+}
+
 pub enum Resp {
     ForListening(Option<String>, Box<Resp>),
     Home(ytm::HomePage),
@@ -499,7 +508,7 @@ pub enum Resp {
     NewFromArtists(Vec<Card>),
     /// The hero's discoveries, and what each grew from; a failure answers with
     /// nothing, keeping what's already showing.
-    DailyDiscover(Vec<(Track, Track)>),
+    DailyDiscover(Vec<Discovery>),
     /// "All time hits" as song cards, and the community playlists and the live/
     /// music-video rows; failures keep what's already on screen.
     AllTimeHits(Vec<Card>),
@@ -1592,7 +1601,7 @@ impl Backend {
                     let heard: std::collections::HashSet<&str> = taste.heard.iter().map(String::as_str).collect();
                     let hidden = &taste.avoid_songs;
                     let hide = taste.hide_explicit;
-                    let found = futures_util::future::join_all(seeds.iter().map(|seed| {
+                    let discoveries = futures_util::future::join_all(seeds.iter().map(|seed| {
                         let heard = &heard;
                         let hidden = hidden;
                         async move {
@@ -1604,14 +1613,20 @@ impl Backend {
                             let unseen = candidates.iter().filter(|t| !heard.contains(t.id.as_str())).cloned().collect::<Vec<_>>();
                             let pool = if unseen.is_empty() { candidates } else { unseen };
                             let found = crate::recommend::Rng::new().unit();
-                            pool.get((found * pool.len() as f64) as usize).map(|t| (seed.clone(), (*t).clone()))
+                            pool.get((found * pool.len() as f64) as usize).map(|t| Discovery {
+                                seed: seed.clone(),
+                                found: (*t).clone(),
+                                // the pool's rest minus the pick, unseen-first order kept:
+                                // it reads as more discoveries off the same seed
+                                more: pool.iter().filter(|more| more.id != t.id).take(8).map(|more| (*more).clone()).collect(),
+                            })
                         }
                     }))
                     .await
                     .into_iter()
                     .flatten()
                     .collect();
-                    Resp::DailyDiscover(found)
+                    Resp::DailyDiscover(discoveries)
                 }
                 Req::AllTimeHits => {
                     let charts = ytm::charts(api).await?;
