@@ -134,9 +134,15 @@ impl DurableObject for Room {
             gone: false,
             tick: None,
         };
-        // First one in (or back into an emptied room) hosts.
-        if members.is_empty() {
-            meta.host = me.id.clone();
+        // First one in (or back into an emptied room) hosts. A room whose host left
+        // without promoting a successor (a missed checkpoint) is taken over by its
+        // oldest remaining member, or by the newcomer if none remain.
+        if members.is_empty() || !members.iter().any(|(_, m)| m.id == meta.host) {
+            if let Some((_, m)) = members.first() {
+                meta.host = m.id.clone();
+            } else {
+                meta.host = me.id.clone();
+            }
         }
         meta.empty_since = None;
         storage.put("meta", &meta).await?;
@@ -375,7 +381,8 @@ impl Room {
         let Some(mut meta) = storage.get::<Meta>("meta").await? else { return Ok(()) };
         if let Some(tick) = &me.tick {
             // The playhead lives on the socket, so save it for whoever joins next.
-            storage.put("tick", tick.to_string()).await?;
+            // Best-effort: a failed write must not keep the room without a host.
+            let _ = storage.put("tick", tick.to_string()).await;
         }
         let rest = self.members(Some(ws));
         self.report("leave", rest.len()).await;
