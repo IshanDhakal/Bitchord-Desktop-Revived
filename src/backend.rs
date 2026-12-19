@@ -4029,7 +4029,10 @@ impl Backend {
         let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
         let mut asks = tokio::task::JoinSet::new();
         let lookup = match request {
-            UpgradeRequest::AtmosRecheck | UpgradeRequest::SavedFallback(_) => hires::Lookup::AtmosRecheck,
+            // Only the periodic recheck is library-only: a saved preference's fallback
+            // is the song's first Atmos ask, and on addons without library-only search
+            // a recheck never even looks.
+            UpgradeRequest::AtmosRecheck => hires::Lookup::AtmosRecheck,
             _ => hires::Lookup::Upgrade { fresh: matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)) },
         };
         for (kind, on) in sources {
