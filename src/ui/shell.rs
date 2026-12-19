@@ -647,6 +647,9 @@ fn refresh_button(ui: &mut Ui) -> egui::Response {
     resp
 }
 
+/// The least shade behind the top row while the page is scrolled under it.
+const MIN_ROW_SHADE: f32 = 0.55;
+
 pub fn top_bar(app: &mut App, ui: &mut Ui) {
     // The search field lives on the Search page: nothing here to anchor suggestions to.
     // Its focus flag is left alone here: the page still has to see it before the box
@@ -671,31 +674,44 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
     let row = Rect::from_min_size(panel.min, vec2(panel.width(), 44.0));
     let right = panel.right() - super::titlebar::right_gap(ui.ctx(), row, 20.0);
     let at = pos2(right - 36.0, panel.top());
+    // The refresh button, beside the account circle (this fork has no back/forward row
+    // in the top bar: they live on the sidebar's logo line): at the corner when the
+    // account button has moved into the notch.
+    let refresh_x = if in_notch { right - 44.0 } else { at.x - 68.0 };
+    // The row on a layer of its own, over the page: header art scrolls up under the
+    // buttons and would otherwise cover the refresh button, which sat in the page's
+    // own layer, painted under by whatever scrolled past it.
+    egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(row.min).show(ui.ctx(), |ui| {
+        // Bright art scrolled under the row shows through and the controls get lost in
+        // it: once the page moves, an even shade over the row. It fades out across the
+        // row's lower part and on past it, so it doesn't end in a line through what's
+        // scrolled under.
+        let s = MIN_ROW_SHADE * (app.page_scrolled / 40.0).clamp(0.0, 1.0);
+        if s > 0.0 {
+            let (from, to) = (row.bottom() - 24.0, row.bottom() + 28.0);
+            ui.painter().rect_filled(row.with_max_y(from), 0.0, theme::shade(s));
+            vgradient(ui.painter(), row.with_min_y(from).with_max_y(to), theme::shade(s), Color32::TRANSPARENT);
+        }
+        let r = Rect::from_min_size(pos2(refresh_x, panel.top()), Vec2::splat(44.0));
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+        if refresh_button(&mut rui).clicked() {
+            app.refresh();
+        }
+    });
     if !in_notch {
-        // Its own layer, above the pages: a page's header art scrolls up into this corner
+        // Its own layer, above the row's: a page's header art scrolls up into this corner
         // and would otherwise cover the picture and take its clicks.
         egui::Area::new(ui.scope_id().with("account")).order(egui::Order::Middle).fixed_pos(at).show(ui.ctx(), |ui| {
             let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
             account_button(app, ui, r, resp, 18.0);
         });
     }
-    // The refresh button, beside the account circle (this fork has no back/forward row
-    // in the top bar: they live on the sidebar's logo line): at the corner when the
-    // account button has moved into the notch.
-    let refresh_x = if in_notch { right - 44.0 } else { at.x - 68.0 };
     if app.loading {
         let spin_x = if in_notch { refresh_x - 26.0 } else { at.x - 34.0 };
         egui::Area::new(ui.scope_id().with("loading")).order(egui::Order::Middle)
             .fixed_pos(pos2(spin_x, panel.top() + 8.0)).interactable(false).show(ui.ctx(), |ui| {
                 ui.add(egui::Spinner::new().size(20.0));
             });
-    }
-    {
-        let r = Rect::from_min_size(pos2(refresh_x, panel.top()), Vec2::splat(44.0));
-        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
-        if refresh_button(&mut rui).clicked() {
-            app.refresh();
-        }
     }
 }
 
