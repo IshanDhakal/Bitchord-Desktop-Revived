@@ -574,6 +574,11 @@ pub struct App {
     loading: bool,
     /// The current page's request failed with nothing cached: show a retry, not a skeleton.
     load_failed: bool,
+    /// The last load number handed out: the page shown's request is `page_load`, the last
+    /// Home request `home_load`, so a failure for a page left meanwhile is told apart.
+    loads: u64,
+    page_load: u64,
+    home_load: u64,
     search_text: String,
     /// The route query the box was last filled from, so clearing it isn't undone.
     search_synced: String,
@@ -1329,7 +1334,8 @@ impl App {
         backend.set_monochrome_servers(&mono_servers.join("\n"));
         backend.set_saavn_quality(jiosaavn_quality);
         backend.set_sources(&source_cfg);
-        backend.request(Req::Home(None));
+        // Load 1, which Home waits for (`home_load`).
+        backend.request_load(Req::Home(None), 1);
         if logged_in {
             backend.request(Req::Library);
             backend.request(Req::Account);
@@ -1390,6 +1396,9 @@ impl App {
             page_changed: 0.0,
             loading: false,
             load_failed: false,
+            loads: 1,
+            page_load: 0,
+            home_load: 1,
             search_text: String::new(),
             search_synced: String::new(),
             recent_searches: get("recent_searches").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
@@ -2028,11 +2037,29 @@ impl App {
         let coming = self.page_list().is_some_and(|id| self.lists.loading(id));
         self.loading = (req.is_some() || coming) && !cached;
         self.load_failed = false;
+        // Its requests carry this load, so only their failure fails the page. An album's or
+        // playlist's says so with its own load number (`Resp::CollectionMore`).
+        self.page_load = self.next_load();
         match req {
-            Some(Req::Library) => self.request_library(),
-            Some(r) => self.backend.request(r),
+            Some(Req::Home(params)) => self.request_home(params),
+            Some(Req::Library) => {
+                self.library_requested = std::time::Instant::now();
+                self.backend.request_load(Req::Library, self.page_load);
+            }
+            Some(r) => self.backend.request_load(r, self.page_load),
             None => {}
         }
+    }
+
+    fn next_load(&mut self) -> u64 {
+        self.loads += 1;
+        self.loads
+    }
+
+    /// Ask for Home (`params`: a mood's): Home waits for this one now.
+    pub(super) fn request_home(&mut self, params: Option<String>) {
+        self.home_load = self.next_load();
+        self.backend.request_load(Req::Home(params), self.home_load);
     }
 
     /// The album or playlist the page shows (the Library's liked songs are Liked Music).

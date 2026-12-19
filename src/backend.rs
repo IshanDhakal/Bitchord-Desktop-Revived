@@ -578,6 +578,9 @@ pub enum Resp {
     /// A past search left the account's history; the list already shows it gone.
     SearchForgotten,
     Error(String),
+    /// A page's load (`Backend::request_load`) answered `Error`: that answer, with the
+    /// load it was for, so a late one ends only its own page's wait.
+    LoadFailed { load: u64, failed: Box<Resp> },
 }
 
 impl Resp {
@@ -1304,10 +1307,19 @@ impl Backend {
     }
 
     pub fn request(&self, req: Req) {
-        self.request_scoped(req, None);
+        self.send(req, None, None);
+    }
+
+    /// A request a page waits for: should it fail, the answer says it was for `load`.
+    pub fn request_load(&self, req: Req, load: u64) {
+        self.send(req, None, Some(load));
     }
 
     pub fn request_scoped(&self, req: Req, scope: Option<Option<String>>) {
+        self.send(req, scope, None);
+    }
+
+    fn send(&self, req: Req, scope: Option<Option<String>>, load: Option<u64>) {
         let (what, quiet) = (req.name(), req.quiet());
         let play_gen = match &req {
             Req::Play { generation, .. } => Some(*generation),
@@ -1369,6 +1381,10 @@ impl Backend {
             {
                 let _ = this.tx.send(Resp::ended(id, load));
             }
+            let resp = match (load, resp) {
+                (Some(load), Some(failed @ Resp::Error(_))) => Some(Resp::LoadFailed { load, failed: Box::new(failed) }),
+                (_, resp) => resp,
+            };
             // A play or queue collection ask that failed (or was dropped) ends its
             // intent too, so only the ask whose answer came keeps one.
             if let Some(ask) = collection_ask
