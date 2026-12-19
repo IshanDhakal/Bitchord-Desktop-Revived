@@ -1923,6 +1923,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         glow_boost: 0.0,
         light: false,
         soft: false,
+        copy_menu: false,
     };
     let mut view = std::mem::take(&mut app.mini.pill_lyric_view);
     let out = view.show(&mut line_ui, frame);
@@ -2047,6 +2048,8 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         glow_boost: if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 },
         light: false,
         soft: true,
+        // A right-click on the card opens its own menu.
+        copy_menu: false,
     };
     let mut view = std::mem::take(&mut app.mini.lyric_view);
     let out = view.show(&mut line_ui, frame);
