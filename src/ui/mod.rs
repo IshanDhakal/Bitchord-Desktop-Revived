@@ -1058,9 +1058,13 @@ pub struct App {
     /// Settings › Appearance: the light lyrics renderer (Sonora's) — whole words, a
     /// clipped sweep, one eased scroll, no per-letter work. Barebones sets it.
     lyric_light: bool,
-    /// The active preset's lyrics with the effects off (see `lyric_fx`): kept here so
-    /// its address is stable — the karaoke view caches its layout by it.
-    plain_style: Option<(String, crate::preset::LyricStyle)>,
+    /// Settings › Appearance: which look the synced lyrics wear
+    /// (`preset::lyric_looks`), as the id the setting stores. Only the lyrics take it
+    /// on — the rest of the app keeps the theme it has.
+    lyric_look: String,
+    /// The look's lyrics with the effects off (see `lyric_fx`): kept here so its
+    /// address is stable — the karaoke view caches its layout by it.
+    plain_style: Option<(&'static str, crate::preset::LyricStyle)>,
     /// The keyboard shortcuts, and one being picked in Settings (see `keybinds`).
     keybinds: keybinds::State,
     queue_open: bool,
@@ -1714,6 +1718,10 @@ impl App {
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
             lyric_fx: get("lyric_fx").is_none_or(|v| v == "1"),
             lyric_light: get("lyric_light").is_some_and(|v| v == "1"),
+            // Older versions saved only whether the Light engine was on; without an
+            // explicit look, existing installs start with ytm-rs too.
+            lyric_look: get("lyric_look")
+                .unwrap_or_else(|| crate::preset::LYRIC_LOOK_DEFAULT.to_owned()),
             plain_style: None,
             row_drag: None,
             keybinds: keybinds::State::load(&get),
@@ -3369,6 +3377,7 @@ impl eframe::App for App {
         storage.set_string("cover_fx", b(self.cover_fx));
         storage.set_string("lyric_fx", b(self.lyric_fx));
         storage.set_string("lyric_light", b(self.lyric_light));
+        storage.set_string("lyric_look", self.lyric_look.clone());
         self.keybinds.bindings.save(storage);
         // Background test runs leave the user's real "last song" alone unless asked, and
         // where long tracks were left.

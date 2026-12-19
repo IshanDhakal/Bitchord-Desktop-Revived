@@ -1511,22 +1511,23 @@ pub(super) fn decorations<'a>(
 }
 
 fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now: f64, narrow: bool) {
-    // Settings › Appearance: the theme's lyrics with the blur and glow off, built once
-    // per theme and kept on the App — the karaoke view caches its layout by the style's
-    // address, so a fresh copy each frame would relayout every frame.
-    if !app.lyric_fx && app.plain_style.as_ref().is_none_or(|(theme, _)| *theme != app.look().id) {
-        let look = app.look();
-        let mut plain = look.lyrics.clone();
+    // Settings › Appearance › Lyrics renderer: the picked look's lyrics with the blur
+    // and glow off, built once per look and kept on the App — the karaoke view caches
+    // its layout by the style's address, so a fresh copy each frame would relayout
+    // every frame.
+    let (look, style) = crate::preset::lyric_look(&app.lyric_look);
+    if !app.lyric_fx && app.plain_style.as_ref().is_none_or(|(picked, _)| *picked != look) {
+        let mut plain = style.clone();
         plain.blur = 0.0;
         plain.glow = 0.0;
         if let Some(css) = &mut plain.css {
             css.past = css.past.map(|[opacity, _]| [opacity, 0.0]);
             css.upcoming = css.upcoming.map(|[opacity, _]| [opacity, 0.0]);
         }
-        app.plain_style = Some((look.id.clone(), plain));
+        app.plain_style = Some((look, plain));
     }
     let style = if app.lyric_fx {
-        &app.look().lyrics
+        style
     } else {
         &app.plain_style.as_ref().expect("just built").1
     };
@@ -1562,7 +1563,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         id,
         lyrics,
     );
-    // The decoration strings only change when the song, its source, the theme or the
+    // The decoration strings only change when the song, its source, the look or the
     // romanization/translation settings do; hashing all of them every frame of the
     // sweep was O(the lyrics' whole text). The identity is pointers and short strings.
     let identity = {
@@ -1571,7 +1572,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         std::ptr::from_ref(lyrics).hash(&mut h);
         id.hash(&mut h);
         lyrics.provider.key().hash(&mut h);
-        app.theme_id.hash(&mut h);
+        look.hash(&mut h);
         app.show_roman.hash(&mut h);
         app.show_trans.hash(&mut h);
         app.lyric_prefs.target.hash(&mut h);
@@ -1590,7 +1591,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
                 id.hash(&mut h);
                 lyrics.provider.key().hash(&mut h);
                 lyrics.unison.hash(&mut h);
-                app.theme_id.hash(&mut h);
+                look.hash(&mut h);
                 for r in &roman {
                     match r {
                         Some(karaoke::Roman::Timed(_, s)) | Some(karaoke::Roman::Text(s)) => s.hash(&mut h),

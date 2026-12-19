@@ -2003,7 +2003,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         lyrics.provider.key().hash(&mut h);
         // A download's submitter arrives after its lyrics.
         lyrics.unison.hash(&mut h);
-        app.theme_id.hash(&mut h);
+        crate::preset::lyric_look(&app.lyric_look).0.hash(&mut h);
         h.finish()
     };
     let id = id.clone();
@@ -2062,7 +2062,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         playing,
         now,
         rect: area,
-        style: &app.look().lyrics,
+        style: crate::preset::lyric_look(&app.lyric_look).1,
         accent: app.accent_color(),
         centered: true,
         own: super::karaoke::Own {

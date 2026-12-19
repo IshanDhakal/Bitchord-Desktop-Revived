@@ -478,6 +478,123 @@ pub fn active() -> &'static Preset {
     &all()[ACTIVE.load(std::sync::atomic::Ordering::Relaxed).min(all().len() - 1)]
 }
 
+/// What Settings › Appearance › Lyrics renderer starts from: the ytm-rs app's own
+/// look (upstream's "aeri" theme, whose "classic" is the same one), which the fork's
+/// preset set never carried.
+pub const LYRIC_LOOK_DEFAULT: &str = "ytm-rs";
+
+/// One choice of Settings › Appearance › Lyrics renderer: a look for the synced lyrics
+/// alone. Picking one changes how they're drawn, never the theme the rest of the app
+/// wears — that stays what it was.
+pub struct LyricLook {
+    /// As the setting stores it.
+    pub id: &'static str,
+    /// What the setting shows.
+    pub label: &'static str,
+    pub style: &'static LyricStyle,
+}
+
+/// The ytm-rs app's own look, upstream's "aeri" lyrics in this renderer's knobs: the
+/// line being sung at full, every other line a third and unblurred, no swell on it.
+/// The values upstream writes in its own units ride along in `css`, which the full
+/// renderer reads in place of the approximations; the knobs beside them are what the
+/// Light renderer draws, which has no rules of its own.
+fn ytm_rs_style() -> &'static LyricStyle {
+    static STYLE: OnceLock<LyricStyle> = OnceLock::new();
+    STYLE.get_or_init(|| LyricStyle {
+        font: "Inter".into(),
+        // 3 rem, of upstream's own 16 px rem
+        size: 1.0,
+        anchor: 0.37,
+        // upstream dims whole lines by their state, not by their distance from the
+        // one being sung, and keeps lines already sung where the rest are
+        active_alpha: 1.0,
+        inactive_alpha: 0.3,
+        falloff: 0.0,
+        past_alpha: None,
+        blur: 0.0,
+        glow: 0.5,
+        // no swell on the line being sung; the letter wave's 0.05 em crest at this size
+        active_scale: 1.0,
+        lift: 2.4,
+        css: Some(ThemeCss {
+            // every line a third and unblurred, and the glow at its own half on sung
+            // and held words alike
+            past: Some([0.3, 0.0]),
+            upcoming: Some([0.3, 0.0]),
+            glow_alpha: Some(0.5),
+            long_word_glow_alpha: Some(0.5),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+/// Material 3's lyrics, from upstream's theme of that name: the rest at a fifth, the
+/// lines already sung held at half behind a soft blur of their own.
+fn material3_style() -> &'static LyricStyle {
+    static STYLE: OnceLock<LyricStyle> = OnceLock::new();
+    STYLE.get_or_init(|| LyricStyle {
+        font: "Google Sans Flex".into(),
+        size: 1.15,
+        anchor: 0.37,
+        active_alpha: 1.0,
+        inactive_alpha: 0.2,
+        past_alpha: Some(0.5),
+        blur: 2.5,
+        blur_scope: BlurScope::Past,
+        glow: 0.5,
+        active_scale: 1.0,
+        lift: 2.4,
+        css: Some(ThemeCss {
+            past: Some([0.5, 2.5]),
+            upcoming: Some([0.2, 0.0]),
+            glow_alpha: Some(0.5),
+            long_word_glow_alpha: Some(0.5),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+/// Every look the Lyrics renderer offers: the ytm-rs app's own first (it's the
+/// default), then the fork's, then the themes' by name. The themes' are their presets'
+/// lyrics; the two upstream added after the fork's set was made — the ytm-rs app's own
+/// and Material 3 — are written out beside them.
+pub fn lyric_looks() -> &'static [LyricLook] {
+    static LOOKS: OnceLock<Vec<LyricLook>> = OnceLock::new();
+    LOOKS.get_or_init(|| {
+        let mut v = vec![
+            LyricLook { id: "ytm-rs", label: "ytm-rs", style: ytm_rs_style() },
+            LyricLook { id: "material3", label: "Material 3", style: material3_style() },
+        ];
+        v.extend(all().iter().map(|p| LyricLook { id: p.id.as_str(), label: p.name.as_str(), style: &p.lyrics }));
+        // the ytm-rs look leads as the default, the fork's own comes next
+        let rank = |l: &LyricLook| match l.id {
+            "ytm-rs" => 0,
+            DEFAULT_ID => 1,
+            _ => 2,
+        };
+        v.sort_by_key(|l| (rank(l), l.label.to_lowercase()));
+        v
+    })
+}
+
+/// The look a saved Lyrics renderer choice names — a theme's, the ytm-rs app's own, or
+/// the fork's — with the id it resolved to, which is how a change of it is told. One
+/// this build no longer knows reads as the default, never as broken.
+pub fn lyric_look(id: &str) -> (&'static str, &'static LyricStyle) {
+    match lyric_looks().iter().find(|l| l.id == id) {
+        Some(l) => (l.id, l.style),
+        None => (LYRIC_LOOK_DEFAULT, ytm_rs_style()),
+    }
+}
+
+/// The label for a saved look, as the setting shows it.
+pub fn lyric_look_label(id: &str) -> &'static str {
+    lyric_looks().iter().find(|l| l.id == id).map_or(LYRIC_LOOK_DEFAULT, |l| l.label)
+}
+
 /// The preset's cover thumbnail (JPEG), if it has one.
 pub fn cover(id: &str) -> Option<&'static [u8]> {
     const COVERS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/theme_covers.rs"));
@@ -502,5 +619,22 @@ mod tests {
         }
         assert_eq!(all().len(), list.len() + 1);
         assert_eq!(get("nope").id, DEFAULT_ID);
+    }
+
+    /// The Lyrics renderer's looks: the ytm-rs app's own leads as the default, the
+    /// fork's and every preset's lyrics are among them, no id twice, and one this
+    /// build doesn't know reads as the default.
+    #[test]
+    fn lyric_looks_are_complete() {
+        let looks = lyric_looks();
+        assert_eq!(looks[0].id, LYRIC_LOOK_DEFAULT);
+        for p in all() {
+            assert!(looks.iter().any(|l| l.id == p.id && std::ptr::eq(l.style, &p.lyrics)), "{} missing from the looks", p.id);
+        }
+        let mut ids: Vec<&str> = looks.iter().map(|l| l.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), looks.len(), "a look id is listed twice");
+        assert_eq!(lyric_look("nope").0, LYRIC_LOOK_DEFAULT);
     }
 }

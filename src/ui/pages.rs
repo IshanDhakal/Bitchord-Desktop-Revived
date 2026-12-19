@@ -4449,23 +4449,45 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             });
         }
         divider(ui);
-        setting_row(ui, "Lyrics renderer", Some("How the synced lyrics are drawn. Full is every per-letter animation; Light, ported from Sonora, draws whole words with a plain clipped sweep and one eased scroll — much the same look for a fraction of the work each frame. It gives up the letter waves, the words' sideways pop and the line's swell; Barebones uses it."), |ui| {
-            let mut pick = None;
-            let btn = dropdown_button(ui, if app.lyric_light { "Light" } else { "Full" }, 160.0, "Lyrics renderer");
+        setting_row(ui, "Lyrics renderer", Some("How the synced lyrics are drawn. The looks — ytm-rs's own (the default), the app's BitChord one, and the themes' — change only the lyrics, nothing else about the app. Light, ported from Sonora, draws whole words with a plain clipped sweep and one eased scroll — much the same look for a fraction of the work each frame. It gives up the letter waves, the words' sideways pop and the line's swell; Barebones uses it."), |ui| {
+            let mut pick: Option<Option<&'static str>> = None;
+            let btn = dropdown_button(ui, if app.lyric_light { "Light" } else { crate::preset::lyric_look_label(&app.lyric_look) }, 200.0, "Lyrics renderer");
+            let just_opened = btn.clicked();
             glass::popup(egui::Popup::menu(&btn), |ui| {
-                ui.set_width(160.0);
+                ui.set_width(200.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                ui.add_space(4.0);
-                for (label, light) in [("Full", false), ("Light", true)] {
-                    if option_row(ui, label, light == app.lyric_light).clicked() {
-                        pick = Some(light);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    ui.add_space(4.0);
+                    // Light is the engine, not a look: it draws whichever look is picked
+                    // the cheap way, so it stands apart from the looks below.
+                    let light = option_row(ui, "Light", app.lyric_light);
+                    if app.lyric_light && just_opened {
+                        light.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if light.clicked() {
+                        pick = Some(None);
                         ui.close();
                     }
-                }
-                ui.add_space(4.0);
+                    for look in crate::preset::lyric_looks() {
+                        let on = !app.lyric_light && look.id == app.lyric_look;
+                        let row = option_row(ui, look.label, on);
+                        if on && just_opened {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() {
+                            pick = Some(Some(look.id));
+                            ui.close();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
             });
-            if let Some(light) = pick {
-                app.lyric_light = light;
+            if let Some(look) = pick {
+                // A look rides the full renderer; Light is the engine alone.
+                app.lyric_light = look.is_none();
+                if let Some(id) = look {
+                    app.lyric_look = id.to_owned();
+                }
                 app.visual = theme::VisualPreset::Custom;
             }
         });

@@ -26,8 +26,11 @@ impl App {
             if now - at > step * all.len() as f64 + 1.5 {
                 self.quit(ctx);
             }
-        } else if self.theme_id != all[n].id {
+        } else if self.theme_id != all[n].id || self.lyric_look != all[n].id {
             self.theme_id = all[n].id.clone();
+            // The lyrics follow the Lyrics renderer's own setting, not the theme: the
+            // tour wears each theme's own anyway, as it always did.
+            self.lyric_look = all[n].id.clone();
         }
         let shot_id = egui::Id::unique("tour-shot");
         let requested: usize = ctx.data(|d| d.get_temp(shot_id)).unwrap_or(usize::MAX);
