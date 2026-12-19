@@ -584,6 +584,10 @@ pub enum Resp {
     /// stops, whether one actually handed off. Only a verified, worth-swapping copy
     /// shows it; a search that finds nothing stays silent.
     UpgradingQuality { generation: u64, active: bool, upgraded: bool },
+    /// The manual quality ask `ask` for `generation` finished, with its own result:
+    /// whether that ask's search handed off a finer copy. Only this close may say
+    /// the ask found nothing; the aggregate above never speaks for an ask.
+    UpgradeAskClosed { generation: u64, ask: u64, upgraded: bool },
     SongQualityNotice { generation: u64, revision: u64, message: String },
     /// What `generation`'s decoder is being fed, whatever the source (stats for nerds).
     StreamStats { generation: u64, stats: stream::Stats },
@@ -3992,7 +3996,8 @@ impl Backend {
     /// Monochrome's built-in streamer, or JioSaavn) and upgrade the playing stream in
     /// place. Prepare useful answers as they arrive. A cold addon can still
     /// improve the copy later if it offers a higher quality tier.
-    async fn try_upgrade_hires(&self, video_id: &str, generation: u64, track: &Track, request: UpgradeRequest) {
+    async fn try_upgrade_hires(&self, video_id: &str, generation: u64, track: &Track, request: UpgradeRequest) -> bool {
+        let mut upgraded = false;
         let recheck = matches!(request, UpgradeRequest::AtmosRecheck);
         let (revision, choice) = {
             let prefs = self.song_quality.lock().unwrap();
@@ -4003,15 +4008,15 @@ impl Backend {
             || (recheck && choice != SongChoice::Follow)
             || (fallback && (choice != SongChoice::Always || !self.atmos.load(Ordering::Relaxed)))
         {
-            return;
+            return false;
         }
         let mode = if fallback { UpgradeMode::DolbyFallback } else if choice != SongChoice::Follow { UpgradeMode::Lossless } else { UpgradeMode::Better };
         let lossless = mode == UpgradeMode::Lossless;
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
-            return;
+            return false;
         }
         if self.reverted.lock().unwrap().contains(video_id) {
-            return;
+            return false;
         }
         // Snapshot the configured sources together: the upgrade can come from any of
         // them. YouTube is the fallback the user is already playing, so it's skipped.
@@ -4021,14 +4026,14 @@ impl Backend {
         }
         let has_upgrade_path = sources.iter().any(|(kind, on)| *on && *kind != MusicSource::Youtube);
         if !has_upgrade_path {
-            return;
+            return false;
         }
 
         // Only a song override can replace Atmos (rung 3) with stereo.
         let playing_rung = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
             .and_then(|(_, s)| s.info.as_ref()).map_or(0, hires::Info::rung);
         if (playing_rung == 3 && !lossless) || (fallback && playing_rung != 0) {
-            return;
+            return false;
         }
 
         let started = std::time::Instant::now();
@@ -4090,7 +4095,7 @@ impl Backend {
             {
                 asks.abort_all();
                 log::debug!("hi-res upgrade for {video_id} cancelled while waiting");
-                return;
+                return false;
             }
             let (source, stream_res) = match tokio::time::timeout(std::time::Duration::from_millis(250), answers.recv()).await {
                 Ok(Some(answer)) => answer,
@@ -4101,23 +4106,24 @@ impl Backend {
                 id == video_id && playing.accepts(stream_res.info.as_ref(), mode)
             });
             if worth {
-                self.install_upgrade(video_id, generation, (source, stream_res), recheck, revision, mode).await;
+                upgraded |= self.install_upgrade(video_id, generation, (source, stream_res), recheck, revision, mode).await;
                 if matches!(request, UpgradeRequest::Song(_)) && lossless && self.playing_lossless(video_id) {
-                    return;
+                    return upgraded;
                 }
                 log::debug!("hi-res upgrade candidate handled after {:?}", started.elapsed());
             }
         }
+        upgraded
     }
 
-    async fn install_upgrade(&self, video_id: &str, generation: u64, (source, s): (Source, ResolvedStream), recheck: bool, revision: u64, mode: UpgradeMode) {
+    async fn install_upgrade(&self, video_id: &str, generation: u64, (source, s): (Source, ResolvedStream), recheck: bool, revision: u64, mode: UpgradeMode) -> bool {
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             log::debug!("hi-res upgrade for {video_id} dropped: generation changed");
-            return;
+            return false;
         }
         if self.reverted.lock().unwrap().contains(video_id) || (recheck && !self.atmos.load(Ordering::Relaxed)) {
             log::debug!("hi-res upgrade for {video_id} dropped: reverted to YouTube");
-            return;
+            return false;
         }
 
         if let Some(info) = s.info.as_ref() {
@@ -4176,7 +4182,7 @@ impl Backend {
                         || tokio::time::Instant::now() >= deadline
                     {
                         shared.cancel();
-                        return;
+                        return false;
                     }
                 }
             }
@@ -4187,12 +4193,12 @@ impl Backend {
             Ok(Err(e)) => {
                 shared.cancel();
                 log::warn!("failed to decode hi-res stream for {video_id} ({e:#}); continuing with standard quality");
-                return;
+                return false;
             }
             Err(e) => {
                 shared.cancel();
                 log::warn!("hi-res decoder task failed for {video_id} ({e:#}); continuing with standard quality");
-                return;
+                return false;
             }
         };
 
@@ -4200,7 +4206,7 @@ impl Backend {
             let spec = decoder.source_spec(&shared);
             if !spec.lossless || spec.atmos || spec.downmixed {
                 shared.cancel();
-                return;
+                return false;
             }
         }
         // What the badge will say, and the stats, read while the decoder is ours.
@@ -4216,7 +4222,7 @@ impl Backend {
             || self.reverted.lock().unwrap().contains(video_id)
         {
             shared.cancel();
-            return;
+            return false;
         }
         // The engine is the one that can still reject (a seek landed, a gapless
         // track is queued, a better copy got there first); publish only once it
@@ -4232,7 +4238,7 @@ impl Backend {
         let Some(order) = accepted else {
             shared.cancel();
             log::info!("{video_id}: the audio engine didn't take the upgrade, or couldn't open its output; keeping the playing copy");
-            return;
+            return false;
         };
 
         let mut current = self.current.lock().unwrap();
@@ -4244,7 +4250,7 @@ impl Backend {
             || reverted.contains(video_id)
         {
             log::debug!("hi-res upgrade for {video_id} dropped after the engine took it: a better copy or another song won");
-            return;
+            return false;
         }
         *published = Some((generation, order));
         *current = Some((video_id.to_owned(), shared.clone()));
@@ -4257,12 +4263,13 @@ impl Backend {
         drop(reverted);
         drop(current);
         self.wake();
+        true
     }
 
     /// Upgrade the active song if it isn't reverted: the swap is worth it only when
     /// some source answers with a strictly finer tier than the one playing, which
     /// `try_upgrade_hires` decides.
-    pub fn try_upgrade_active(&self, generation: u64, track: Option<Track>) {
+    pub fn try_upgrade_active(&self, generation: u64, track: Option<Track>, ask: u64) {
         let video_id = {
             let current = self.current.lock().unwrap();
             let Some((id, _)) = current.as_ref() else { return };
@@ -4275,9 +4282,12 @@ impl Backend {
             // skipped: a retry must be able to recover from an addon that answered
             // while one of its backends was unavailable (the Android app's
             // `clearCompletedTrackCalls` for its manual upgrade).
-            this.try_upgrade_hires(&video_id, generation, &track, UpgradeRequest::Manual).await;
-            // Nothing verified (or an overlapping attempt is still preparing):
-            // close the manual ask without clearing the other attempt.
+            let upgraded = this.try_upgrade_hires(&video_id, generation, &track, UpgradeRequest::Manual).await;
+            // The ask's own close, with its own result: only it may say the ask
+            // found nothing, wherever the aggregate indicator stands.
+            let _ = this.tx.send(Resp::UpgradeAskClosed { generation, ask, upgraded });
+            this.wake();
+            // The aggregate keeps its own say: hide when nothing else holds it.
             transition(&this.upgrading, &this.tx, &this.wake, generation, |state| state.hint(generation));
         });
     }

@@ -775,7 +775,7 @@ impl App {
         // upgrade under way was for the song before it.
         self.stream_stats = None;
         self.upgrading_quality = false;
-        self.upgrade_asked = false;
+        self.upgrade_asked = None;
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades, and so does a skip when blend skips is
@@ -953,6 +953,13 @@ impl App {
     pub(super) fn alloc_generation(&mut self) -> u64 {
         self.gen_counter += 1;
         self.gen_counter
+    }
+
+    /// The next number for a manual quality ask: each ask its own, so its own
+    /// close is matched to the click that asked.
+    pub(super) fn alloc_upgrade_ask(&mut self) -> u64 {
+        self.upgrade_ask_counter += 1;
+        self.upgrade_ask_counter
     }
 
     /// The number of the next play/queue collection ask: every ask its own, so the

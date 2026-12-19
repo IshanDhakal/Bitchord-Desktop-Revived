@@ -924,11 +924,6 @@ impl App {
                 // The stream that answered may already have been skipped past.
                 if generation == self.generation {
                     self.audio_info = Some((generation, info));
-                    // A verified upgrade's handoff publishes its quality here; the
-                    // progress event that follows says whether any attempt is left.
-                    if self.upgrading_quality {
-                        self.upgrade_asked = false;
-                    }
                 }
             }
             Resp::StreamStats { generation, stats } => {
@@ -941,13 +936,20 @@ impl App {
                     self.toast(message);
                 }
             }
-            Resp::UpgradingQuality { generation, active, upgraded } => {
+            Resp::UpgradeAskClosed { generation, ask, upgraded } => {
+                // The ask's own close, matched by its identity: only it may say the
+                // ask found nothing, and only if it didn't hand off a copy itself.
                 if generation == self.generation
-                    && note_upgrade(&mut self.upgrading_quality, &mut self.upgrade_asked, active, upgraded)
+                    && close_upgrade_ask(&mut self.upgrade_asked, ask, upgraded)
                 {
-                    // Only a manual ask speaks; a background search that found
-                    // nothing stays silent.
                     self.toast(tr!("player-quality-missing"));
+                }
+            }
+            Resp::UpgradingQuality { generation, active, .. } => {
+                // The aggregate indicator only: one hold shows it, the last release
+                // hides it. It never completes an ask; the ask's own close does.
+                if generation == self.generation {
+                    self.upgrading_quality = active;
                 }
             }
             Resp::ServerQueue(q) => self.adopt_server_queue(q),
@@ -1519,19 +1521,16 @@ pub(super) fn drop_banned_shelves(shelves: Vec<crate::model::Shelf>, banned: &[S
         .collect()
 }
 
-/// Apply an upgrade-progress event. Returns whether the listener should be told
-/// nothing was found: only a manual ask that never upgraded speaks, and only once.
-fn note_upgrade(upgrading: &mut bool, asked: &mut bool, active: bool, upgraded: bool) -> bool {
-    *upgrading = active;
-    if active {
+/// Apply a manual ask's own close. Returns whether the listener should be told
+/// nothing was found: only the ask it answers may say so, and only once — a close
+/// that handed off a finer copy says nothing, and an ask replaced by a newer click
+/// waits for that click's own close.
+fn close_upgrade_ask(asked: &mut Option<u64>, ask: u64, upgraded: bool) -> bool {
+    if *asked != Some(ask) {
         return false;
     }
-    if upgraded {
-        *asked = false;
-        false
-    } else {
-        std::mem::take(asked)
-    }
+    *asked = None;
+    !upgraded
 }
 
 /// When a song failed because of the account (Premium-only, or needs signing in),
@@ -1594,27 +1593,25 @@ fn keep_suggested_target(target: &Target, show_podcasts: bool, hide_explicit: bo
 }
 
 #[cfg(test)]
-mod upgrade_progress_tests {
-    use super::note_upgrade;
+mod upgrade_ask_tests {
+    use super::close_upgrade_ask;
 
     #[test]
-    fn an_upgrade_event_only_speaks_when_a_manual_ask_found_nothing() {
-        let (mut upgrading, mut asked) = (false, false);
-        // A background search that found nothing: silent.
-        assert!(!note_upgrade(&mut upgrading, &mut asked, false, false));
-        assert!(!upgrading);
-        // A verified copy being prepared shows; the handoff ends it as a success.
-        assert!(!note_upgrade(&mut upgrading, &mut asked, true, false));
-        assert!(upgrading);
-        asked = true;
-        assert!(!note_upgrade(&mut upgrading, &mut asked, false, true));
-        assert!(!upgrading && !asked);
-        // A manual ask that never found a copy says so once.
-        asked = true;
-        assert!(note_upgrade(&mut upgrading, &mut asked, false, false));
-        assert!(!asked);
-        // And a duplicate end from the same ask doesn't say it twice.
-        assert!(!note_upgrade(&mut upgrading, &mut asked, false, false));
+    fn only_an_ask_own_close_speaks_and_only_once() {
+        // The ask's own close, nothing found: says so once.
+        let mut asked = Some(4);
+        assert!(close_upgrade_ask(&mut asked, 4, false));
+        assert_eq!(asked, None);
+        // A duplicate close (the aggregate's duplicate hide) doesn't say it twice.
+        assert!(!close_upgrade_ask(&mut asked, 4, false));
+        // A close that handed off a copy says nothing.
+        asked = Some(5);
+        assert!(!close_upgrade_ask(&mut asked, 5, true));
+        assert_eq!(asked, None);
+        // An older ask's close never speaks for — or spends — the newer one waiting.
+        asked = Some(6);
+        assert!(!close_upgrade_ask(&mut asked, 5, false));
+        assert_eq!(asked, Some(6));
     }
 }
 

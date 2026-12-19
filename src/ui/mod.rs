@@ -920,9 +920,11 @@ pub struct App {
     stream_stats: Option<(u64, crate::stream::Stats)>,
     /// A background upgrade from YouTube to a hi-res copy is under way.
     upgrading_quality: bool,
-    /// The player's "Upgrade quality" was pressed and no hi-res stream has answered yet:
-    /// the difference between a search that ran and found nothing and one never started.
-    upgrade_asked: bool,
+    /// The pending "Upgrade quality" ask's identity: each ask its own, so only its
+    /// own close may report a miss — the aggregate indicator never speaks for it.
+    upgrade_asked: Option<u64>,
+    /// Monotonic counter for the numbers given to manual quality asks.
+    upgrade_ask_counter: u64,
     /// Play YouTube first and upgrade to hi-res in the background, instead of waiting
     /// for the addons before the song starts.
     disable_direct_stream: bool,
@@ -1662,7 +1664,8 @@ impl App {
             show_nerd_stats,
             stream_stats: None,
             upgrading_quality: false,
-            upgrade_asked: false,
+            upgrade_asked: None,
+            upgrade_ask_counter: 0,
             disable_direct_stream,
             art_changed: -10.0,
             accent: theme::RED,
