@@ -3445,13 +3445,14 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
     // ↑/↓ through the list: the song asks the addons in this order, so an addon moved
     // up is asked first (the same priority the sources list above orders by).
     let mut swap = None;
+    let row_w = ui.available_width();
     for i in 0..app.hires_sources.len() {
         let link = app.hires_sources[i].trim().to_owned();
         // One addon: switch, field, Test and × are one unit in a search.
         if !filter_show(ui, &format!("Bitchord addon {link} test")) {
             continue;
         }
-        ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(vec2(row_w, 42.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let mut on = app.hires_enabled.get(i).copied().unwrap_or(true);
             if toggle(ui, &mut on, "Addon on").changed() {
                 if let Some(slot) = app.hires_enabled.get_mut(i) {
@@ -3460,28 +3461,31 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
                 app.backend.set_hires_source(&live_sources(app));
             }
             ui.add_space(6.0);
-            let field_w = (ui.available_width() - 150.0).max(120.0);
-            ui.allocate_ui_with_layout(vec2(field_w, 42.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(field_w);
-                if super::text_field(ui, "", &mut app.hires_sources[i], false, "https://your-addon.example").changed() {
-                    edited = true;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::icon_button(ui, icon::X, 14.0, "Remove source", false).clicked() {
+                    remove = Some(i);
                 }
+                // Priority: up and down through the addon list.
+                if widgets::icon_button(ui, icon::CHEVRON_DOWN, 11.0, "Move this addon down", false).clicked()
+                    && i + 1 < app.hires_sources.len()
+                {
+                    swap = Some((i, i + 1));
+                }
+                if widgets::icon_button(ui, icon::CHEVRON_UP, 11.0, "Move this addon up", false).clicked()
+                    && i > 0
+                {
+                    swap = Some((i - 1, i));
+                }
+                hires_test_button(app, ui, &link);
+                let field_w = ui.available_width().max(0.0);
+                ui.allocate_ui_with_layout(vec2(field_w, 42.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(field_w);
+                    ui.set_max_width(field_w);
+                    if super::text_field(ui, "", &mut app.hires_sources[i], false, "https://your-addon.example").changed() {
+                        edited = true;
+                    }
+                });
             });
-            hires_test_button(app, ui, &link);
-            // Priority: up and down through the addon list.
-            if widgets::icon_button(ui, icon::CHEVRON_UP, 11.0, "Move this addon up", false).clicked()
-                && i > 0
-            {
-                swap = Some((i - 1, i));
-            }
-            if widgets::icon_button(ui, icon::CHEVRON_DOWN, 11.0, "Move this addon down", false).clicked()
-                && i + 1 < app.hires_sources.len()
-            {
-                swap = Some((i, i + 1));
-            }
-            if widgets::icon_button(ui, icon::X, 14.0, "Remove source", false).clicked() {
-                remove = Some(i);
-            }
         });
         hires_test_line(app, ui, &link);
         ui.add_space(6.0);
@@ -3566,14 +3570,13 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
 fn hires_test_button(app: &mut App, ui: &mut Ui, link: &str) {
     let empty = link.is_empty();
     if empty {
-        ui.add_space(ui.available_width().min(76.0));
+        ui.allocate_exact_size(vec2(64.0, 34.0), Sense::hover());
         return;
     }
     let slot = app.hires_tests.entry(link.to_owned()).or_default().clone();
     let state = slot.lock().unwrap().clone();
     if matches!(state, Some(None)) {
-        ui.add_space(ui.available_width().min(76.0));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(vec2(64.0, 34.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
             ui.spinner();
         });
         return;
@@ -3891,24 +3894,26 @@ fn settings_sources_lists(app: &mut App, ui: &mut Ui) {
 fn mono_servers_editor(app: &mut App, ui: &mut Ui) {
     let mut edited = false;
     let mut remove = None;
+    let row_w = ui.available_width();
     for i in 0..app.mono_servers.len() {
         let link = app.mono_servers[i].trim().to_owned();
         // One server: field, Test and × are one unit in a search.
         if !filter_show(ui, &format!("Monochrome server {link} test")) {
             continue;
         }
-        ui.horizontal(|ui| {
-            let field_w = (ui.available_width() - 110.0).max(120.0);
+        ui.allocate_ui_with_layout(vec2(row_w, 42.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if widgets::icon_button(ui, icon::X, 14.0, "Remove server", false).clicked() {
+                remove = Some(i);
+            }
+            mono_test_button(app, ui, &link);
+            let field_w = ui.available_width().max(120.0);
             ui.allocate_ui_with_layout(vec2(field_w, 42.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(field_w);
+                ui.set_max_width(field_w);
                 if super::text_field(ui, "", &mut app.mono_servers[i], false, "https://monochrome.example").changed() {
                     edited = true;
                 }
             });
-            mono_test_button(app, ui, &link);
-            if widgets::icon_button(ui, icon::X, 14.0, "Remove server", false).clicked() {
-                remove = Some(i);
-            }
         });
         let state = app.mono_tests.get(&link).and_then(|s| s.lock().unwrap().clone());
         test_line(ui, &state);
@@ -3927,14 +3932,13 @@ fn mono_servers_editor(app: &mut App, ui: &mut Ui) {
 /// The Test pill for one Monochrome server link (saved or still being typed).
 fn mono_test_button(app: &mut App, ui: &mut Ui, link: &str) {
     if link.is_empty() {
-        ui.add_space(ui.available_width().min(76.0));
+        ui.allocate_exact_size(vec2(64.0, 34.0), Sense::hover());
         return;
     }
     let slot = app.mono_tests.entry(link.to_owned()).or_default().clone();
     let state = slot.lock().unwrap().clone();
     if matches!(state, Some(None)) {
-        ui.add_space(ui.available_width().min(76.0));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(vec2(64.0, 34.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
             ui.spinner();
         });
         return;
