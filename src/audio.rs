@@ -1769,6 +1769,12 @@ struct Output {
     checked: Instant,
 }
 
+/// How many channels to open an output device with, given what it defaults to: stereo at
+/// most, since the system mixer spreads that across a surround device's speakers.
+fn output_channels(default: u16) -> u16 {
+    default.min(2)
+}
+
 impl Output {
     /// Doesn't open the device: the first song does. Also whether there's one to open.
     fn with_config(config: OutputConfig) -> (Self, bool) {
@@ -1784,7 +1790,7 @@ impl Output {
             OutputMode::Shared | OutputMode::WasapiExclusive => device.is_some(),
         };
         let dev_config = device.and_then(|d| d.default_output_config().ok());
-        let channels = dev_config.as_ref().and_then(|c| std::num::NonZero::new(c.channels())).unwrap_or(std::num::NonZero::new(2).unwrap());
+        let channels = dev_config.as_ref().and_then(|c| std::num::NonZero::new(output_channels(c.channels()))).unwrap_or(std::num::NonZero::new(2).unwrap());
         let rate = dev_config.as_ref().and_then(|c| std::num::NonZero::new(c.sample_rate())).unwrap_or(std::num::NonZero::new(48_000).unwrap());
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let lost = Arc::new(AtomicBool::new(false));
@@ -2249,7 +2255,28 @@ impl Output {
             log::warn!("audio: output device error: {e}");
             report();
         };
-        let sink = match DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()) {
+        // A device that defaults to more than two channels (a headset's virtual surround
+        // output, say) is opened as stereo: the system mixer spreads it across the speakers
+        // (#498). If that doesn't open, the device's own format does.
+        let default_channels = device.default_output_config().map(|c| c.channels()).unwrap_or(2);
+        let wanted = output_channels(default_channels);
+        let capped = wanted != default_channels;
+        let stereo_sink = if capped {
+            std::num::NonZero::new(wanted)
+                .and_then(|n| DeviceSinkBuilder::from_device(device.clone()).ok().map(|b| b.with_channels(n)))
+                .and_then(|b| b.with_error_callback(on_error.clone()).open_sink_or_fallback().ok())
+                .filter(|s| s.config().channel_count().get() == wanted)
+        } else {
+            None
+        };
+        if stereo_sink.is_some() {
+            log::info!("audio: {default_channels}-channel output device opened as stereo");
+        }
+        let opened = match stereo_sink {
+            Some(s) => Ok(s),
+            None => DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()),
+        };
+        let sink = match opened {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("audio: couldn't open the output device: {e}");
@@ -4367,6 +4394,14 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surround_outputs_open_as_stereo() {
+        assert_eq!(output_channels(1), 1);
+        assert_eq!(output_channels(2), 2);
+        assert_eq!(output_channels(6), 2);
+        assert_eq!(output_channels(8), 2);
+    }
 
     /// ALSA as it lists a PC's outputs under PipeWire (this one's, cut down): the plugins
     /// and servers, then each card's ways to one output.
