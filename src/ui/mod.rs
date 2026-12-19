@@ -101,8 +101,10 @@ pub enum Page {
     Transfer,
     /// Listen together.
     Jam,
-    /// BitChord LAN Connect (remote control from Android).
+    /// Mochy Link device integration.
     Connect,
+    /// BitChord Connect to Phone (v1.11+ encrypted two-way handoff).
+    PhoneConnect,
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -1735,6 +1737,10 @@ impl App {
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
             Ok("connect") => app.go(Page::Connect),
+            Ok("phone") | Ok("phone-connect") => {
+                app.connect.on_open_phone_page();
+                app.go(Page::PhoneConnect);
+            }
             Ok(p) if p.starts_with("album:") => app.go(Page::Album(p[6..].to_owned())),
             Ok(p) if p.starts_with("mood:") => app.go(Page::Mood(p[5..].to_owned())),
             Ok(p) if p.starts_with("artist:") => app.go(Page::Artist(p[7..].to_owned())),
@@ -3249,7 +3255,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        self.connect.host.stop();
+        self.connect.manager.stop();
         self.settle_now();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);

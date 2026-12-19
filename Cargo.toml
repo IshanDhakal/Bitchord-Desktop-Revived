@@ -97,8 +97,8 @@ url = "2.5.8"
 # The opt-in renderer: Vulkan, Metal on macOS (renderer.rs).
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "native-tls"] }
-# BitChord LAN Connect: pairing QR code matrix (connect.rs).
-qrcode = { version = "0.14", default-features = false }
+# BitChord Connect v1.11 (connect/): AES-256-GCM sealed session frames.
+aes-gcm = "0.10"
 # Mochy Link (mochy_link/): the phone app's pairing is an ECDH key agreement,
 # P-256, the same curve the Android app's LinkAuth uses.
 p256 = { version = "0.13", default-features = false, features = ["ecdh"] }

@@ -145,7 +145,11 @@ impl App {
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
                 if self.steered().is_some() {
-                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "next");
+                    if self.is_connect_remote() {
+                        self.toast("Queue editing isn't supported while playing on your phone.");
+                    } else {
+                        self.connect.link.remote_play_async(vec![t], 0, 0.0, "next");
+                    }
                     return;
                 }
                 let start = self.queue.play_next(t);
@@ -158,7 +162,11 @@ impl App {
             }
             Action::Enqueue(t) => {
                 if self.steered().is_some() {
-                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "queue");
+                    if self.is_connect_remote() {
+                        self.toast("Queue editing isn't supported while playing on your phone.");
+                    } else {
+                        self.connect.link.remote_play_async(vec![t], 0, 0.0, "queue");
+                    }
                     return;
                 }
                 let start = self.queue.enqueue(t);
@@ -169,8 +177,26 @@ impl App {
             }
             Action::Go(p) => self.go(p),
             Action::QueueJump(i) => {
-                if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
-                    self.connect.link.remote_queue("jump", spot);
+                if let Some(remote) = self.steered() {
+                    if let Some(spot) = steer_spot(&remote, i) {
+                        if let Some(peer) = self.connect.remote_peer_id().map(str::to_owned) {
+                            let id = i
+                                .checked_sub(1)
+                                .and_then(|idx| remote.up_next.get(idx))
+                                .map(|(_, t)| t.id.clone());
+                            self.connect.manager.send(
+                                &peer,
+                                crate::connect::SessionMessage::Control(crate::connect::ConnectControl {
+                                    action: "jump".to_owned(),
+                                    id,
+                                    index: Some(spot as i32),
+                                    ..crate::connect::ConnectControl::default()
+                                }),
+                            );
+                        } else {
+                            self.connect.link.remote_queue("jump", spot);
+                        }
+                    }
                     return;
                 }
                 self.drop_pending_play();
@@ -181,7 +207,11 @@ impl App {
             }
             Action::QueueRemove(i) => {
                 if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
-                    self.connect.link.remote_queue("remove", spot);
+                    if self.is_connect_remote() {
+                        self.toast("Queue editing isn't supported while playing on your phone.");
+                    } else {
+                        self.connect.link.remote_queue("remove", spot);
+                    }
                     return;
                 }
                 if let Some(saved) = self.queue.remove(i) {
@@ -237,7 +267,7 @@ impl App {
                 self.lyric_view.resume();
             }
             Action::Like(t, like) => {
-                if self.steered().is_some() && self.current_id() == Some(t.id.as_str()) {
+                if self.steered().is_some() && !self.is_connect_remote() && self.current_id() == Some(t.id.as_str()) {
                     self.connect.link.remote_command(serde_json::json!({ "action": "like", "value": like }));
                     return;
                 }

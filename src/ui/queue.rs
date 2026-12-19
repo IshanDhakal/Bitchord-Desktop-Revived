@@ -275,6 +275,19 @@ impl Queue {
         self.shuffle_original.is_some()
     }
 
+    /// Sets the shuffle flag without reordering `tracks` (used when mirroring a remote phone's
+    /// shuffle state whose reordered queue arrives separately as a `Queue` frame).
+    pub fn set_shuffle_flag(&mut self, on: bool) {
+        if on {
+            if self.shuffle_original.is_none() {
+                let start = self.index.map_or(0, |i| i + 1).min(self.tracks.len());
+                self.shuffle_original = Some(self.tracks[start..].to_vec());
+            }
+        } else {
+            self.shuffle_off();
+        }
+    }
+
     /// Play `t` after the current song: true when nothing was playing, so it starts now.
     pub fn play_next(&mut self, t: Track) -> bool {
         let at = self.index.map_or(0, |i| i + 1).min(self.tracks.len());

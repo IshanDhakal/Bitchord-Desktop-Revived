@@ -1239,6 +1239,9 @@ impl App {
     /// stream refused is the backup stream's to offer first.
     fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
         if generation == self.generation {
+            if super::connect::handle_local_play_error(self, generation) {
+                return;
+            }
             if offer_backup_at.is_some_and(|at| self.offer_backup_stream(at)) {
                 return;
             }

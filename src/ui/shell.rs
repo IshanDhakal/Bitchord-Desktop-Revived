@@ -1246,7 +1246,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let lcd_l = run_l + run_w + 8.0;
     let cover = Rect::from_center_size(pos2(lcd_l + 17.0, cy), Vec2::splat(34.0));
     let text_l = cover.right() + 8.0;
-    let steer_here = steer.as_ref().filter(|r| r.song.is_some() || !r.up_next.is_empty());
+    // Hide the redundant green-dot steer pill for BitChord Connect (the output phone icon on the right already indicates it).
+    let steer_here = steer
+        .as_ref()
+        .filter(|r| !app.is_connect_remote() && (r.song.is_some() || !r.up_next.is_empty()));
     let text_r = if steer_here.is_some() { right_l - 56.0 } else { right_l - 6.0 };
     let text_w = (text_r - text_l).max(20.0);
     let ink = |h: f32| {
@@ -1345,8 +1348,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         let dot = if remote.reachable { theme::GREEN } else { Color32::from_rgb(0xff, 0x5c, 0x5c) };
         painter.circle_filled(pos2(pill.right() - 10.0, pill.center().y), 3.5, dot);
         if resp.clicked() {
-            app.actions.push(Action::Go(Page::Connect));
-            app.connect.open_device(&remote.id);
+            let tab = if app.is_connect_remote() {
+                super::pages::SettingsTab::PhoneConnect
+            } else {
+                app.connect.open_device(&remote.id);
+                super::pages::SettingsTab::Devices
+            };
+            super::pages::settings_open(app, tab);
+            app.settings_open = true;
         }
     }
 
@@ -1875,7 +1884,20 @@ pub(super) fn volume_now(app: &App) -> f32 {
 pub(super) fn set_volume(app: &mut App, level: f32) {
     if app.steer_volume_now().is_some() {
         app.steer_volume_sent(level);
-        app.connect.link.remote_command(serde_json::json!({ "action": "volume", "value": level }));
+        if let Some(remote) = app.steered()
+            && remote.kind == "bitchord"
+        {
+            app.connect.manager.send(
+                &remote.id,
+                crate::connect::SessionMessage::Control(crate::connect::ConnectControl {
+                    action: "volume".to_owned(),
+                    volume: Some(level.clamp(0.0, 1.0)),
+                    ..crate::connect::ConnectControl::default()
+                }),
+            );
+        } else {
+            app.connect.link.remote_command(serde_json::json!({ "action": "volume", "value": level }));
+        }
     } else {
         app.audio.set_volume(level);
     }

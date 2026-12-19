@@ -88,6 +88,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
             Page::Connect => super::connect::page(app, ui),
+            Page::PhoneConnect => super::connect::phone_page(app, ui),
         }
         // Room to scroll the last rows clear of the player's frosted strip.
         ui.add_space(96.0);
@@ -2157,6 +2158,8 @@ pub(super) enum SettingsTab {
     Mini,
     #[default]
     Account,
+    PhoneConnect,
+    Devices,
     Connections,
     Discord,
     General,
@@ -2179,18 +2182,21 @@ mod tab_icons {
     pub const GAMEPAD: &str = "M6 11h4M8 9v4M15 12h.01M18 10h.01M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z";
     pub const KEYBOARD: &str = "M10 8h.01M12 12h.01M14 8h.01M16 12h.01M18 8h.01M6 8h.01M7 16h10M8 12h.01M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z";
     pub const WRENCH: &str = "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z";
+    pub const SMARTPHONE: &str = "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM12 18h.01";
     pub const INFO: &str = "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M12 16v-4M12 8h.01";
 }
 
 impl SettingsTab {
     /// In the order they're listed.
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 15] = [
         Self::Playback,
         Self::Sources,
         Self::Lyrics,
         Self::Appearance,
         Self::Mini,
         Self::Account,
+        Self::PhoneConnect,
+        Self::Devices,
         Self::Connections,
         Self::Discord,
         Self::General,
@@ -2201,6 +2207,7 @@ impl SettingsTab {
     ];
 
     /// The categories under their group's heading.
+    /// `PhoneConnect` and `Devices` stay inside the Settings modal as sub-pages opened from `Account`.
     fn groups() -> [(&'static str, &'static [Self]); 4] {
         use SettingsTab::*;
         [
@@ -2219,6 +2226,8 @@ impl SettingsTab {
             Self::Appearance => tr!("settings-appearance"),
             Self::Mini => tr!("settings-mini-player"),
             Self::Account => tr!("settings-account"),
+            Self::PhoneConnect => "Connect to Phone",
+            Self::Devices => "Device integration",
             Self::Connections => tr!("settings-connections"),
             // A name, as its own section has it.
             Self::Discord => "Discord",
@@ -2239,6 +2248,8 @@ impl SettingsTab {
             Self::Appearance => Path(tab_icons::PAINTBRUSH),
             Self::Mini => Glyph(icon::PICTURE_IN_PICTURE),
             Self::Account => Glyph(icon::CIRCLE_USER),
+            Self::PhoneConnect => Path(tab_icons::SMARTPHONE),
+            Self::Devices => Glyph(icon::LINK),
             Self::Connections => Glyph(icon::LINK),
             Self::Discord => Path(tab_icons::GAMEPAD),
             Self::General => Glyph(icon::SETTINGS),
@@ -2550,7 +2561,10 @@ fn settle_room(ctx: &egui::Context, needed: f32, fill: f32, h: f32) -> f32 {
 }
 
 /// Picking a category ends a search: it's where you were looking to go.
-fn settings_open(app: &mut App, tab: SettingsTab) {
+pub(super) fn settings_open(app: &mut App, tab: SettingsTab) {
+    if tab == SettingsTab::PhoneConnect {
+        app.connect.on_open_phone_page();
+    }
     app.settings_tab = tab;
     app.settings_search.clear();
     app.settings_page = true;
@@ -2575,6 +2589,10 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
                 super::transfer::settings_section(app, ui);
             }
         }
+        SettingsTab::PhoneConnect if !filtering() => super::connect::phone_settings(app, ui),
+        SettingsTab::PhoneConnect => {},
+        SettingsTab::Devices if !filtering() => super::connect::devices_settings(app, ui),
+        SettingsTab::Devices => {},
         // A Settings search already sees these controls under Account.
         SettingsTab::Connections if !filtering() => settings_connections(app, ui),
         SettingsTab::Connections => {},
@@ -2614,7 +2632,11 @@ fn settings_nav(app: &mut App, ui: &mut Ui, chevrons: bool) {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if i == 0 { 24.0 } else { 34.0 }), Sense::hover());
             ui.painter().text(pos2(rect.left() + 10.0, rect.bottom() - 7.0), Align2::LEFT_BOTTOM, group, theme::semibold(12.0), theme::text_faint());
             for &tab in tabs {
-                let selected = !chevrons && !filtering() && tab == app.settings_tab;
+                let selected = !chevrons
+                    && !filtering()
+                    && (tab == app.settings_tab
+                        || (tab == SettingsTab::Account
+                            && matches!(app.settings_tab, SettingsTab::PhoneConnect | SettingsTab::Devices)));
                 if settings_nav_row(ui, tab, selected, chevrons, accent).clicked() {
                     pick = Some(tab);
                 }
@@ -2730,13 +2752,20 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
             app.go(Page::Jam);
         }
         divider(ui);
-        let connect_desc = match (app.connect.active_remote_name(), app.connect.link.state().devices.first()) {
-            (_, Some(phone)) => format!("Paired with {} · steer each other, swap likes and stream files over Wi-Fi.", phone.name),
-            (Some(phone), None) => format!("Connected to {phone} · control PC playback over local Wi-Fi or Tailscale."),
-            (None, None) => "Pair a Mochy phone or BitChord Android over local Wi-Fi to control playback from it, and steer the phone from here.".to_owned(),
+        let phone_desc = match app.connect.active_remote_name() {
+            Some(phone) => format!("Connected to {phone} · play on BitChord for Android over Wi-Fi, hotspot, or USB tethering."),
+            None => "Play on BitChord for Android over the same Wi-Fi, hotspot, or USB tethering.".to_owned(),
+        };
+        if open_row(ui, "Connect to Phone", &phone_desc) {
+            settings_open(app, SettingsTab::PhoneConnect);
+        }
+        divider(ui);
+        let connect_desc = match app.connect.link.state().devices.first() {
+            Some(phone) => format!("Paired with {} · steer each other, swap likes and stream files over Wi-Fi.", phone.name),
+            None => "Pair a Mochy phone over local Wi-Fi to steer playback, swap likes and stream files.".to_owned(),
         };
         if open_row(ui, "Device integration", &connect_desc) {
-            app.go(Page::Connect);
+            settings_open(app, SettingsTab::Devices);
         }
     });
     if busy && filter_show(ui, "finish signing in in the window that opened") {
@@ -4893,6 +4922,12 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                     for d in drivers {
                         let selected = !app.destination.is_remote() && app.asio_device.as_ref() == Some(&d.id);
                         if option_row_marked(ui, &d.name, Some(theme::icon::DISC_3), selected).clicked() {
+                            app.connect.link.remote_stop();
+                            if let Some(remote_id) = app.connect.remote_peer_id().map(str::to_owned)
+                                && !super::connect::take_back_from_phone(app, &remote_id)
+                            {
+                                continue;
+                            }
                             app.asio_device = Some(d.id);
                             app.asio_device_name = d.name;
                             if app.destination.is_remote() {
@@ -4981,6 +5016,8 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                         // The hub says both ends of it: the refusal when the
                         // phone turns the queue away, and "Playing on …" only
                         // once it has taken them.
+                        // Defer Connect release until Mochy actually accepts the handoff.
+                        app.connect.defer_release_for_mochy(&d.id);
                         app.connect.link.hand_over(&d.id, songs, app.queue.index.unwrap_or(0), position);
                         ui.close();
                     }
@@ -5025,13 +5062,51 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
             }
             ui.add_space(4.0);
             divider(ui);
-            let connect_label = match (app.connect.active_remote_name(), app.connect.link.state().remote.as_ref().map(|r| r.name.clone())) {
-                (Some(phone), _) => format!("Remote: {phone}"),
-                (None, Some(phone)) => format!("Steering {phone}"),
-                (None, None) => "Devices".to_owned(),
+            let phone_snap = app.connect.manager.snapshot();
+            let connected_phones: Vec<_> = phone_snap
+                .devices
+                .into_iter()
+                .filter(|d| d.paired && d.connected)
+                .collect();
+            let mut handoff_to: Option<String> = None;
+            let mut take_back_id: Option<String> = None;
+            for phone in &connected_phones {
+                let is_remote = app.connect.remote_peer_id() == Some(phone.id.as_str());
+                let label = if is_remote {
+                    format!("{} (playing)", phone.name)
+                } else {
+                    format!("Play on {}", phone.name)
+                };
+                if option_row_marked(ui, &label, Some(theme::icon::LINK), is_remote).clicked() {
+                    if is_remote {
+                        take_back_id = Some(phone.id.clone());
+                    } else {
+                        handoff_to = Some(phone.id.clone());
+                    }
+                    ui.close();
+                }
+            }
+            if let Some(id) = handoff_to {
+                super::connect::transfer_to_phone(app, &id);
+            } else if let Some(id) = take_back_id {
+                super::connect::take_back_from_phone(app, &id);
+            }
+            let phone_label = match app.connect.active_remote_name() {
+                Some(phone) => format!("Connect to Phone · {phone}"),
+                None => "Connect to Phone".to_owned(),
             };
-            if option_row_marked(ui, &connect_label, Some(theme::icon::LINK), false).clicked() {
-                app.actions.push(Action::Go(Page::Connect));
+            if option_row_marked(ui, &phone_label, Some(theme::icon::LINK), false).clicked() {
+                settings_open(app, SettingsTab::PhoneConnect);
+                app.actions.push(Action::Go(Page::Settings));
+                ui.close();
+            }
+            let mochy_label = match app.connect.link.state().remote.as_ref().map(|r| r.name.clone()) {
+                Some(phone) => format!("Steering {phone}"),
+                None => "Devices (Mochy Link)".to_owned(),
+            };
+            if option_row_marked(ui, &mochy_label, Some(theme::icon::LINK), false).clicked() {
+                settings_open(app, SettingsTab::Devices);
+                app.actions.push(Action::Go(Page::Settings));
                 ui.close();
             }
             ui.add_space(4.0);
@@ -5042,6 +5117,11 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
         // whatever phone was being steered lets go: its control ends and the
         // queue set aside for it comes back, rather than the speaker changing
         // while the buttons still steer the phone.
+        if let Some(remote_id) = app.connect.remote_peer_id().map(str::to_owned)
+            && !super::connect::take_back_from_phone(app, &remote_id)
+        {
+            return;
+        }
         app.connect.link.remote_stop();
         app.audio.send(crate::audio::AudioCmd::SetDestination(to.clone()));
         app.destination = to;

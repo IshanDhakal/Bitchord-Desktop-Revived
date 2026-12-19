@@ -92,7 +92,7 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-fn sections() -> [(&'static str, SettingsTab); 39] {
+fn sections() -> [(&'static str, SettingsTab); 41] {
     use SettingsTab::*;
     [
         (tr!("settings-playback"), Playback),
@@ -113,6 +113,8 @@ fn sections() -> [(&'static str, SettingsTab); 39] {
         ("Artist pages", Appearance),
         (tr!("settings-mini-player"), Mini),
         (tr!("settings-account"), Account),
+        ("Connect to Phone", PhoneConnect),
+        ("Device integration", Devices),
         (tr!("settings-connections"), Connections),
         (tr!("transfer-import"), Account),
         ("Discord", Discord),
@@ -189,7 +191,6 @@ fn entries(app: &App) -> Vec<Entry> {
     add(Group::Pages, Command::Go(Page::Library(LibTab::Playlists)), tr!("nav-library"), "", icon::LIBRARY);
     add(Group::Pages, Command::Go(Page::Downloads), tr!("settings-downloads"), "", icon::DOWNLOAD);
     add(Group::Pages, Command::Go(Page::Jam), tr!("nav-listen-together"), "", icon::USERS);
-    add(Group::Pages, Command::Go(Page::Connect), "Connect (LAN Remote)", "", icon::LINK);
     add(Group::Pages, Command::Go(Page::Transfer), tr!("transfer-title"), "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Settings), tr!("settings-title"), "", icon::SETTINGS);
     let song = app.current().is_some();
@@ -473,6 +474,9 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
         Command::Setting(tab, name) => {
             // Going there clears Settings' search, so this comes after.
             app.go(Page::Settings);
+            if tab == SettingsTab::PhoneConnect {
+                app.connect.on_open_phone_page();
+            }
             app.settings_tab = tab;
             app.settings_page = true;
             if name != tab.label() {
