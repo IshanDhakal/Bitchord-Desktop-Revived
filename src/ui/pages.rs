@@ -2629,7 +2629,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         }
         SettingsTab::Downloads => settings_downloads(ui),
         SettingsTab::Shortcuts => {
-            if filter_show(ui, "Keyboard shortcuts keys hotkeys shortcuts combo") {
+            if filter_show(ui, "Keyboard shortcuts keys hotkeys shortcuts combo open settings") {
                 super::keybinds::settings_section(app, ui);
             }
         }

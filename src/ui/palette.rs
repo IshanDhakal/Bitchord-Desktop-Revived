@@ -25,6 +25,13 @@ pub(super) struct Palette {
     recent: Vec<Command>,
 }
 
+impl Palette {
+    /// Whether it's up: the shortcuts that stand behind it wait while it is.
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
 fn id() -> egui::Id {
     egui::Id::unique("command-palette")
 }

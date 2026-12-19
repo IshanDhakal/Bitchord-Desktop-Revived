@@ -580,6 +580,21 @@ impl App {
             keybinds::capture_dialog(self, ctx);
             return;
         }
+        // Open Settings goes ahead of the palette and the player's keys, but only when
+        // nothing stands in front of it: a dialog, a prompt, a menu or the palette owns
+        // the window while it's up.
+        let dialog_open = self.dialog.is_some() || self.notes_dialog.is_some();
+        let backup_prompt_open = self.backup_prompt == super::BackupPrompt::Open && !dialog_open;
+        let modal_open = dialog_open || egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some();
+        if !modal_open && !backup_prompt_open && !self.palette.is_open() && self.keybinds.bindings.take_once(keybinds::Cmd::OpenSettings, ctx) {
+            if self.mini.target() {
+                self.mini.request(false);
+            }
+            if !self.settings_open || self.np_open {
+                self.go(Page::Settings);
+            }
+            return;
+        }
         palette::shortcut(self, ctx);
         let keys = &self.keybinds.bindings;
         use keybinds::Cmd;
