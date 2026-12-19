@@ -25,6 +25,13 @@ pub(super) struct Palette {
     recent: Vec<Command>,
 }
 
+impl Palette {
+    /// Whether it's up: the shortcuts that stand behind it wait while it is.
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
 fn id() -> egui::Id {
     egui::Id::unique("command-palette")
 }
@@ -438,7 +445,7 @@ fn row(ui: &mut Ui, e: &Entry, selected: bool) -> egui::Response {
     }
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.1);
     if s > 0.0 {
-        ui.painter().rect_filled(rect, 8.0, theme::glass(0.10 * s));
+        ui.painter().rect_filled(rect, theme::corner(8.0), theme::glass(0.10 * s));
     }
     let mid = rect.center().y;
     let at = pos2(rect.left() + 20.0, mid);

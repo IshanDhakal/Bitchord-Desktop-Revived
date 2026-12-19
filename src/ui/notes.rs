@@ -1263,7 +1263,7 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(at + vec2(0.0, 16.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.multiply_opacity(t);
-            glass::framed(ui, Margin { left: 18, right: 12, top: 14, bottom: 16 }, &glass::Material::card(glass::ambient(ctx)), |ui| {
+            glass::framed(ui, Margin { left: 18, right: 12, top: 14, bottom: 16 }, &glass::Material::card(glass::ambient(ctx)).at_radius(theme::menu_radius()), |ui| {
                 ui.set_width(330.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.horizontal_top(|ui| {

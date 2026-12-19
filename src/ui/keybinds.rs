@@ -14,6 +14,7 @@ use crate::theme;
 /// leaving the full screen) and isn't listed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
+    OpenSettings,
     TogglePlay,
     Next,
     Prev,
@@ -34,7 +35,8 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 17] = [
+    pub const ALL: [Cmd; 18] = [
+        Self::OpenSettings,
         Self::TogglePlay,
         Self::Next,
         Self::Prev,
@@ -56,6 +58,7 @@ impl Cmd {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::OpenSettings => tr!("settings-shortcut-open-settings"),
             Self::TogglePlay => "Play / pause",
             Self::Next => "Next song",
             Self::Prev => "Previous song",
@@ -79,6 +82,7 @@ impl Cmd {
     /// The storage key the combination is saved under.
     fn key(self) -> &'static str {
         match self {
+            Self::OpenSettings => "keybind_settings",
             Self::TogglePlay => "keybind_play",
             Self::Next => "keybind_next",
             Self::Prev => "keybind_prev",
@@ -105,6 +109,8 @@ impl Cmd {
     /// Mute is the bare M, clear of Ctrl+M (the mini player).
     fn default_combo(self) -> &'static str {
         match self {
+            // The Mac app menu already has Settings… on ⌘,.
+            Self::OpenSettings => if cfg!(target_os = "macos") { "" } else { "ctrl+Comma" },
             Self::TogglePlay => "Space",
             Self::Next => "ctrl+ArrowRight",
             Self::Prev => "ctrl+ArrowLeft",
@@ -172,6 +178,11 @@ impl Bindings {
     /// the frame sees the key. A text box's Ctrl+K, say, deletes to the end of the line
     /// when it's left the event alone, so the palette takes the key first.
     pub fn take_once(&self, cmd: Cmd, ctx: &egui::Context) -> bool {
+        // An unfocused window's keys aren't ours (upstream checks this too; egui
+        // normally delivers only focused events, this is the belt to that).
+        if !ctx.input(|i| i.focused) {
+            return false;
+        }
         let Some((want_mods, want_key)) = parse_combo(self.get(cmd)) else { return false };
         let (want_ctrl, want_shift, want_alt, want_cmd) = want_mods.map_or((false, false, false, false), |m| (m.ctrl, m.shift, m.alt, m.mac_cmd));
         let same_mods = |m: egui::Modifiers| m.ctrl == want_ctrl && m.shift == want_shift && m.alt == want_alt && m.mac_cmd == want_cmd;
@@ -210,11 +221,23 @@ impl Bindings {
     /// The saved combinations, or the defaults when nothing readable is stored.
     pub fn load(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let mut out = Self::default();
+        let mut settings_saved = false;
         for (i, cmd) in Cmd::ALL.into_iter().enumerate() {
             if let Some(v) = get(cmd.key())
                 && parse_combo(&v).is_some()
             {
+                if cmd == Cmd::OpenSettings {
+                    settings_saved = true;
+                }
                 out.combos[i] = v;
+            }
+        }
+        // Don't add the new Settings default over a binding the user already saved
+        // for another command (e.g. Next on Ctrl+Comma).
+        if !settings_saved {
+            let combo = out.get(Cmd::OpenSettings).to_owned();
+            if !combo.is_empty() && out.used_by(&combo, Cmd::OpenSettings).is_some() {
+                out.set(Cmd::OpenSettings, String::new());
             }
         }
         out
@@ -224,6 +247,50 @@ impl Bindings {
         for (i, cmd) in Cmd::ALL.into_iter().enumerate() {
             storage.set_string(cmd.key(), self.combos[i].clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Settings shortcut takes its exact combination, once per press: holding the
+    /// key doesn't reopen, and the Mac's Command-comma is another combination entirely.
+    #[test]
+    fn the_settings_shortcut_takes_only_its_exact_press() {
+        let mut bindings = Bindings::default();
+        bindings.set(Cmd::OpenSettings, "ctrl+Comma".to_owned());
+        let press = |modifiers| egui::Event::Key { key: egui::Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers };
+        for (modifiers, opens) in [
+            (egui::Modifiers::CTRL, true),
+            (egui::Modifiers::MAC_CMD, false),
+            (egui::Modifiers::CTRL | egui::Modifiers::MAC_CMD, false),
+            (egui::Modifiers::NONE, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut taken = false;
+            ctx.run_ui(egui::RawInput { events: vec![press(modifiers)], focused: true, ..Default::default() }, |ctx| {
+                taken = bindings.take_once(Cmd::OpenSettings, ctx);
+                // Taken with it: nothing later in the frame sees the key again.
+                assert!(!bindings.take_once(Cmd::OpenSettings, ctx));
+            }).textures_delta.clear();
+            assert_eq!(taken, opens, "with {modifiers:?}");
+        }
+        // An unfocused window's keys aren't ours either.
+        let ctx = egui::Context::default();
+        let mut taken = false;
+        ctx.run_ui(egui::RawInput { events: vec![press(egui::Modifiers::CTRL)], focused: false, ..Default::default() }, |ctx| {
+            taken = bindings.take_once(Cmd::OpenSettings, ctx);
+        }).textures_delta.clear();
+        assert!(!taken);
+        // Holding the key (an auto-repeat) doesn't open Settings again.
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput { events: vec![press(egui::Modifiers::CTRL)], focused: true, ..Default::default() }, |ctx| {
+            assert!(bindings.take_once(Cmd::OpenSettings, ctx));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::Comma, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::CTRL }], focused: true, ..Default::default() }, |ctx| {
+            assert!(!bindings.take_once(Cmd::OpenSettings, ctx));
+        }).textures_delta.clear();
     }
 }
 
@@ -303,8 +370,12 @@ struct Mods {
     mac_cmd: bool,
 }
 
-/// The keycaps for a stored combination (`["Ctrl", "→"]`).
+/// The keycaps for a stored combination (`["Ctrl", "→"]`). An unset one (Open Settings
+/// on the Mac) has none.
 pub fn keycaps(combo: &str) -> Vec<String> {
+    if combo.is_empty() {
+        return Vec::new();
+    }
     combo.split('+').map(|part| cap_name(part.trim()).to_owned()).collect()
 }
 

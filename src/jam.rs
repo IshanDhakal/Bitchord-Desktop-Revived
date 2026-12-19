@@ -75,8 +75,10 @@ pub fn share_link(saved: &str, code: &str) -> String {
     format!("{site}/invite/{}", code.to_ascii_uppercase())
 }
 
-/// `code` cleaned up (case, spaces, dashes, look-alike letters) if it is a valid code.
-/// Only for typing and links: the relay picks the code when a party is started.
+/// `code` cleaned up (case, spaces, dashes, look-alike letters) if it is a valid code:
+/// the 6 characters themselves, or Morphe Music's 8-character form of them, `JM` in
+/// front (`JMAB-C234`). Only for typing and links: the relay picks the code when a
+/// party is started.
 pub fn normalize_code(code: &str) -> Option<String> {
     let c: String = code
         .chars()
@@ -87,7 +89,8 @@ pub fn normalize_code(code: &str) -> Option<String> {
             u => u,
         })
         .collect();
-    (c.len() == CODE_LEN && c.chars().all(|ch| ALPHABET.contains(ch))).then_some(c)
+    let key = if c.len() == CODE_LEN + 2 { c.strip_prefix("JM")? } else { &c };
+    (key.len() == CODE_LEN && key.chars().all(|ch| ALPHABET.contains(ch))).then(|| key.to_owned())
 }
 
 /// A song on the wire: what it looks like, not how to stream it. Each device finds its own
@@ -966,10 +969,21 @@ mod tests {
         assert_eq!(normalize_code("ABC234"), Some("ABC234".into()));
         assert_eq!(normalize_code("ABC2345"), None);
         assert_eq!(normalize_code("ABC_23"), None);
+        // Morphe Music's form: JM in front, with or without its hyphen, any case.
+        assert_eq!(normalize_code(" jmab-c234 "), Some("ABC234".into()));
+        assert_eq!(normalize_code("JMABC234"), Some("ABC234".into()));
+        // A plain code may start with JM itself.
+        assert_eq!(normalize_code("JMAB23"), Some("JMAB23".into()));
+        assert_eq!(normalize_code("JMJMAB23"), Some("JMAB23".into()));
+        assert_eq!(normalize_code("XXAB-C234"), None);
+        // The read-alike letters map inside Morphe's form too.
+        assert_eq!(normalize_code("JMAB-C23O"), Some("ABC230".into()));
+        assert_eq!(normalize_code("JMABC2345"), None);
         // Every code the relay hands out passes.
         for ch in ALPHABET.chars() {
             let c = format!("{ch}00000");
-            assert_eq!(normalize_code(&c), Some(c), "{ch}");
+            assert_eq!(normalize_code(&c), Some(c.clone()), "{ch}");
+            assert_eq!(normalize_code(&format!("JM{c}")), Some(c), "{ch}");
         }
     }
 

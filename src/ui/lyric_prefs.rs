@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::lyrics::{Line, Lyrics, LyricsSet, Provider};
+use crate::lyrics::{Line, Lyrics, LyricsSet, Provider, SyncKind};
 
 /// Offsets are seconds taken off the lyrics clock: positive shows lyrics later.
 pub struct Prefs {
@@ -76,12 +76,21 @@ impl Prefs {
             if order.iter().any(|(q, _)| q == p) {
                 continue;
             }
-            let at = Provider::ALL[..di]
-                .iter()
-                .rev()
-                .find_map(|prev| order.iter().position(|(q, _)| q == prev).map(|i| i + 1))
-                .or_else(|| Provider::ALL[di + 1..].iter().find_map(|next| order.iter().position(|(q, _)| q == next)))
-                .unwrap_or(order.len());
+            let mut at = if *p == Provider::OriginalRetimed {
+                order.iter().position(|(q, _)| q.sync() == SyncKind::Unsynced).unwrap_or(order.len())
+            } else {
+                Provider::ALL[..di]
+                    .iter()
+                    .rev()
+                    .find_map(|prev| order.iter().position(|(q, _)| q == prev).map(|i| i + 1))
+                    .or_else(|| Provider::ALL[di + 1..].iter().find_map(|next| order.iter().position(|(q, _)| q == next)))
+                    .unwrap_or(order.len())
+            };
+            if *p != Provider::OriginalRetimed && p.sync() == SyncKind::Unsynced {
+                if let Some(retimed) = order.iter().position(|(q, _)| *q == Provider::OriginalRetimed) {
+                    at = at.max(retimed + 1);
+                }
+            }
             order.insert(at, (*p, true));
         }
         let num = |k: &str| get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
@@ -222,6 +231,20 @@ mod tests {
         let i = |q: Provider| p.order.iter().position(|(x, _)| *x == q).unwrap();
         assert!(i(Provider::LrclibSynced) < i(Provider::BLyricsRich));
         assert!(!p.order[i(Provider::BLyricsRich)].1);
+    }
+
+    #[test]
+    fn retimed_original_is_enabled_between_synced_and_plain_sources() {
+        let get = |k: &str| (k == "lyric_providers").then(|| "musixmatch-synced,lrclib-synced,d_youtube-captions,unison-plain".to_owned());
+        for p in [Prefs::load(&|_| None), Prefs::load(&get)] {
+            let i = p.order.iter().position(|(q, _)| *q == Provider::OriginalRetimed).unwrap();
+            assert!(p.order[i].1);
+            assert!(p.order[..i].iter().all(|(q, _)| q.sync() != SyncKind::Unsynced));
+            // Past the retimed source only plain ones and the fork's low-ranked captions remain.
+            assert!(p.order[i + 1..].iter().all(|(q, _)| q.sync() == SyncKind::Unsynced || *q == Provider::YoutubeCaptions));
+        }
+        let get = |k: &str| (k == "lyric_providers").then(|| "d_original-retimed".to_owned());
+        assert!(Prefs::load(&get).order.contains(&(Provider::OriginalRetimed, false)));
     }
 
     fn set(of: &[Provider]) -> LyricsSet {

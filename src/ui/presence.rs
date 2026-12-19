@@ -114,12 +114,18 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
         });
         ui.add_enabled_ui(on, |ui| {
             divider(ui);
-            setting_row(ui, tr!("discord-status-text"), Some("Choose which field Discord leads with in the member list."), |ui| {
+            // Both puts the two lines in one field, so the row says what that reads as.
+            let desc = match prefs.status {
+                Status::Both => "Shows both lines under your name as “Details · State”. The profile card's first line shows both as well.",
+                _ => "Choose which field Discord leads with in the member list.",
+            };
+            setting_row(ui, tr!("discord-status-text"), Some(desc), |ui| {
                 let lines = prefs.lines;
                 let label = |s: Status| match s {
                     Status::Name => tr!("discord-app-name").to_owned(),
                     Status::Line1 => format!("Details · {}", lines[0].label()),
                     Status::Line2 => format!("State · {}", lines[1].label()),
+                    Status::Both => "Details + State".to_owned(),
                 };
                 dropdown(ui, tr!("discord-status-text"), &mut prefs.status, &Status::ALL, label);
             });
@@ -363,6 +369,9 @@ fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, name: &str, value: &mut T, all: &[
             if option_row(ui, &label(v), v == *value).clicked() {
                 *value = v;
                 ui.close();
+                // The row, its description and the preview above it are drawn before this
+                // choice, so ask for the frame that shows it.
+                ui.ctx().request_repaint();
             }
         }
         ui.add_space(4.0);
@@ -406,7 +415,7 @@ fn text_field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, limit: usiz
         .desired_width(inner.width());
     let resp = ui.put(inner, edit);
     let focus = theme::anim_bool(ui.ctx(), resp.id.with("focus"), resp.has_focus(), 0.15);
-    ui.painter().set(bg, egui::Shape::rect_filled(rect, 10.0, theme::glass(0.08 + 0.03 * focus)));
+    ui.painter().set(bg, egui::Shape::rect_filled(rect, theme::corner(10.0), theme::glass(0.08 + 0.03 * focus)));
 }
 
 /// A thin track with the value riding above the end of the fill: tap or drag
@@ -838,7 +847,7 @@ fn member_row(ui: &mut Ui, c: &Card, name: &str, avatar: Option<&str>, width: f3
     widgets::text_at(ui, pos2(x, rect.top() + 8.0), name, theme::semibold(14.0), theme::text(), w);
     let y = rect.top() + 36.0;
     widgets::icon_at(ui, pos2(x + 6.0, y), icon::MUSIC, 12.0, GREEN);
-    widgets::text_at(ui, pos2(x + 17.0, y - 8.0), &c.member_text(), theme::regular(12.5), theme::text_dim(), w - 17.0);
+    widgets::text_at(ui, pos2(x + 17.0, y - 8.0), c.status_text(), theme::regular(12.5), theme::text_dim(), w - 17.0);
 }
 
 fn full_uv() -> Rect {

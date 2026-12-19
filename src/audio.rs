@@ -21,6 +21,7 @@ pub mod eq;
 pub mod limiter;
 #[cfg(any(windows, test))]
 pub mod pcm;
+pub mod reverb;
 pub mod spectrum;
 pub mod tempo;
 #[cfg(windows)]
@@ -242,6 +243,8 @@ pub struct AudioStatus {
     normalize: AtomicU8,
     /// The limiter's on, for songs normalization turns up.
     limit: Arc<AtomicBool>,
+    /// The reverb, between the equalizer and the limiter.
+    reverb: Arc<reverb::ReverbParams>,
     /// What normalization does to the playing song, in dB (f32 bits); NaN when it does
     /// nothing (off, or YouTube gave no loudness for it).
     norm_db: AtomicU32,
@@ -311,6 +314,8 @@ pub struct AudioStatus {
     lock_volume_pref: AtomicBool,
     /// Effective volume lock state.
     active_volume_locked: AtomicBool,
+    /// True while the output gain is zero, so reverb tails are silenced too.
+    master_muted: Arc<AtomicBool>,
     /// Live hardware output details for the UI.
     active_output: std::sync::Mutex<ActiveOutput>,
     /// Streams the live mix may pull, so an exclusive teardown can interrupt a stalled
@@ -1138,6 +1143,12 @@ impl AudioHandle {
         self.status.speed.set_keep_pitch(on);
     }
 
+    /// The reverb's amount, 0 (off) to 100, and its room. Takes effect at once, gliding
+    /// there.
+    pub fn set_reverb(&self, amount: u8, room: reverb::RoomSize) {
+        self.status.reverb.set(amount, room);
+    }
+
     /// Automix's handoff shape for the crossfade (see `Ramp::MixIn`).
     pub fn set_automix(&self, on: bool) {
         self.status.automix.store(on, Ordering::Relaxed);
@@ -1570,6 +1581,7 @@ fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
 fn resume_players(output: &mut Output, status: &AudioStatus, player: &Player, fading: &[Fading], sleep_vol: f32) {
     output.sync_slider(status);
     let gain = bar_gain(status, output) * sleep_vol;
+    status.master_muted.store(gain <= 0.0, Ordering::Relaxed);
     for p in std::iter::once(player).chain(fading.iter().map(|f| &f.player)) {
         p.set_volume(gain);
         p.play();
@@ -1760,6 +1772,12 @@ struct Output {
     checked: Instant,
 }
 
+/// How many channels to open an output device with, given what it defaults to: stereo at
+/// most, since the system mixer spreads that across a surround device's speakers.
+fn output_channels(default: u16) -> u16 {
+    default.min(2)
+}
+
 impl Output {
     /// Doesn't open the device: the first song does. Also whether there's one to open.
     fn with_config(config: OutputConfig) -> (Self, bool) {
@@ -1775,7 +1793,7 @@ impl Output {
             OutputMode::Shared | OutputMode::WasapiExclusive => device.is_some(),
         };
         let dev_config = device.and_then(|d| d.default_output_config().ok());
-        let channels = dev_config.as_ref().and_then(|c| std::num::NonZero::new(c.channels())).unwrap_or(std::num::NonZero::new(2).unwrap());
+        let channels = dev_config.as_ref().and_then(|c| std::num::NonZero::new(output_channels(c.channels()))).unwrap_or(std::num::NonZero::new(2).unwrap());
         let rate = dev_config.as_ref().and_then(|c| std::num::NonZero::new(c.sample_rate())).unwrap_or(std::num::NonZero::new(48_000).unwrap());
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let lost = Arc::new(AtomicBool::new(false));
@@ -2240,7 +2258,28 @@ impl Output {
             log::warn!("audio: output device error: {e}");
             report();
         };
-        let sink = match DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()) {
+        // A device that defaults to more than two channels (a headset's virtual surround
+        // output, say) is opened as stereo: the system mixer spreads it across the speakers
+        // (#498). If that doesn't open, the device's own format does.
+        let default_channels = device.default_output_config().map(|c| c.channels()).unwrap_or(2);
+        let wanted = output_channels(default_channels);
+        let capped = wanted != default_channels;
+        let stereo_sink = if capped {
+            std::num::NonZero::new(wanted)
+                .and_then(|n| DeviceSinkBuilder::from_device(device.clone()).ok().map(|b| b.with_channels(n)))
+                .and_then(|b| b.with_error_callback(on_error.clone()).open_sink_or_fallback().ok())
+                .filter(|s| s.config().channel_count().get() == wanted)
+        } else {
+            None
+        };
+        if stereo_sink.is_some() {
+            log::info!("audio: {default_channels}-channel output device opened as stereo");
+        }
+        let opened = match stereo_sink {
+            Some(s) => Ok(s),
+            None => DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()),
+        };
+        let sink = match opened {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("audio: couldn't open the output device: {e}");
@@ -2643,6 +2682,7 @@ fn sync_norm_gains(status: &AudioStatus, shared: Option<&Shared>, norm: &AtomicU
 
 fn sync_players_volume(player: &Player, fading: &[Fading], status: &AudioStatus, output: &Output, sleep_vol: f32) {
     let v = bar_gain(status, output) * sleep_vol;
+    status.master_muted.store(v <= 0.0, Ordering::Relaxed);
     player.set_volume(v);
     for f in fading {
         f.player.set_volume(v);
@@ -2957,15 +2997,27 @@ struct Bridge {
     inner: Option<MixerSource>,
     slot: Arc<std::sync::Mutex<Option<MixerSource>>>,
     channels: u16,
-    /// Samples handed out, to give the mixer back on a frame boundary (else the next
-    /// device would get the channels swapped).
-    n: u64,
+    /// A frame is taken from the mixer whole, so the reverb can mix its sides, and the
+    /// mixer's always given back on a frame boundary (else the next device would get the
+    /// channels swapped). `at` is the next sample of it to hand out.
+    frame: Vec<f32>,
+    at: usize,
     /// The equalizer, shaping every sample on its way to the device.
     eq: eq::Eq,
+    /// The reverb, after the equalizer: the last song's tail rings on into the next, or
+    /// past a seek.
+    reverb: reverb::Reverb,
     /// Last, after the volume, so it only acts on what would really clip.
     limiter: limiter::Limiter,
-    /// Bypasses EQ and limiter when Exclusive/ASIO bit-perfect mode is active.
+    /// Bypasses EQ and limiter when Exclusive/ASIO bit-perfect mode is active; read once
+    /// a frame so a whole frame is treated the same way.
     bit_perfect: Arc<AtomicBool>,
+    /// This frame's `bit_perfect`, set when the frame is pulled.
+    raw: bool,
+    /// Master gain is zero: the room is silenced rather than only its input.
+    muted: Arc<AtomicBool>,
+    /// This frame's `muted`, set when the frame is pulled.
+    muted_frame: bool,
     /// The visualizer's tap: everything this bridge hands the device, analysed for drawing.
     tap: spectrum::Tap,
 }
@@ -2977,29 +3029,59 @@ impl Bridge {
         let channels = rodio::Source::channels(&source).get();
         let rate = rodio::Source::sample_rate(&source).get();
         let eq = eq::Eq::new(status.eq.clone(), rate, channels);
+        let reverb = reverb::Reverb::new(status.reverb.clone(), rate);
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
         let mut tap = status.spectrum.attach();
         tap.format(rate, channels);
-        Self { inner: Some(source), slot, channels, n: 0, eq, limiter, bit_perfect: status.active_bit_perfect.clone(), tap }
+        Self { inner: Some(source), slot, channels, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, limiter, bit_perfect: status.active_bit_perfect.clone(), raw: status.active_bit_perfect.load(Ordering::Relaxed), muted: status.master_muted.clone(), muted_frame: status.master_muted.load(Ordering::Relaxed), tap }
     }
 }
 
 impl Iterator for Bridge {
     type Item = rodio::Sample;
     fn next(&mut self) -> Option<Self::Item> {
-        let channel = (self.n % self.channels.max(1) as u64) as usize;
-        self.n += 1;
-        let s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
-        let out = if self.bit_perfect.load(Ordering::Relaxed) {
-            s
-        } else {
-            self.limiter.process(self.eq.process(s, channel), channel)
-        };
-        // Unheard, the tap costs one atomic load a frame; heard, it is what the visualizer
-        // draws, mixed and at the listener's own volume.
+        let channel = self.at;
+        self.at = (self.at + 1) % self.frame.len().max(1);
         if channel == 0 {
+            for s in self.frame.iter_mut() {
+                *s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
+            }
+            // Read once a frame, so the whole frame is treated the same way even if the
+            // flag flips between its samples (a flip drops the device, but the last frame
+            // it takes shouldn't be half of each).
+            let was_raw = self.raw;
+            self.raw = self.bit_perfect.load(Ordering::Relaxed);
+            if self.raw != was_raw {
+                self.reverb.reset();
+            }
+            let muted = self.muted.load(Ordering::Relaxed);
+            self.muted_frame = muted;
+            if !self.raw {
+                if muted {
+                    self.reverb.reset();
+                    self.frame.fill(0.0);
+                } else {
+                    for (c, s) in self.frame.iter_mut().enumerate() {
+                        *s = self.eq.process(*s, c);
+                    }
+                    // The room adds to the music's peaks.
+                    if self.reverb.process(&mut self.frame) {
+                        self.limiter.boost();
+                    }
+                }
+            }
+            // Unheard, the tap costs one atomic load a frame; heard, it is what the visualizer
+            // draws, mixed and at the listener's own volume.
             self.tap.begin();
         }
+        let out = if self.raw {
+            self.frame.get(channel).copied().unwrap_or(0.0)
+        } else {
+            // The limiter keeps its interleaved delay state moving even while muted, so
+            // unmuting doesn't replay pre-mute audio or swap the channels.
+            let out = self.limiter.process(self.frame.get(channel).copied().unwrap_or(0.0), channel);
+            if self.muted_frame { 0.0 } else { out }
+        };
         self.tap.push(channel as u16, out);
         Some(out)
     }
@@ -3022,11 +3104,8 @@ impl rodio::Source for Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        if let Some(mut source) = self.inner.take() {
-            while !self.n.is_multiple_of(self.channels.max(1) as u64) {
-                source.next();
-                self.n += 1;
-            }
+        // Frames are pulled whole, so the mixer is already on a frame boundary.
+        if let Some(source) = self.inner.take() {
             *self.slot.lock().unwrap() = Some(source);
         }
     }
@@ -3110,7 +3189,9 @@ fn run(
         wake();
     }
     let mut player = Player::connect_new(&output.mixer);
-    player.set_volume(bar_gain(&status, &output));
+    let gain = bar_gain(&status, &output);
+    status.master_muted.store(gain <= 0.0, Ordering::Relaxed);
+    player.set_volume(gain);
     // The playing source's fade-out and normalization controls (see `Meter`).
     let mut fade_out = Arc::new(AtomicU32::new(0));
     let mut norm = Arc::new(AtomicU32::new(1f32.to_bits()));
@@ -4160,6 +4241,7 @@ fn run(
         if output.sync_slider(&status) {
             // Normalization is each song's `Meter`'s, not the players'.
             let v = bar_gain(&status, &output) * sleep_vol;
+            status.master_muted.store(v <= 0.0, Ordering::Relaxed);
             player.set_volume(v);
             for f in &fading {
                 f.player.set_volume(v);
@@ -4330,6 +4412,7 @@ fn run(
         if next != sleep_vol {
             sleep_vol = next;
             let v = bar_gain(&status, &output) * sleep_vol;
+            status.master_muted.store(v <= 0.0, Ordering::Relaxed);
             player.set_volume(v);
             for f in &fading {
                 f.player.set_volume(v);
@@ -4344,6 +4427,14 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surround_outputs_open_as_stereo() {
+        assert_eq!(output_channels(1), 1);
+        assert_eq!(output_channels(2), 2);
+        assert_eq!(output_channels(6), 2);
+        assert_eq!(output_channels(8), 2);
+    }
 
     /// ALSA as it lists a PC's outputs under PipeWire (this one's, cut down): the plugins
     /// and servers, then each card's ways to one output.

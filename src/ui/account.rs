@@ -140,3 +140,114 @@ const UPLOAD_EXTS: &[&str] = &["mp3", "m4a", "flac", "ogg", "wma"];
 /// What local music plays (see [`crate::local`]): the audio rodio opens, which is one
 /// list shorter than YouTube Music's — nothing here decodes WMA.
 const LOCAL_EXTS: &[&str] = &["mp3", "m4a", "mp4", "m4b", "aac", "flac", "ogg", "oga", "wav", "webm", "mka", "mkv"];
+
+/// Expandable "Sign in with cookies" input shared by Google account settings and
+/// Spotify transfer settings. Returns `true` when the user submits a non-empty value.
+pub(super) fn cookie_paste_box(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    instructions: &str,
+    hint: &str,
+    url: &str,
+    busy: bool,
+) -> bool {
+    use egui::{RichText, Sense, vec2};
+
+    ui.label(RichText::new(instructions).font(crate::theme::regular(12.5)).color(crate::theme::text_dim()));
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    ui.painter().rect_filled(rect, crate::theme::corner(10.0), crate::theme::glass(0.08));
+    let inner = rect.shrink2(vec2(12.0, 4.0));
+    let edit = ui.put(
+        inner,
+        egui::TextEdit::singleline(text)
+            .password(true)
+            .hint_text(RichText::new(hint).color(crate::theme::text_faint()))
+            .font(crate::theme::regular(13.5))
+            .frame(egui::Frame::NONE)
+            .align(egui::Align2::LEFT_CENTER)
+            .desired_width(inner.width()),
+    );
+    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let can_submit = !busy && !text.trim().is_empty();
+    ui.add_space(8.0);
+    let mut submit = false;
+    ui.horizontal(|ui| {
+        if super::widgets::pill(ui, crate::tr!("settings-open-in-browser"), Some(crate::theme::icon::LINK), false).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        ui.add_space(8.0);
+        if ui.add_enabled_ui(can_submit, |ui| super::widgets::pill(ui, crate::tr!("settings-sign-in"), None, true)).inner.clicked() {
+            submit = true;
+        }
+    });
+    submit || (enter && can_submit)
+}
+
+/// Strip an optional `Cookie:` header prefix copied from browser DevTools.
+pub(super) fn normalize_cookie_header(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((name, rest)) = trimmed.split_once(':')
+        && name.trim().eq_ignore_ascii_case("cookie")
+    {
+        return rest.trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Whether a Google cookie header is made of real `name=value` pairs.
+pub(super) fn valid_google_cookie_header(header: &str) -> bool {
+    let mut any = false;
+    for part in header.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((name, _value)) = part.split_once('=') else { return false };
+        if name.trim().is_empty() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Accept either a raw `sp_dc` value or a `sp_dc=...` / full `Cookie:` header snippet.
+pub(super) fn normalize_spotify_sp_dc(raw: &str) -> String {
+    let header = normalize_cookie_header(raw);
+    if let Some(val) = header
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("sp_dc="))
+    {
+        return val.trim().to_owned();
+    }
+    header
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_cookie_header, normalize_spotify_sp_dc, valid_google_cookie_header};
+
+    #[test]
+    fn cookie_header_strips_optional_header_prefix() {
+        assert_eq!(normalize_cookie_header("  SAPISID=abc; SID=xyz  "), "SAPISID=abc; SID=xyz");
+        assert_eq!(normalize_cookie_header("Cookie: SAPISID=abc; SID=xyz"), "SAPISID=abc; SID=xyz");
+        assert_eq!(normalize_cookie_header("cookie:  SAPISID=abc "), "SAPISID=abc");
+    }
+
+    #[test]
+    fn google_cookie_header_requires_name_value_pairs() {
+        assert!(valid_google_cookie_header("SAPISID=abc; SID=xyz"));
+        assert!(valid_google_cookie_header("SAPISID=auth; SID=session; optional="));
+        assert!(!valid_google_cookie_header("rawsecretvaluewithoutanequals"));
+        assert!(!valid_google_cookie_header("SAPISID=abc; broken"));
+        assert!(!valid_google_cookie_header("=value"));
+    }
+
+    #[test]
+    fn spotify_sp_dc_accepts_raw_value_or_cookie_header() {
+        assert_eq!(normalize_spotify_sp_dc("  aqc123  "), "aqc123");
+        assert_eq!(normalize_spotify_sp_dc("sp_dc=aqc123"), "aqc123");
+        assert_eq!(normalize_spotify_sp_dc("Cookie: sp_t=foo; sp_dc=aqc123; sp_landing=bar"), "aqc123");
+    }
+}

@@ -5,7 +5,8 @@
 //! Services, Hide and Quit). Replacing it once the main window is up gives macOS users
 //! the standard menus, SF Symbols icons and shortcuts they expect, while keeping `egui`'s
 //! own text-editing shortcuts (`⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`) and user-rebindable player
-//! shortcuts intact.
+//! shortcuts intact. The Dock icon brings a hidden window back: the reopen Apple event
+//! is answered here, beside the menu's own commands.
 
 use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
@@ -17,7 +18,7 @@ use objc2_app_kit::{
     NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSImage,
     NSMenu, NSMenuItem,
 };
-use objc2_foundation::{NSObject, NSString, ns_string};
+use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSObject, NSString, ns_string};
 
 use super::Repeat;
 
@@ -87,6 +88,10 @@ pub enum Cmd {
     SignInOut = 60,
     OpenGitHub = 61,
     ReportIssue = 62,
+    /// Window › Close, or ⌘W: what the red button does.
+    Close = 63,
+    /// The Dock icon clicked, or the app opened again, while it runs.
+    Reopen = 64,
 }
 
 impl Cmd {
@@ -154,6 +159,7 @@ impl Cmd {
             60 => Some(Self::SignInOut),
             61 => Some(Self::OpenGitHub),
             62 => Some(Self::ReportIssue),
+            63 => Some(Self::Close),
             _ => None,
         }
     }
@@ -212,6 +218,16 @@ define_class!(
                 if let Some(wake) = WAKE.get() {
                     wake();
                 }
+            }
+        }
+
+        /// The Dock icon clicked, or the app opened again, while it runs: the window
+        /// comes back (the handler is registered in [`init`]).
+        #[unsafe(method(handleReopen:withReplyEvent:))]
+        fn handle_reopen(&self, _event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
+            PENDING.lock().unwrap().push(Cmd::Reopen);
+            if let Some(wake) = WAKE.get() {
+                wake();
             }
         }
     }
@@ -504,6 +520,7 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     let window_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Window"));
     window_menu.setAutoenablesItems(false);
     window_menu.addItem(&std_item(mtm, &NSString::from_str(tr!("window-minimize")), Some(sel!(performMiniaturize:)), ns_string!("m"), None));
+    window_menu.addItem(&cmd_item(mtm, target_obj, &NSString::from_str(tr!("window-mac-close")), Cmd::Close, ns_string!("w"), None, None));
     window_menu.addItem(&std_item(mtm, &NSString::from_str(tr!("settings-zoom")), Some(sel!(performZoom:)), ns_string!(""), None));
     window_menu.addItem(&NSMenuItem::separatorItem(mtm));
     window_menu.addItem(&cmd_item(
@@ -553,6 +570,19 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     app.setWindowsMenu(Some(&window_menu));
     app.setHelpMenu(Some(&help_menu));
     app.setMainMenu(Some(&menubar));
+
+    // The Dock's reopen, answered by `MenuTarget` above. Sent directly: the typed
+    // binding needs objc2-core-services just for these two u32s.
+    let manager = NSAppleEventManager::sharedAppleEventManager();
+    let _: () = unsafe {
+        msg_send![
+            &manager,
+            setEventHandler: target_obj,
+            andSelector: sel!(handleReopen:withReplyEvent:),
+            forEventClass: CORE_EVENT_CLASS,
+            andEventID: REOPEN_APPLICATION
+        ]
+    };
 
     let handle = MenuHandle {
         _target: target,
@@ -607,6 +637,10 @@ pub fn sync(state: State) {
 pub fn take() -> Vec<Cmd> {
     std::mem::take(&mut *PENDING.lock().unwrap())
 }
+
+// 'aevt' and 'rapp': the Apple event the Dock sends a running app when its icon is clicked.
+const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
+const REOPEN_APPLICATION: u32 = u32::from_be_bytes(*b"rapp");
 
 fn apply_state(h: &MenuHandle, s: &State) {
     h.upload_music.setEnabled(s.logged_in);

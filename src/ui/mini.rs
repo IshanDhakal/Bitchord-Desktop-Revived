@@ -422,6 +422,19 @@ fn centered(area: Rect, size: Vec2, frame: Vec2, scale: f32, zoom: f32) -> Place
     Place { x: p.x.round(), y: p.y.round(), w: size.x, h: size.y, scale, zoom }
 }
 
+/// Below the full window's minimum size (points), with a little slack for rounding.
+fn too_small(size: Vec2) -> bool {
+    size.x < crate::MIN_SIZE[0] - 1.0 || size.y < crate::MIN_SIZE[1] - 1.0
+}
+
+/// The frame around the window's inside (points).
+fn frame(ctx: &egui::Context) -> Vec2 {
+    ctx.input(|i| {
+        let vp = i.viewport();
+        vp.outer_rect.zip(vp.inner_rect).map_or(Vec2::ZERO, |(o, i)| o.size() - i.size())
+    })
+}
+
 /// What the app can ask about the monitors (the system's; made up in tests).
 #[derive(Clone, Copy)]
 struct Screens {
@@ -490,6 +503,9 @@ pub struct Mini {
     pub cover_blur: f32,
     /// How visible the card's cover background is, in percent.
     pub cover_opacity: f32,
+    /// How solid the pill's and the card's background is, in percent: lower, what's
+    /// behind the window shows through it.
+    pub pill_opacity: f32,
     /// The blurred cover texture currently made for the card's background.
     cover_tex: Option<(String, egui::TextureHandle)>,
     /// The collapsed pill's lyric view: Lucid's look, at the pill's small size.
@@ -527,6 +543,9 @@ pub struct Mini {
     wanted: Option<bool>,
     /// When the current layout appeared, for its fade-in.
     shown_at: f64,
+    /// The window is hidden while the pill turns back into the full window, so the frame
+    /// Windows gives it again never shows at the pill's size. Shown when the switch ends.
+    cloaked: bool,
     /// The scale the size limits were last sent at: winit keeps them in pixels.
     limits_scale: Option<f32>,
     screens: Screens,
@@ -561,6 +580,13 @@ pub struct Mini {
     sized: Option<(Vec2, f64)>,
     /// A size the video's shape was asked for from, so a desktop that says no isn't asked again.
     asked_from: Option<Vec2>,
+    /// A full window size below the minimum, since when it's had it, and whether it's been
+    /// asked to grow from it (once).
+    small: Option<(Vec2, f64, bool)>,
+    /// The full window's place to save once it's been below the minimum (and whether it's
+    /// maximized): eframe only notes the normal place when it saves, and keeps its last one
+    /// while maximized, which would be the small one.
+    repaired: Option<(Place, bool)>,
 }
 
 impl Mini {
@@ -575,6 +601,7 @@ impl Mini {
             pill_extended: get("mini_pill_extended").is_some_and(|v| v == "1"),
             cover_blur: get("mini_cover_blur").and_then(|v| v.parse::<f32>().ok()).unwrap_or(3.0).clamp(0.0, 10.0),
             cover_opacity: get("mini_cover_opacity").and_then(|v| v.parse::<f32>().ok()).unwrap_or(69.0).clamp(0.0, 100.0),
+            pill_opacity: get("mini_pill_opacity").and_then(|v| v.parse::<f32>().ok()).filter(|v| !v.is_nan()).unwrap_or(100.0).clamp(10.0, 100.0),
             cover_tex: None,
             pill_lyric_view: Default::default(),
             pill_lyric_key: 0,
@@ -599,6 +626,7 @@ impl Mini {
             switch: None,
             wanted: None,
             shown_at: f64::NEG_INFINITY,
+            cloaked: false,
             limits_scale: None,
             screens: SYSTEM,
             restored_max: None,
@@ -616,6 +644,8 @@ impl Mini {
             picking: None,
             sized: None,
             asked_from: None,
+            small: None,
+            repaired: None,
         }
     }
 
@@ -689,7 +719,9 @@ impl Mini {
             return;
         }
         let shape = region(rect.translate(-ctx.content_rect().min.to_vec2()), radius, ctx.pixels_per_point());
-        if self.shape == Some(shape) || crate::fullscreen::set_window_shape(Some(shape)) {
+        // Applied again if the window lost its region, and not counted as applied before
+        // the window handle is known.
+        if (self.shape == Some(shape) && crate::fullscreen::window_shaped()) || crate::fullscreen::set_window_shape(Some(shape)) {
             self.shape = Some(shape);
             self.shape_retry = None;
         } else {
@@ -780,6 +812,7 @@ impl Mini {
         storage.set_string("mini_pill_extended", if self.pill_extended { "1" } else { "0" }.into());
         storage.set_string("mini_cover_blur", self.cover_blur.to_string());
         storage.set_string("mini_cover_opacity", self.cover_opacity.to_string());
+        storage.set_string("mini_pill_opacity", self.pill_opacity.to_string());
         let strip_key = if pill_active() { "mini_pill_window" } else { "mini_window" };
         for (key, place) in [(strip_key, &self.place), (VIDEO_KEY, &self.video_place)] {
             if let Some(p) = place {
@@ -838,7 +871,7 @@ impl Mini {
         if self.active() || self.switch.is_some() {
             return self.full.map(|(p, max)| p.eframe_window(max));
         }
-        self.restored_max.map(|p| p.eframe_window(true))
+        self.restored_max.map(|p| p.eframe_window(true)).or_else(|| self.repaired.map(|(p, max)| p.eframe_window(max)))
     }
 
     /// The new layout fades in from `base` (the background's own colour): drawn over
@@ -876,6 +909,8 @@ impl Mini {
         if to_mini {
             VIDEO.store(video, std::sync::atomic::Ordering::Relaxed);
         }
+        // The switch keeps the full window's place from here.
+        self.repaired = None;
         // Named like a browser's picture in picture while it's one. Wayland lets no app put
         // itself above others: a KDE window rule for this title (and the app, BitChord) can.
         if video_active() {
@@ -901,7 +936,8 @@ impl Mini {
     }
 
     /// Once a frame: drive a switch, note the strip's place, keep the size limits right.
-    pub fn tick(&mut self, ctx: &egui::Context, now: f64) {
+    /// `fullscreen`: the app's own full screen, which winit doesn't know of.
+    pub fn tick(&mut self, ctx: &egui::Context, now: f64, fullscreen: bool) {
         let scale = ctx.input(|i| i.viewport().native_pixels_per_point);
         // winit keeps the limits in pixels: again after a move to another scale or a zoom.
         if self.limits_scale.is_some_and(|s| s != ctx.pixels_per_point()) && self.switch.is_none() {
@@ -924,7 +960,20 @@ impl Mini {
             let p = self.pill_place(p, ctx.pixels_per_point());
             self.set_place(p);
         }
+        // Full screen fills the monitor whatever the zoom: no minimum then.
+        let fullscreen = fullscreen || ctx.input(|i| i.viewport().fullscreen == Some(true));
+        if !self.on && self.switch.is_none() && !minimized && !fullscreen {
+            self.keep_full_place(ctx, maximized);
+            if !maximized {
+                self.grow_full(ctx, now);
+            }
+        }
         self.keep_shape(ctx, now, !minimized && !maximized);
+        // Whichever way a switch ended, or if none is left, the window is shown again.
+        if self.cloaked && self.switch.is_none() {
+            self.cloaked = false;
+            crate::fullscreen::set_cloaked(false);
+        }
         let Some(sw) = &mut self.switch else { return };
         ctx.request_repaint_after(Duration::from_millis(16));
         let waited = now - sw.since;
@@ -934,7 +983,7 @@ impl Mini {
                 let down = ctx.input(|i| i.viewport().maximized != Some(true));
                 // Its normal place, at once: closing before the next step still saves it.
                 if down {
-                    self.full = Place::current(ctx).map(|p| (p, true));
+                    self.full = Place::current(ctx).map(|p| (self.full_place(p, frame(ctx)), true));
                 }
                 (down || waited > 0.5).then_some(Step::Resize)
             }
@@ -958,6 +1007,11 @@ impl Mini {
                     }
                     self.switch = None;
                     self.shown_at = now;
+                    // Shown again with the fade-in's first frame.
+                    if self.cloaked {
+                        self.cloaked = false;
+                        crate::fullscreen::set_cloaked(false);
+                    }
                     return;
                 }
                 None
@@ -977,23 +1031,103 @@ impl Mini {
         std::env::var_os("YTM_BACKGROUND").is_some() || (self.screens.on_a_monitor)(grip)
     }
 
+    /// The full window's place to go back to. One below its minimum size (the strip's
+    /// own, when a window maximized from the strip is restored down) is never kept: the
+    /// default size, fitted to the monitor and centered on it, instead.
+    fn full_place(&self, p: Place, frame: Vec2) -> Place {
+        if !too_small(p.size()) {
+            return p;
+        }
+        let min = Vec2::from(crate::MIN_SIZE);
+        // Test runs stay off-screen, where they are.
+        match (self.screens.work_area)().filter(|_| std::env::var_os("YTM_BACKGROUND").is_none()) {
+            Some(area) => {
+                let room = area.size() / (p.scale * p.zoom) - frame;
+                let size = Vec2::from(crate::DEFAULT_SIZE).min(room * 0.9).max(min);
+                centered(area, size, frame, p.scale, p.zoom)
+            }
+            None => Place { w: p.w.max(min.x), h: p.h.max(min.y), ..p },
+        }
+    }
+
+    /// Once the full window has been below its minimum size, the place to save for it: a
+    /// fitted one while it's that small, then wherever it goes.
+    fn keep_full_place(&mut self, ctx: &egui::Context, maximized: bool) {
+        if maximized {
+            if let Some((_, max)) = &mut self.repaired {
+                *max = true;
+            }
+            return;
+        }
+        if self.repaired.is_none() && !too_small(ctx.content_rect().size()) {
+            return;
+        }
+        self.repaired = Place::current(ctx).map(|p| (self.full_place(p, frame(ctx)), false));
+    }
+
+    /// A full window below its minimum size grows to it, kept on its monitor. Windows
+    /// doesn't hold a window restored down from maximized to its minimum, so one whose
+    /// normal size is the strip's shows the full layout squeezed into it. It waits for the
+    /// size to hold a moment: at launch, a saved one too small is already being reset.
+    fn grow_full(&mut self, ctx: &egui::Context, now: f64) {
+        let size = ctx.content_rect().size();
+        if !too_small(size) {
+            self.small = None;
+            return;
+        }
+        // Not while Windows moves it (a drag right after restoring down): once let go.
+        if MOVING.load(std::sync::atomic::Ordering::Relaxed) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        match self.small {
+            Some((s, _, true)) if s == size => return,
+            Some((s, since, false)) if s == size && now - since >= 0.2 => {}
+            held => {
+                if held.is_none_or(|(s, ..)| s != size) {
+                    self.small = Some((size, now, false));
+                }
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+        }
+        self.small = Some((size, now, true));
+        let target = size.max(Vec2::from(crate::MIN_SIZE));
+        log::info!("full window {size:?} is below the minimum size; growing to {target:?}");
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
+        // Test runs stay off-screen, where they are.
+        if std::env::var_os("YTM_BACKGROUND").is_some() {
+            return;
+        }
+        if let (Some(here), Some(area)) = (Place::current(ctx), (self.screens.work_area)()) {
+            let outer = (target + frame(ctx)) * here.scale * here.zoom;
+            let at = pos2(here.x, here.y);
+            let to = at.min(area.max - outer).max(area.min);
+            if to != at {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(to / ctx.pixels_per_point()));
+            }
+        }
+    }
+
     /// Move and size the window for the new mode; the step to wait in after.
     fn resize(&mut self, ctx: &egui::Context, to_mini: bool) -> Step {
         let now_place = Place::current(ctx);
-        let frame = ctx.input(|i| {
-            let vp = i.viewport();
-            vp.outer_rect.zip(vp.inner_rect).map_or(Vec2::ZERO, |(o, i)| o.size() - i.size())
-        });
+        let full_frame = frame(ctx);
         // The pill has no frame of its own, on any system.
-        let frame = if to_mini && pill_now() { Vec2::ZERO } else { frame };
+        let frame = if to_mini && pill_now() { Vec2::ZERO } else { full_frame };
         if pill_now() {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(!to_mini && !titlebar::custom()));
+            // Hidden first: the frame comes back at once, the size a frame or two later.
+            if !to_mini {
+                self.cloaked = true;
+                crate::fullscreen::set_cloaked(true);
+            }
             self.shape = None;
             self.shape_retry = None;
             crate::fullscreen::set_window_shape(None);
         }
         if to_mini {
-            self.full = now_place.map(|p| (p, self.was_maximized));
+            self.full = now_place.map(|p| (self.full_place(p, full_frame), self.was_maximized));
             let target = match (self.place(), now_place) {
                 // Test runs stay off-screen, where they are; YTM_MINI_W tries other widths.
                 (_, Some(here)) if std::env::var_os("YTM_BACKGROUND").is_some() => {
@@ -1121,6 +1255,8 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             widgets::paint_motion(ui, art, theme::thumb_radius() + 1.0, &s);
         }
     }
+    // The wheel over the cover sets the volume.
+    app.volume_wheel.cover(ui, art, false);
 
     // Title and artists.
     let x0 = art.right() + 12.0;
@@ -1323,7 +1459,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         if vresp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+                app.audio.set_volume((vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
             }
         }
         if vresp.clicked() {
@@ -1466,8 +1602,15 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
     }
     let clear_k = theme::anim_bool(&ctx, "mini-card-transparent", transparent_card && grow > 0.5, 0.2).clamp(0.0, 1.0);
     let bg_alpha = (1.0 - clear_k).clamp(0.0, 1.0);
+    // See-through as far as the pill's opacity has it; the text, covers and buttons stay
+    // solid. A card with its cover behind is solid, turning so in the first half of its
+    // opening, before the cover comes in: the cover's layers made see-through one by one
+    // would add up to more than that opacity, and while a new song's cover loads there's
+    // nothing in it.
+    let see_through = app.mini.pill_opacity / 100.0;
+    let solid = if app.mini.cover_bg && app.mini.cover_opacity > 0.0 && held.is_some() { egui::lerp(see_through..=1.0, (grow * 2.0).min(1.0)) } else { see_through };
     if bg_alpha > 0.001 {
-        ui.painter().rect_filled(rect, radius, super::shell::base_color(app).gamma_multiply(bg_alpha));
+        ui.painter().rect_filled(rect, radius, super::shell::base_color(app).gamma_multiply(bg_alpha * solid));
     }
     // The cover, full-bleed under everything the card draws: cropped to fill, dimmed the
     // theme's way so the normal lyrics and controls keep their colours over it. The blur
@@ -1569,6 +1712,7 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
             icon_at(ui, c, icon::MUSIC, 15.0, theme::text_faint());
         }
     }
+    app.volume_wheel.cover(ui, art, true);
 
     // Title and artists, making room for the buttons as they slide out. The collapsed
     // pill's mic takes one more button's room there (the card's capsule has its own).
@@ -1812,6 +1956,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         glow_boost: 0.0,
         light: false,
         soft: false,
+        copy_menu: false,
     };
     let mut view = std::mem::take(&mut app.mini.pill_lyric_view);
     let out = view.show(&mut line_ui, frame);
@@ -1936,6 +2081,8 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         glow_boost: if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 },
         light: false,
         soft: true,
+        // A right-click on the card opens its own menu.
+        copy_menu: false,
     };
     let mut view = std::mem::take(&mut app.mini.lyric_view);
     let out = view.show(&mut line_ui, frame);
@@ -2147,7 +2294,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         let zresp = ui.interact(zone, ui.scope_id().with("card-vol"), Sense::hover());
         let scroll = if !locked && zresp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
         if scroll != 0.0 {
-            let vol = (app.audio.volume() + scroll / 600.0).clamp(0.0, 1.0);
+            let vol = (app.audio.volume() + scroll * app.volume_per_px()).clamp(0.0, 1.0);
             app.audio.set_volume(vol);
             app.mini.volume_at = now + 1.2;
         }
@@ -2181,6 +2328,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
             icon_at(ui, art.center(), icon::MUSIC, 26.0, theme::text_faint());
         }
     }
+    app.volume_wheel.cover(ui, art, false);
     // The cover is the card's play/pause: a click there, and again to carry on.
     let art_hit = ui.interact(art, ui.scope_id().with("card-art"), Sense::click());
     let art_hit = named(art_hit, if app.playing() { tr!("ui-pause") } else { tr!("ui-play") });
@@ -2322,7 +2470,7 @@ fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, shown
     let mut pick = None;
     // Centered under the ⋮, the one place the whole menu fits inside the card.
     glass::popup(egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
-        ui.set_width(MENU_W);
+        widgets::menu_body(ui, MENU_W);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(4.0);
         if let Some((song, query)) = app.mini.picking.take() {
@@ -2412,7 +2560,7 @@ fn pick_row(ui: &mut Ui, thumbs: Option<&[crate::model::Thumb]>, glyph: Option<c
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 7.0, theme::glass(0.12));
+        ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.12));
     }
     let art = Rect::from_center_size(pos2(rect.left() + 19.0, rect.center().y), Vec2::splat(22.0));
     match (thumbs, glyph) {
@@ -2664,7 +2812,7 @@ fn seek_line(app: &mut App, ui: &mut Ui, r: Rect, track: Option<&crate::model::T
         let half = g.size().x / 2.0 + 6.0;
         let x = p.x.clamp(r.left() + half + 2.0, r.right() - half - 2.0);
         let bg = Rect::from_center_size(pos2(x, line.top() - 13.0), g.size() + vec2(12.0, 5.0));
-        ui.painter().rect_filled(bg, 5.0, theme::shade(0.8).gamma_multiply(h));
+        ui.painter().rect_filled(bg, theme::menu_radius(), theme::shade(0.8).gamma_multiply(h));
         ui.painter().galley(bg.min + vec2(6.0, 2.5), g, Color32::WHITE.gamma_multiply(h));
     }
     if total > 0.0
@@ -2739,6 +2887,33 @@ mod tests {
     }
 
     #[test]
+    fn a_full_window_below_its_minimum_is_never_kept() {
+        let mut m = Mini::load(|_| None);
+        m.screens = Screens { on_a_monitor: |_| true, work_area: || Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0))) };
+        let ok = Place { x: 10.0, y: 20.0, w: 900.0, h: 600.0, scale: 1.0, zoom: 1.0 };
+        assert_eq!(m.full_place(ok, Vec2::ZERO), ok);
+        // The strip's size: the default size, centered on the monitor.
+        let strip = Place { w: SIZE.x, h: SIZE.y, ..ok };
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0));
+        assert_eq!(m.full_place(strip, Vec2::ZERO), centered(area, vec2(1200.0, 780.0), Vec2::ZERO, 1.0, 1.0));
+        // A small monitor: what fits, never below the minimum.
+        m.screens.work_area = || Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 700.0)));
+        let p = m.full_place(strip, Vec2::ZERO);
+        assert_eq!((p.w, p.h), (900.0, 630.0));
+        m.screens.work_area = || Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 500.0)));
+        assert_eq!(m.full_place(strip, Vec2::ZERO).size(), Vec2::from(crate::MIN_SIZE));
+        // No monitor to go by: its place, at least the minimum size.
+        m.screens.work_area = || None;
+        assert_eq!(m.full_place(strip, Vec2::ZERO), Place { w: 760.0, h: 480.0, ..strip });
+        // Once repaired, that place is what's saved, maximized or not; a switch takes over.
+        assert_eq!(m.full_window(), None);
+        m.repaired = Some((ok, true));
+        assert_eq!(m.full_window(), Some(ok.eframe_window(true)));
+        m.restored_max = Some(strip);
+        assert_eq!(m.full_window(), Some(strip.eframe_window(true)));
+    }
+
+    #[test]
     fn remembered_sizes_stay_in_limits() {
         let p = Place { x: 5.0, y: 6.0, w: 2000.0, h: 300.0, scale: 1.25, zoom: 1.0 };
         assert_eq!(clamp_size(p), Place { w: MAX_W, h: SIZE.y, ..p });
@@ -2806,14 +2981,19 @@ mod tests {
         let m = Mini::load(|_| None);
         assert!(m.lyrics_autohide && !m.transparent_lyrics && m.cover_bg && !m.pill_extended);
         assert_eq!((m.cover_blur, m.cover_opacity), (3.0, 69.0));
+        // The pill is solid unless made see-through, and never so far that it's gone.
+        assert_eq!(m.pill_opacity, 100.0);
+        assert_eq!(Mini::load(|k| (k == "mini_pill_opacity").then(|| "2".to_owned())).pill_opacity, 10.0);
+        assert_eq!(Mini::load(|k| (k == "mini_pill_opacity").then(|| "NaN".to_owned())).pill_opacity, 100.0);
         let m = Mini::load(|k| {
             (k == "mini_lyrics_autohide" || k == "mini_transparent_lyrics" || k == "mini_cover_bg" || k == "mini_pill_extended").then(|| "1".to_owned()).or_else(|| match k {
                 "mini_cover_blur" => Some("6".to_owned()),
                 "mini_cover_opacity" => Some("45".to_owned()),
+                "mini_pill_opacity" => Some("60".to_owned()),
                 _ => None,
             })
         });
         assert!(m.lyrics_autohide && m.transparent_lyrics && m.cover_bg && m.pill_extended);
-        assert_eq!((m.cover_blur, m.cover_opacity), (6.0, 45.0));
+        assert_eq!((m.cover_blur, m.cover_opacity, m.pill_opacity), (6.0, 45.0, 60.0));
     }
 }

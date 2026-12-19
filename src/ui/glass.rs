@@ -160,7 +160,7 @@ impl Material {
         Self {
             blur: 36.0,
             tint: tint(0.78),
-            radius: (crate::theme::panel_radius() as f32 + 2.0).min(20.0),
+            radius: crate::theme::menu_radius(),
             ambient,
             sheen: 0.8,
         }
@@ -179,12 +179,19 @@ impl Material {
 
     /// Menus — the right-click ones and the button popups that open the same rows: a
     /// card's quiet frost, at the corner radius egui's menus wear (the preset's panel
-    /// radius, by the dialogs' rule).
+    /// radius, floored at 12, as the dialogs').
     pub fn menu(ambient: Color32) -> Self {
         Self {
-            radius: (crate::theme::panel_radius() as f32 + 2.0).min(20.0),
+            radius: crate::theme::menu_radius(),
             ..Self::card(ambient)
         }
+    }
+
+    /// The same film at another corner radius, for a card that takes the menus' — the
+    /// What's new card, matching the dialogs.
+    pub fn at_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
     }
 
     /// The same frosted film without a GPU backdrop blur grab (for capsules floating over a
@@ -280,7 +287,7 @@ pub fn menu_shell(style: &mut egui::Style) {
 pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     menu.frame(egui::Frame::NONE)
         .style(menu_shell)
-        .show(|ui| framed(ui, egui::Margin::same(6), &Material::menu(ambient(ui.ctx())), contents))
+        .show(|ui| framed(ui, egui::Margin::same(crate::theme::MENU_INSET), &Material::menu(ambient(ui.ctx())), contents))
         .map(|r| r.inner)
 }
 
@@ -292,7 +299,7 @@ pub fn sub_menu<R>(ui: &Ui, resp: &egui::Response, contents: impl FnOnce(&mut Ui
     // and flyouts would close on padding clicks their parent deliberately ignored.
     egui::containers::menu::SubMenu::new()
         .config(egui::containers::menu::MenuConfig::find(ui).style(menu_shell))
-        .show(ui, resp, |ui| framed(ui, egui::Margin::same(6), &Material::menu(ambient(ui.ctx())), contents))
+        .show(ui, resp, |ui| framed(ui, egui::Margin::same(crate::theme::MENU_INSET), &Material::menu(ambient(ui.ctx())), contents))
         .map(|r| r.inner)
 }
 

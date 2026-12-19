@@ -116,6 +116,7 @@ impl Api {
         let saved = self.file.parent().is_some_and(|dir| s.save(dir));
         *slot = Some(Arc::new(s));
         self.epoch.fetch_add(1, Relaxed);
+        crate::ytm::set_library_epoch(self.epoch());
         saved
     }
 
@@ -127,6 +128,7 @@ impl Api {
         }
         *slot = None;
         self.epoch.fetch_add(1, Relaxed);
+        crate::ytm::set_library_epoch(self.epoch());
     }
 
     /// Whether a signed-in request came back signed out since the last call: Google
@@ -309,7 +311,7 @@ impl Api {
         let account = if auth { self.account() } else { None };
         match self.call_once(endpoint, &mut body, account.as_deref(), false).await {
             Err(e) if account.is_none() && is_retryable(&e) => self.retry_anonymous(endpoint, &mut body, e).await,
-            Err(e) if account.is_some() && is_refused(&e) => self.retry_signed_in(endpoint, &mut body, account.as_deref(), e).await,
+            Err(e) if account.is_some() && is_signed_in_retryable(&e) => self.retry_signed_in(endpoint, &mut body, account.as_deref(), e, true).await,
             r => r,
         }
     }
@@ -363,9 +365,26 @@ impl Api {
         Ok(serde_json::from_str(&text)?)
     }
 
-    async fn call_as(&self, endpoint: &str, mut body: Value, account: &Session) -> anyhow::Result<Value> {
+    /// Like [`call_signed_in`], but a 502/503/504 is not retried: for writes a replay could duplicate.
+    pub async fn call_signed_in_no_replay(&self, endpoint: &str, body: Value) -> anyhow::Result<Value> {
+        let account = self.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+        self.call_as_impl(endpoint, body, &account, false).await
+    }
+
+    /// Like [`call_signed_in_as`], without replaying on 502/503/504.
+    pub async fn call_signed_in_as_no_replay(&self, account: &Session, endpoint: &str, body: Value) -> anyhow::Result<Value> {
+        self.call_as_impl(endpoint, body, account, false).await
+    }
+
+    async fn call_as(&self, endpoint: &str, body: Value, account: &Session) -> anyhow::Result<Value> {
+        self.call_as_impl(endpoint, body, account, true).await
+    }
+
+    async fn call_as_impl(&self, endpoint: &str, mut body: Value, account: &Session, retry_unavailable: bool) -> anyhow::Result<Value> {
         match self.call_once(endpoint, &mut body, Some(account), false).await {
-            Err(e) if is_refused(&e) => self.retry_signed_in(endpoint, &mut body, Some(account), e).await,
+            Err(e) if is_refused(&e) || (retry_unavailable && is_server_unavailable(&e)) => {
+                self.retry_signed_in(endpoint, &mut body, Some(account), e, retry_unavailable).await
+            }
             r => r,
         }
     }
@@ -380,7 +399,9 @@ impl Api {
         // Not switched unless it's kept: the next launch would be on the old channel.
         anyhow::ensure!(self.file.parent().is_some_and(|dir| next.save(dir)), tr!("backend-channel-not-saved"));
         *slot = Some(Arc::new(next));
-        Ok(self.epoch.fetch_add(1, Relaxed) + 1)
+        let next = self.epoch.fetch_add(1, Relaxed) + 1;
+        crate::ytm::set_library_epoch(next);
+        Ok(next)
     }
 
     /// YouTube refuses the odd anonymous request (403) too, at random: the same one goes
@@ -407,14 +428,16 @@ impl Api {
     /// YouTube refuses the odd signed-in request (403) and takes the same one a moment
     /// later. A refused request changed nothing, so it's safe to send again: up to three
     /// more times, 0.7, 2 and 4 s apart (a little jitter so parallel ones don't line up),
-    /// as yt-dlp retries; longer only if they're all being refused (`refused`).
-    async fn retry_signed_in(&self, endpoint: &str, body: &mut Value, account: Option<&Session>, e: anyhow::Error) -> anyhow::Result<Value> {
+    /// as yt-dlp retries; longer only if they're all being refused (`refused`). The same
+    /// goes for a 502, 503 or 504 (the service briefly unavailable), which isn't a refusal
+    /// and counts for nothing there.
+    async fn retry_signed_in(&self, endpoint: &str, body: &mut Value, account: Option<&Session>, e: anyhow::Error, retry_unavailable: bool) -> anyhow::Result<Value> {
         let mut last = e;
         for wait in [700, 2_000, 4_000] {
             log::debug!("{endpoint}: {last:#}; trying again");
             tokio::time::sleep(Duration::from_millis(wait + crate::unix_ms() % 300)).await;
             match self.call_once(endpoint, body, account, false).await {
-                Err(e) if is_refused(&e) => last = e,
+                Err(e) if is_refused(&e) || (retry_unavailable && is_server_unavailable(&e)) => last = e,
                 r => return r,
             }
         }
@@ -621,6 +644,17 @@ fn is_refused(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ApiError>().is_some_and(is_throttled)
 }
 
+/// The service answered that it can't take requests just now (502, 503, 504). Not 500:
+/// that one may have got part-way through a request that changes something.
+fn is_server_unavailable(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ApiError>().is_some_and(|a| matches!(a.status, 502..=504))
+}
+
+/// What a signed-in request is sent again for.
+fn is_signed_in_retryable(e: &anyhow::Error) -> bool {
+    is_refused(e) || is_server_unavailable(e)
+}
+
 /// A 403 while YouTube limits requests comes with no message; one that says the caller
 /// lacks permission (someone else's playlist, say) won't change by waiting.
 fn is_throttled(e: &ApiError) -> bool {
@@ -692,6 +726,26 @@ mod tests {
         assert!(!session_refused(&api(400)));
         assert!(!session_refused(&api(500)));
         assert!(!session_refused(&anyhow::anyhow!("YouTube Music returned an empty artist page")));
+    }
+
+    #[test]
+    fn signed_in_requests_retry_when_the_service_is_unavailable() {
+        let api = |status| anyhow::Error::new(ApiError { status, msg: String::new() });
+        for status in [502, 503, 504] {
+            assert!(is_server_unavailable(&api(status)), "{status}");
+            assert!(is_signed_in_retryable(&api(status)), "{status}");
+        }
+        // 500 may have changed something already; the others aren't about availability.
+        for status in [400, 401, 403, 429, 500, 501] {
+            assert!(!is_server_unavailable(&api(status)), "{status}");
+        }
+        assert!(!is_signed_in_retryable(&api(500)));
+        assert!(!is_signed_in_retryable(&api(400)));
+        assert!(!is_signed_in_retryable(&api(429)));
+        // A throttling 403 still is, and an unavailable service isn't a refusal.
+        assert!(is_signed_in_retryable(&api(403)));
+        assert!(!is_refused(&api(503)));
+        assert!(!is_server_unavailable(&anyhow::anyhow!("connection reset")));
     }
 
     #[test]

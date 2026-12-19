@@ -659,6 +659,8 @@ fn apply_link_command(app: &mut App, cmd: LinkCommand) {
                 safe_index = safe_index.min(songs.len() - 1);
             }
             app.drop_pending_play();
+            app.queue_source = None;
+            app.queue_list = None;
             app.queue.adopt(songs, safe_index, None);
             app.play_current_at(start, true);
             app.toast(format!("Playing from {from}."));
@@ -1329,6 +1331,7 @@ fn adopt_prepared_load(
     }
     app.drop_pending_play();
     app.queue_source = None;
+    app.queue_list = None;
     app.played_title = None;
     // Preserve the incoming shuffle flag without shuffling the phone's order a second time.
     let unshuffled = if shuffle { Some(songs.clone()) } else { None };
@@ -1591,6 +1594,9 @@ fn apply_phone_queue(app: &mut App, from: &str, q: ConnectQueue) {
         return;
     }
 
+    // The phone's edit reorders the songs straight in the queue, so their playlist rows
+    // are taken out first and put back on their own songs after it.
+    let rows = app.queue.rows_snapshot();
     if bounded_window && current_upcoming.len() > upcoming.len() {
         // The phone sent a bounded QUEUE_AHEAD window: preserve desktop tracks beyond its tail.
         let keep_from = (cur_idx + 1 + raw_upcoming_len).min(app.queue.tracks.len());
@@ -1602,6 +1608,7 @@ fn apply_phone_queue(app: &mut App, from: &str, q: ConnectQueue) {
         app.queue.tracks.truncate(cur_idx + 1);
         app.queue.tracks.extend(upcoming);
     }
+    app.queue.rows_followed(rows);
     app.sync_staged();
     app.prefetch_next();
     app.connect.force_resync = true;

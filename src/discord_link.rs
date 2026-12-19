@@ -70,7 +70,7 @@ fn now_ms() -> i64 {
 fn status_display_type(s: crate::discord::Status) -> u8 {
     match s {
         crate::discord::Status::Name => 0,
-        crate::discord::Status::Line1 => 2,
+        crate::discord::Status::Line1 | crate::discord::Status::Both => 2,
         crate::discord::Status::Line2 => 1,
     }
 }
@@ -725,6 +725,7 @@ mod tests {
     fn the_member_list_line_is_discords_number_for_it() {
         assert_eq!(status_display_type(crate::discord::Status::Name), 0);
         assert_eq!(status_display_type(crate::discord::Status::Line1), 2);
+        assert_eq!(status_display_type(crate::discord::Status::Both), 2);
         assert_eq!(status_display_type(crate::discord::Status::Line2), 1);
     }
 

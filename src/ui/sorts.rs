@@ -226,8 +226,8 @@ pub fn run(shown: Option<&[usize]>, from: usize, to: usize) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEEP_SORTS, ListSorts, Sort, has_words, run, sort_rows};
-    use crate::model::{Link, Track};
+    use super::{KEEP_SORTS, LibTab, ListSorts, Page, Sort, has_words, list_id, run, sort_rows};
+    use crate::model::{Card, Link, Track};
 
     /// The playlist picker's search: each word anywhere in the name, case and accents aside.
     #[test]
@@ -240,6 +240,10 @@ mod tests {
 
     fn link(name: &str) -> Link {
         Link { name: name.into(), id: None }
+    }
+
+    fn card(title: &str) -> Card {
+        Card { title: title.into(), subtitle: String::new(), thumbs: vec![], target: crate::model::Target::Playlist(title.into()), round: false, links: vec![], album: None }
     }
 
     fn track(title: &str, artist: &str, album: &str) -> Track {
@@ -325,5 +329,14 @@ mod tests {
         let mut rows = vec![0, 1];
         sort_rows(&mut rows, &tracks, Sort::Artist);
         assert_eq!(rows, vec![1, 0], "a song without an artist goes last");
+    }
+
+    #[test]
+    fn artist_grid_sorts_by_name() {
+        let list = list_id(&Page::Library(LibTab::Artists)).expect("the Artists tab is a sortable list");
+        let mut s = ListSorts::default();
+        let cards = vec![card("Radiohead"), card("ABBA"), card("Zappa")];
+        s.set_sort(&list, Sort::Title);
+        assert_eq!(s.cards(&list, &cards), vec![1, 0, 2]);
     }
 }

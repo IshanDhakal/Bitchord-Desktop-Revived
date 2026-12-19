@@ -80,6 +80,9 @@ rustfft = "6.4"
 # The spectrum's ring (audio/spectrum.rs): the device thread hands its samples to the
 # analyzer without blocking, allocating or waiting on a lock.
 rtrb = "0.4"
+# Capture's resample to the fingerprint's 16 kHz, band-limited so nothing above folds
+# in as false peaks (recognize/mod.rs); rodio's own resampler leaves the highs.
+rubato = "5.1.0"
 crc32fast = "1.5.2"
 uuid = { version = "1.27", features = ["v4"] }
 sha1 = "0.10.7"
@@ -143,10 +146,11 @@ openssl = { version = "0.10", features = ["vendored"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # The login Keychain for the sign-ins.
 keyring = { version = "3.6.3", features = ["apple-native"] }
-# The window's traffic lights (ui/titlebar.rs) and native menu bar (ui/macos_menu.rs).
+# The window's traffic lights (ui/titlebar.rs), the native menu bar and the Dock's
+# reopen (ui/macos_menu.rs).
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSGeometry", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSString", "NSUserDefaults"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAppleEventDescriptor", "NSAppleEventManager", "NSGeometry", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSString", "NSUserDefaults"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # Recognize song: recording what plays (recognize/capture.rs). Newer than rodio's own

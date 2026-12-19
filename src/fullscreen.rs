@@ -65,11 +65,32 @@ pub fn set_rounded(radius: Option<f32>) {
 
 /// Clip the window to a rounded region — `left, top, right, bottom` and corner
 /// `diameter`, in pixels from the window's corner; None gives the whole window back.
-/// The pill's window (and its card); nothing where windows have no such shape.
+/// The pill's window (and its card); nothing where windows have no such shape. While a
+/// shape is on, the window's own frame, border and rounding are off; False when it
+/// couldn't be applied yet (no window handle).
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub fn set_window_shape(shape: Option<(i32, i32, i32, i32, i32)>) -> bool {
     #[cfg(windows)]
     return imp::set_window_shape(shape);
+    #[cfg(not(windows))]
+    true
+}
+
+/// Hide the window from the screen without hiding it from Windows (no taskbar blink, no
+/// lost focus), or show it again. Nothing where windows can't be cloaked.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn set_cloaked(on: bool) {
+    #[cfg(windows)]
+    imp::set_cloaked(on);
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+/// Whether the window still has the shape it was given. True where windows have none.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn window_shaped() -> bool {
+    #[cfg(windows)]
+    return imp::window_shaped();
     #[cfg(not(windows))]
     true
 }
@@ -124,13 +145,57 @@ mod imp {
 
     pub fn set_window_shape(shape: Option<(i32, i32, i32, i32, i32)>) -> bool {
         let Some(&h) = WINDOW.get() else { return false };
-        if apply_region(HWND(h as *mut _), shape) {
+        let hwnd = HWND(h as *mut _);
+        if apply_region(hwnd, shape) {
             // The strip's cached region no longer describes the window.
             *ROUNDED.lock().unwrap() = None;
+            // The pill's window is wider than the pill at rest and the rest clipped away,
+            // but Windows still drew its frame, border and shadow there, as a faint grey
+            // box: off for as long as there is a shape.
+            set_frame_style(hwnd, shape.is_some());
             true
         } else {
             false
         }
+    }
+
+    /// The window's own frame border, shadow and rounding, switched off while a shape
+    /// clips the window. The border color and corners are Windows 11's: older Windows
+    /// says no, which is fine.
+    fn set_frame_style(hwnd: HWND, shaped: bool) {
+        use windows::Win32::Graphics::Dwm::{
+            DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
+        let (policy, border, corners): (DWMNCRENDERINGPOLICY, u32, DWM_WINDOW_CORNER_PREFERENCE) = if shaped {
+            (DWMNCRP_DISABLED, DWMWA_COLOR_NONE, DWMWCP_DONOTROUND)
+        } else {
+            (DWMNCRP_USEWINDOWSTYLE, DWMWA_COLOR_DEFAULT, DWMWCP_DEFAULT)
+        };
+        // SAFETY: the app's own window; the values are ours.
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy as *const _ as *const _, size_of_val(&policy) as u32);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as *const _, size_of_val(&border) as u32);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as *const _, size_of_val(&corners) as u32);
+        }
+    }
+
+    pub fn set_cloaked(on: bool) {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+        let Some(&h) = WINDOW.get() else { return };
+        let v = i32::from(on);
+        // SAFETY: the app's own window; `v` is ours.
+        unsafe {
+            let _ = DwmSetWindowAttribute(HWND(h as *mut _), DWMWA_CLOAK, &v as *const _ as *const _, size_of_val(&v) as u32);
+        }
+    }
+
+    pub fn window_shaped() -> bool {
+        use windows::Win32::Graphics::Gdi::GetWindowRgnBox;
+        let Some(&h) = WINDOW.get() else { return true };
+        let mut r = RECT::default();
+        // SAFETY: the app's own window; `r` is ours. Zero is an error: no region.
+        unsafe { GetWindowRgnBox(HWND(h as *mut _), &mut r) }.0 != 0
     }
 
     fn apply_region(hwnd: HWND, shape: Option<(i32, i32, i32, i32, i32)>) -> bool {

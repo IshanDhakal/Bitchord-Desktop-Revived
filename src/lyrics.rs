@@ -12,6 +12,7 @@
 //!   YouTube sources read straight off the playing video (its captions and its
 //!   Lyrics tab, see `ytm.rs`).
 //! - LRCLib directly, by the song's bare title, when the stream brought nothing from it.
+//! - The original's LRCLib lyrics, retimed for a speed edit with no synced lyrics.
 //!
 //! The API needs a JWT, obtained by exchanging a Cloudflare Turnstile token (see
 //! turnstile.rs). JWTs last 24 h and are cached on disk.
@@ -23,6 +24,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
 const API: &str = "https://lyrics.api.dacubeking.com/";
 const UNISON_API: &str = "https://unison.betterlyrics.org/lyrics";
@@ -53,6 +55,7 @@ pub enum Provider {
     LegatoSynced,
     MusixmatchSynced,
     LrcredSynced,
+    OriginalRetimed,
     UnisonPlain,
     YoutubeCaptions,
     YoutubePlain,
@@ -70,7 +73,7 @@ pub enum SyncKind {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 21] = [
+    pub const ALL: [Provider; 22] = [
         Provider::BLyricsRich,
         Provider::UnisonRich,
         Provider::BinimumRich,
@@ -87,6 +90,7 @@ impl Provider {
         Provider::LegatoSynced,
         Provider::MusixmatchSynced,
         Provider::LrcredSynced,
+        Provider::OriginalRetimed,
         Provider::UnisonPlain,
         Provider::YoutubeCaptions,
         Provider::YoutubePlain,
@@ -118,6 +122,7 @@ impl Provider {
             Provider::LegatoSynced => "legato-synced",
             Provider::MusixmatchSynced => "musixmatch-synced",
             Provider::LrcredSynced => "lrcred-synced",
+            Provider::OriginalRetimed => "original-retimed",
             Provider::UnisonPlain => "unison-plain",
             Provider::YoutubeCaptions => "youtube-captions",
             Provider::YoutubePlain => "youtube-music",
@@ -142,6 +147,7 @@ impl Provider {
             Provider::LrclibSynced | Provider::LrclibPlain => "LRCLib",
             Provider::LrcredRich | Provider::LrcredSynced => "lrc.red",
             Provider::LegatoSynced => "Better Lyrics Legato",
+            Provider::OriginalRetimed => crate::tr!("player-lyrics-original-retimed"),
             Provider::YoutubeCaptions => "YouTube captions",
             Provider::YoutubePlain => "YouTube Music",
             Provider::GeniusPlain => "Genius",
@@ -159,6 +165,7 @@ impl Provider {
             | Provider::LegatoSynced
             | Provider::MusixmatchSynced
             | Provider::LrcredSynced
+            | Provider::OriginalRetimed
             | Provider::YoutubeCaptions => SyncKind::Line,
             Provider::UnisonPlain | Provider::YoutubePlain | Provider::LrclibPlain | Provider::GeniusPlain => SyncKind::Unsynced,
         }
@@ -268,6 +275,24 @@ impl LyricsSet {
     pub fn get(&self, p: Provider) -> Option<&Lyrics> {
         self.sources.iter().find(|l| l.provider == p)
     }
+}
+
+/// A line's words as shown: its timed words joined, then the background vocals sung under
+/// it. Lines without timed words are their text. Line breaks and indents between timed
+/// words (formatted TTML) show as one space, and copy as one.
+pub fn line_words(l: &Line) -> String {
+    let joined = |bg: bool| l.parts.iter().filter(|p| p.bg == bg).map(|p| p.text.as_str()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let main = joined(false);
+    if main.is_empty() {
+        return l.text.trim().to_owned();
+    }
+    let bg = joined(true);
+    if bg.is_empty() { main } else { format!("{main} {bg}") }
+}
+
+/// The lyrics to copy: a line each as shown, without times or the breaks nobody sings over.
+pub fn copy_text(l: &Lyrics) -> String {
+    l.lines.iter().filter(|l| !l.instrumental).map(line_words).collect::<Vec<_>>().join("\n").trim().to_owned()
 }
 
 // ------------------------------------------------------------------- API client
@@ -405,6 +430,12 @@ impl Client {
                 Err(e) => log::info!("lrclib: {e:#}"),
             }
         }
+        if let Some((title, edit, duration)) = original_lookup(q, &sources) {
+            match self.search_lrclib(&title, q.main_artist).await {
+                Ok(hits) => sources.extend(from_lrclib_original(&hits, &title, q.main_artist, edit, duration)),
+                Err(e) => log::info!("lrclib original: {e:#}"),
+            }
+        }
         if sources.is_empty() {
             return Ok(std::sync::Arc::new(LyricsSet::default()));
         }
@@ -467,10 +498,14 @@ impl Client {
         if q.bare_song.is_empty() || q.main_artist.is_empty() || q.duration.is_none_or(|d| d == 0) {
             return Ok(vec![]);
         }
-        let hits: Vec<Value> = self
-            .http
+        let hits = self.search_lrclib(q.bare_song, q.main_artist).await?;
+        Ok(from_lrclib(&hits, q.duration.unwrap_or(0) as i32 * 1000))
+    }
+
+    async fn search_lrclib(&self, title: &str, artist: &str) -> anyhow::Result<Vec<Value>> {
+        Ok(self.http
             .get(LRCLIB_SEARCH)
-            .query(&[("track_name", q.bare_song), ("artist_name", q.main_artist)])
+            .query(&[("track_name", title), ("artist_name", artist)])
             // LRCLib asks clients to say who they are.
             .header(reqwest::header::USER_AGENT, concat!("BitChord/", env!("CARGO_PKG_VERSION"), " (+https://github.com/LoserDenji/Bitchord-Desktop-Revived)"))
             .timeout(Duration::from_secs(10))
@@ -478,8 +513,7 @@ impl Client {
             .await?
             .error_for_status()?
             .json()
-            .await?;
-        Ok(from_lrclib(&hits, q.duration.unwrap_or(0) as i32 * 1000))
+            .await?)
     }
 
     /// lrc.red: find the track in its catalogue, then fetch its TTML (word or line timed).
@@ -1402,6 +1436,11 @@ pub fn from_stream(body: &str, q: &Query) -> Vec<Lyrics> {
     out
 }
 
+/// Whether a source is worth offering: any line somebody actually sings.
+pub fn usable(l: &Lyrics) -> bool {
+    l.lines.iter().any(|x| !x.instrumental && !x.text.trim().is_empty())
+}
+
 /// The best of LRCLib's search hits for a song `dur_ms` long.
 fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
     let off = |h: &Value| h["duration"].as_f64().map_or(i32::MAX, |d| ((d * 1000.0) as i32 - dur_ms).abs());
@@ -1422,6 +1461,113 @@ fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
         out.extend(Lyrics::new(Provider::LrclibPlain, parse_plain(&t), None, vec![]));
     }
     out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeedEdit {
+    Slowed,
+    SpedUp,
+}
+
+impl SpeedEdit {
+    fn from_marker(marker: &str) -> Option<Self> {
+        let marker = lrclib_name(&marker.replace('-', " "));
+        let marker = marker.split_once('+').filter(|(_, rest)| rest.trim() == "reverb").map_or(marker.as_str(), |(speed, _)| speed);
+        match marker.trim() {
+            "slowed down" | "slowed" | "super slowed" | "daycore" => Some(Self::Slowed),
+            "sped up" | "speed up" | "nightcore" => Some(Self::SpedUp),
+            _ => None,
+        }
+    }
+
+    fn ratio(self, duration: f64, original: f64) -> Option<f64> {
+        let ratio = duration / original;
+        let range = match self {
+            Self::Slowed => 1.02..=2.0,
+            Self::SpedUp => 0.5..=0.98,
+        };
+        range.contains(&ratio).then_some(ratio)
+    }
+}
+
+/// A speed marker has its own brackets or is set off at one end of the title.
+fn original_title(title: &str) -> Option<(String, SpeedEdit)> {
+    const BRACKETS: &[(char, char)] = &[
+        ('(', ')'), ('[', ']'), ('{', '}'), ('<', '>'),
+        ('（', '）'), ('［', '］'), ('｛', '｝'), ('＜', '＞'),
+        ('【', '】'), ('「', '」'), ('『', '』'), ('〈', '〉'), ('《', '》'), ('〔', '〕'), ('⟨', '⟩'),
+    ];
+    for (i, c) in title.char_indices() {
+        if let Some((_, close)) = BRACKETS.iter().find(|(open, _)| *open == c)
+            && let Some((marker, after)) = title[i + c.len_utf8()..].split_once(*close)
+            && let Some(edit) = SpeedEdit::from_marker(marker)
+        {
+            let original = [title[..i].trim(), after.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+            return (!original.is_empty()).then_some((original, edit));
+        }
+    }
+    for (i, dash) in title.match_indices(['-', '–', '—']) {
+        let (lead, tail) = (title[..i].trim(), title[i + dash.len()..].trim());
+        if lead.is_empty() || tail.is_empty() {
+            continue;
+        }
+        if let Some(edit) = SpeedEdit::from_marker(lead) {
+            return Some((tail.to_owned(), edit));
+        }
+        if let Some(edit) = SpeedEdit::from_marker(tail) {
+            return Some((lead.to_owned(), edit));
+        }
+    }
+    None
+}
+
+fn original_lookup(q: &Query<'_>, sources: &[Lyrics]) -> Option<(String, SpeedEdit, f64)> {
+    let duration = q.duration.filter(|d| *d > 0)?;
+    if q.main_artist.trim().is_empty() || sources.iter().any(|l| l.sync != Sync::None && usable(l)) {
+        return None;
+    }
+    let (title, edit) = original_title(q.bare_song)?;
+    Some((title, edit, f64::from(duration)))
+}
+
+fn lrclib_name(name: &str) -> String {
+    let lower: String = name.nfkc().flat_map(char::to_lowercase).collect();
+    lower.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn from_lrclib_original(hits: &[Value], title: &str, artist: &str, edit: SpeedEdit, duration: f64) -> Option<Lyrics> {
+    let (title, artist) = (lrclib_name(title), lrclib_name(artist));
+    let candidates: Vec<_> = hits.iter().filter_map(|h| {
+        if h["instrumental"] == true || lrclib_name(h["trackName"].as_str()?) != title || lrclib_name(h["artistName"].as_str()?) != artist {
+            return None;
+        }
+        let length = h["duration"].as_f64().filter(|d| *d > 0.0)?;
+        let text = h["syncedLyrics"].as_str()?;
+        let lines = parse_lrc(text, (length * 1000.0).round() as i32);
+        let lyrics = Lyrics::new(Provider::OriginalRetimed, lines, None, lrc_songwriters(text))?;
+        (lyrics.sync != Sync::None && usable(&lyrics)).then_some((length, lyrics))
+    }).collect();
+
+    // The most uploads within a second of the same length, then the first sheet in that
+    // group. Search order breaks a tie between groups.
+    let near = |a: f64, b: f64| (a - b).abs() <= 1.0;
+    let (centre, _) = candidates.iter().rev().max_by_key(|(length, _)| candidates.iter().filter(|(d, _)| near(*length, *d)).count())?;
+    let centre = *centre;
+    let (length, mut lyrics) = candidates.into_iter().find(|(length, _)| near(centre, *length))?;
+    scale_timestamps(&mut lyrics.lines, edit.ratio(duration, length)?);
+    Some(lyrics)
+}
+
+fn scale_timestamps(lines: &mut [Line], ratio: f64) {
+    let scale = |ms: i32| (f64::from(ms) * ratio).round() as i32;
+    for line in lines {
+        line.start = scale(line.start);
+        line.dur = scale(line.dur);
+        for part in line.parts.iter_mut().chain(&mut line.timed_roman) {
+            part.start = scale(part.start);
+            part.dur = scale(part.dur);
+        }
+    }
 }
 
 /// A Unison answer (`unison.ts`): TTML, LRC or plain text.
@@ -2384,6 +2530,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn speed_markers_leave_the_original_title() {
+        for (title, original, edit) in [
+            ("Apple Vines (Slowed Down)", "Apple Vines", SpeedEdit::Slowed),
+            ("Song [SLOWED]", "Song", SpeedEdit::Slowed),
+            ("Song { Slowed + Reverb }", "Song", SpeedEdit::Slowed),
+            ("Song <Super Slowed>", "Song", SpeedEdit::Slowed),
+            ("Song ［Sped Up］", "Song", SpeedEdit::SpedUp),
+            ("Song 【Speed UP】", "Song", SpeedEdit::SpedUp),
+            ("Song (Nightcore)", "Song", SpeedEdit::SpedUp),
+            ("Song (Daycore)", "Song", SpeedEdit::Slowed),
+            ("NIGHTCORE - Song", "Song", SpeedEdit::SpedUp),
+            ("Song — DAYCORE", "Song", SpeedEdit::Slowed),
+            ("Song (slowed) (2009 Remaster)", "Song (2009 Remaster)", SpeedEdit::Slowed),
+        ] {
+            assert_eq!(original_title(title), Some((original.to_owned(), edit)));
+        }
+        for title in ["Song (Reverb)", "Song (Remix)", "Song (Nightcore Remix)", "Slow", "Nightcore", "Nightcore Love", "(Slowed)"] {
+            assert_eq!(original_title(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn original_length_comes_from_the_largest_duration_group() {
+        let hit = |title, artist, duration: Option<f64>, line| serde_json::json!({
+            "trackName": title, "artistName": artist, "duration": duration, "syncedLyrics": line,
+        });
+        let durations = [174.0, 159.0, 159.36, 159.0, 159.386, 159.0, 159.381, 190.0, 159.0, 159.0];
+        // A wrong-title hit within the cluster precedes the first real hit.
+        let mut hits = vec![
+            hit("Apple Vines (Paused)", "The Autocollants", Some(159.386), "[00:05.00]Wrong title"),
+            hit("Apple Vines", "Other Artist", Some(159.0), "[00:05.00]Wrong artist"),
+            hit("Apple Vines", "The Autocollants", None, "[00:05.00]No duration"),
+        ];
+        hits.extend(durations.into_iter().enumerate().map(|(i, duration)| {
+            let line = if i == 1 { "[00:10.00]First sheet" } else { "[00:15.00]Other sheet" };
+            hit("apple  vines", "THE AUTOCOLLANTS", Some(duration), line)
+        }));
+        let l = from_lrclib_original(&hits, "Apple Vines", "The Autocollants", SpeedEdit::Slowed, 167.8).unwrap();
+        assert_eq!(l.provider, Provider::OriginalRetimed);
+        assert_eq!(l.sync, Sync::Line);
+        assert_eq!(l.lines[0].text, "First sheet");
+        assert_eq!(l.lines[0].start, 10_553);
+        assert_eq!(l.lines[0].end(), 167_800);
+        // The 190 s outlier would fit this marker, but the original's duration doesn't.
+        assert!(from_lrclib_original(&hits, "Apple Vines", "The Autocollants", SpeedEdit::SpedUp, 167.8).is_none());
+
+        // Fractional lengths count together even when each is unique.
+        let hits = [130.0, 130.0, 120.5, 120.0, 119.6].map(|d| hit("Song", "Artist", Some(d), "[00:01.00]la"));
+        let l = from_lrclib_original(&hits, "Song", "Artist", SpeedEdit::Slowed, 150.0).unwrap();
+        assert_eq!(l.lines[0].start, 1245);
+    }
+
+    fn timed(lines: &[(i32, i32, &str, bool)], sync: Sync) -> Lyrics {
+        let lines = lines.iter().map(|&(start, dur, text, instrumental)| Line { start, dur, text: text.into(), instrumental, ..Default::default() }).collect();
+        Lyrics { lines, sync, provider: Provider::LrclibSynced, language: None, songwriters: vec![], unison: None }
+    }
+
+    #[test]
+    fn speed_ratio_agrees_with_the_marker_and_changes_timing_enough() {
+        for (edit, valid, invalid) in [
+            (SpeedEdit::Slowed, [102.0, 130.0, 200.0], [80.0, 100.0, 101.9, 200.1]),
+            (SpeedEdit::SpedUp, [50.0, 80.0, 98.0], [49.9, 98.1, 100.0, 120.0]),
+        ] {
+            for d in valid {
+                assert_eq!(edit.ratio(d, 100.0), Some(d / 100.0));
+            }
+            for d in invalid {
+                assert_eq!(edit.ratio(d, 100.0), None);
+            }
+        }
+    }
+
+    #[test]
+    fn retiming_scales_lines_parts_and_timed_romanisation() {
+        let part = |start, dur| Part { start, dur, text: "la".into(), bg: false };
+        let mut lines = [
+            Line { start: 1001, dur: 499, parts: vec![part(1100, 399)], timed_roman: vec![part(1099, 250)], ..Default::default() },
+            Line { start: 1500, dur: 1000, instrumental: true, ..Default::default() },
+        ];
+        scale_timestamps(&mut lines, 1.2);
+        assert_eq!((lines[0].start, lines[0].dur), (1201, 599));
+        assert_eq!(lines[0].parts, vec![part(1320, 479)]);
+        assert_eq!(lines[0].timed_roman, vec![part(1319, 300)]);
+        assert_eq!((lines[1].start, lines[1].dur), (1800, 1200));
+    }
+
+    #[test]
+    fn original_lookup_requires_a_speed_edit_without_usable_synced_lyrics() {
+        let mut q = Query {
+            video_id: "v", song: "Song (Slowed)", artist: "Artist", album: None,
+            duration: Some(180), bare_song: "Song (Slowed)", main_artist: "Artist",
+        };
+        let plain = timed(&[(0, 0, "plain", false)], Sync::None);
+        let instrumental = timed(&[(1000, 8000, "", true)], Sync::Line);
+        assert!(original_lookup(&q, &[plain, instrumental]).is_some());
+        for sync in [Sync::Line, Sync::Word] {
+            assert!(original_lookup(&q, &[timed(&[(1000, 500, "exact", false)], sync)]).is_none());
+        }
+        q.bare_song = "Song";
+        assert!(original_lookup(&q, &[]).is_none());
+        q.bare_song = "Song (Slowed)";
+        q.duration = None;
+        assert!(original_lookup(&q, &[]).is_none());
+    }
+
+    #[test]
     fn enhanced_lrc_parts() {
         let l = parse_lrc("[00:31.69] <00:31.69> Like <00:35.63>   <00:35.64> the <00:35.69>\n[00:40.00] Next", 60_000);
         assert_eq!(l[0].text, "Like the");
@@ -2446,6 +2698,28 @@ mod tests {
         assert_eq!(t.lines[2].agent.as_deref(), Some("v2"));
         assert!(t.lines[2].parts.is_empty());
         assert!(t.lines.last().unwrap().instrumental);
+        // Copied, the timed words are joined with the background vocals after them, and
+        // the translation, romanization, times and breaks stay out.
+        assert_eq!(line_words(l), "こんに ちは (yeah)");
+        let lyrics = Lyrics::new(Provider::UnisonRich, t.lines, None, vec![]).unwrap();
+        assert_eq!(copy_text(&lyrics), "こんに ちは (yeah)\nLine two");
+    }
+
+    #[test]
+    fn copied_lines_are_their_text_without_timed_words() {
+        let line = |text: &str| Line { start: 1000, dur: 500, text: text.into(), ..Default::default() };
+        assert_eq!(line_words(&line("  Hello there ")), "Hello there");
+        // Timed words that carry no text (LRC stamps) leave the line's own text.
+        let stamped = Line { parts: vec![Part { start: 1000, dur: 0, text: String::new(), bg: false }], ..line("Stamped") };
+        assert_eq!(line_words(&stamped), "Stamped");
+        // Formatted TTML: the break and indent between two spans is one space, not a new line.
+        let part = |text: &str| Part { start: 1000, dur: 100, text: text.into(), bg: false };
+        let formatted = Line { parts: vec![part("Hello"), part("\n      "), part("world ")], ..line("Hello world") };
+        assert_eq!(line_words(&formatted), "Hello world");
+        let break_ = Line { instrumental: true, ..Default::default() };
+        let lyrics = Lyrics::new(Provider::LrclibSynced, vec![line("One"), break_, line(""), line("Two")], None, vec![]).unwrap();
+        // A blank line between verses stays, as it's shown.
+        assert_eq!(copy_text(&lyrics), "One\n\nTwo");
     }
 
     #[test]

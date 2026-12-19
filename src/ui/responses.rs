@@ -309,6 +309,7 @@ impl App {
             Action::Open(crate::model::Target::Song(t)) | Action::Radio(t) => song(t),
             Action::Open(target) | Action::PlayCollection(target, _) => card(target),
             Action::Play(tracks, i) => tracks.get(*i).and_then(song),
+            Action::PlayRows(entries, i, _) => entries.get(*i).map(|e| &e.track).and_then(song),
             _ => None,
         }
     }
@@ -369,10 +370,17 @@ impl App {
                 }
             }
             Resp::SearchIn(r) => {
-                self.search = Some(r);
-                self.loading = false;
+                if r.ask == self.search_ask {
+                    self.search = Some(r);
+                    self.loading = false;
+                }
             }
             Resp::Search(r) => {
+                // An account search that was still on its way when a transfer lookup opened
+                // the page must not replace the signed-out results.
+                if r.ask != self.search_ask {
+                    return;
+                }
                 if self.smoke.as_ref() == Some(&r.query) {
                     self.smoke = None;
                     if !r.tracks.is_empty() {
@@ -469,6 +477,10 @@ impl App {
                 }
                 // One deleted here, waiting on its Undo, stays out.
                 l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p)));
+                super::saved::albums_in(l.albums.iter().filter_map(|c| match &c.target {
+                    Target::Album(id) => Some(id.as_str()),
+                    _ => None,
+                }));
                 self.library = Some(l);
                 self.loading = false;
             }
@@ -527,6 +539,29 @@ impl App {
                 self.all_downloaded.clear();
                 if self.page == Page::Downloads {
                     self.reload_downloads();
+                }
+            }
+            Resp::Deleted { id, title, path } => {
+                if let Some(path) = &path {
+                    log::info!("deleted {}", path.display());
+                    self.toast(format!("Deleted \u{201c}{title}\u{201d}"));
+                }
+                self.all_downloaded.clear();
+                if let Some(list) = &mut self.downloads
+                    && crate::downloads::path(&id).is_none()
+                    && let Some(i) = list.iter().position(|t| t.id == id)
+                {
+                    list.remove(i);
+                    if self.selection.page == Some(Page::Downloads) {
+                        // Its row goes, so the picks below it move up a row with their songs.
+                        let shift = |r: usize| match r {
+                            r if r == i => None,
+                            r if r > i => Some(r - 1),
+                            r => Some(r),
+                        };
+                        self.selection.rows = self.selection.rows.iter().filter_map(|&r| shift(r)).collect();
+                        self.selection.anchor = self.selection.anchor.and_then(shift);
+                    }
                 }
             }
             Resp::Downloads(runs) => self.on_download_runs(runs),
@@ -643,6 +678,11 @@ impl App {
             }
             Resp::Radio { seed, tracks, autoplay } => {
                 self.radio_pending = false;
+                // Autoplay's, and it was turned off meanwhile: its songs don't line up
+                // behind whatever plays now.
+                if autoplay && !self.autoplay {
+                    return;
+                }
                 if autoplay {
                     if tracks.is_empty() {
                         // nothing landed: ask again soon, not every frame
@@ -694,6 +734,7 @@ impl App {
                     // Someone else's party takes just the song.
                     Ok(LinkTo::InList(_, mut tracks, i)) if self.jam.follows() => self.play_from_link(&link, |app| app.play_linked(tracks.swap_remove(i))),
                     Ok(LinkTo::InList(source, tracks, i)) => self.play_from_link(&link, |app| {
+                        app.queue_list = super::queue::QueueList::of(&source);
                         app.queue_source = Some(source);
                         app.play_list(tracks, i);
                     }),
@@ -716,6 +757,7 @@ impl App {
                         self.play_remote(tracks, 0, None);
                     } else {
                         self.played_title = Some((target.clone(), title));
+                        self.queue_list = super::queue::QueueList::of(&target);
                         self.queue_source = Some(target);
                         self.play_list(tracks, 0);
                     }
@@ -923,7 +965,11 @@ impl App {
                 }
             }
             Resp::LoggedIn(v) => self.on_logged_in(v, now),
-            Resp::Error(e) => self.on_error(e),
+            Resp::Error(e) => self.on_error(e, None),
+            Resp::LoadFailed { load, failed } => match *failed {
+                Resp::Error(e) => self.on_error(e, Some(load)),
+                other => self.on_resp(ctx, other, now),
+            },
         }
     }
 
@@ -1026,6 +1072,7 @@ impl App {
                 target: crate::model::Target::Album(album.id.clone().unwrap_or_default()),
                 round: false,
                 links: Vec::new(),
+                album: None,
             })
             .collect();
         rng.shuffle(&mut albums);
@@ -1309,6 +1356,7 @@ impl App {
         self.undo = None;
         self.removal_intents.clear();
         self.logged_in = v;
+        super::saved::reset(v);
         self.channels = None;
         self.channels_asked = None;
         // Recent searches belong to the account.
@@ -1338,10 +1386,14 @@ impl App {
         // What the queue was started from was the last account's: its Liked Music isn't
         // this one's, which has the same id.
         self.queue_source = None;
+        self.queue_list = None;
         self.play_pending = None;
         self.queue_pending.clear();
         (self.link_pending, self.link_preview) = (None, None);
-        if self.page_list().is_some() || matches!(self.page, Page::Artist(_)) {
+        // History, Uploads and a search's Library or Uploads tab went above: asked for again
+        // with a new load, so the page waits for this account's and its failure shows.
+        let scoped = matches!(&self.page, Page::Search(_) if self.search_scope != Scope::Everywhere);
+        if self.page_list().is_some() || scoped || matches!(self.page, Page::Artist(_) | Page::Library(LibTab::History | LibTab::Uploads)) {
             self.refresh();
         }
         self.home = None;
@@ -1349,7 +1401,7 @@ impl App {
         self.home_mood = false;
         // The last account's: the next launch waits for this one's.
         super::HomeCache::store(self.backend.data_dir(), None);
-        self.backend.request(Req::Home(None));
+        self.request_home(None);
         if v {
             self.request_library();
             self.request_liked(false);
@@ -1363,8 +1415,15 @@ impl App {
         self.toast(if v { tr!("status-signed-in") } else { tr!("status-signed-out") });
     }
 
-    /// A request failed: pages waiting for it stop waiting, and the error shows.
-    fn on_error(&mut self, e: String) {
+    /// Whether the page is still waiting for its first data.
+    fn page_waiting(&self) -> bool {
+        self.loading || (self.page == Page::Home && self.home_loading)
+    }
+
+    /// A request failed: what waited for it stops waiting, and the error shows. `load`: the
+    /// load it was for (`Backend::request_load`), if a page's: a slow one for a page left
+    /// meanwhile doesn't fail the page shown.
+    fn on_error(&mut self, e: String, load: Option<u64>) {
         if let Some(Dialog::Collaborate { info, busy, .. }) = &mut self.dialog {
             *busy = false;
             // Nothing to show if it never loaded.
@@ -1372,10 +1431,17 @@ impl App {
                 self.dialog = None;
             }
         }
+        let (page, home) = ends_waits(load, self.page_load, self.home_load, self.page == Page::Home);
         // A page still waiting for its first data shows a retry instead of loading forever.
-        self.load_failed |= self.loading || (self.page == Page::Home && self.home_loading);
-        self.loading = false;
-        self.home_loading = false;
+        if page && self.page_waiting() {
+            self.load_failed = true;
+        }
+        if page {
+            self.loading = false;
+        }
+        if home {
+            self.home_loading = false;
+        }
         self.radio_pending = false;
         // An autoplay radio that failed is the queue still at its end: without a
         // cooldown it would fire again the very next frame.
@@ -1388,12 +1454,42 @@ impl App {
     }
 }
 
+/// Which waits a failed request ends: the page shown's, and Home's. `load` is the page
+/// load it was asked for, `page` the page shown's load, `home` the last Home request's;
+/// that one is the page's too while Home is shown. One asked for without a load (a page
+/// asked for again on a sign-in or a setting, an action) ends both, as any error did.
+fn ends_waits(load: Option<u64>, page: u64, home: u64, on_home: bool) -> (bool, bool) {
+    let Some(load) = load else { return (true, true) };
+    let home = load == home;
+    (load == page || (home && on_home), home)
+}
+
+#[cfg(test)]
+mod ends_waits_tests {
+    use super::ends_waits;
+
+    #[test]
+    fn only_the_page_own_load_fails_it() {
+        // The page shown is load 5; Home was last asked for as load 3.
+        assert_eq!(ends_waits(Some(5), 5, 3, false), (true, false));
+        // A slow load for a page left meanwhile: the page shown keeps waiting for its own.
+        assert_eq!(ends_waits(Some(4), 5, 3, false), (false, false));
+        // Without a load (asked for again on a sign-in, say): it may be the page's own.
+        assert_eq!(ends_waits(None, 5, 3, false), (true, true));
+        // Home's own request stops Home's wait wherever you are, and fails Home if shown.
+        assert_eq!(ends_waits(Some(3), 5, 3, false), (false, true));
+        assert_eq!(ends_waits(Some(3), 5, 3, true), (true, true));
+        // An older Home request, since asked again (a mood chip): the newer one counts.
+        assert_eq!(ends_waits(Some(2), 5, 3, true), (false, false));
+    }
+}
+
 /// Unplayable songs skipped in a row before playback stops.
 const MAX_SKIPS: u32 = 3;
 
 /// A played song as a card, for Home's "Recently played" and "Keep listening" rows.
 pub(super) fn song_card(t: &Track) -> Card {
-    Card { title: t.title.clone(), subtitle: t.artist_line(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: t.artists.clone() }
+    Card { title: t.title.clone(), subtitle: t.artist_line(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: t.artists.clone(), album: None }
 }
 
 /// YouTube's own shelves drop the songs the listener banned — the ban is a promise
@@ -1530,12 +1626,12 @@ mod drop_banned_shelves_tests {
     #[test]
     fn banned_songs_leave_the_feed_and_emptied_shelves_leave_the_page() {
         let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, kind };
-        let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![] };
+        let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![], album: None };
         let shelves = vec![
             shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2 }),
             shelf("For you", ShelfKind::Cards(vec![card("stay"), card("gone")])),
             shelf("Only the one", ShelfKind::Songs { tracks: vec![song("gone")], rows: 1 }),
-            shelf(tr!("nav-albums"), ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![] }])),
+            shelf(tr!("nav-albums"), ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![], album: None }])),
         ];
         let out = drop_banned_shelves(shelves, &["gone".to_owned()]);
         // the emptied shelf left the page; the others kept what wasn't banned

@@ -369,13 +369,17 @@ impl App {
             return;
         }
         let http = self.backend.http();
+        let due = dur >= Duration::from_secs(30) && pos >= (dur / 2).min(Duration::from_secs(240));
         if self.scrobble.is_none_or(|(g, _)| g != self.generation) {
-            self.scrobble = Some((self.generation, false));
+            // A play that starts past the mark was counted when it got there before,
+            // unless this generation is a new play or a timestamped link.
+            let unscrobbled = self.scrobble_unscrobbled_generation == Some(self.generation);
+            self.scrobble = Some((self.generation, due && !unscrobbled));
             let p = play.clone();
             self.backend.spawn(async move { crate::lastfm::now_playing(&http, &p).await });
             return;
         }
-        if dur >= Duration::from_secs(30) && pos >= (dur / 2).min(Duration::from_secs(240)) && self.scrobble.is_some_and(|(_, done)| !done) {
+        if due && self.scrobble.is_some_and(|(_, done)| !done) {
             self.scrobble = Some((self.generation, true));
             self.backend.spawn(async move { crate::lastfm::scrobble(&http, play).await });
         }
@@ -603,7 +607,6 @@ impl App {
                         self.tray_single_click(ctx, frame, &mut assumed_playing);
                     }
                     self.tray_click = Some(at);
-                    ctx.request_repaint_after(interval.saturating_sub(at.elapsed()));
                 }
                 crate::tray::Cmd::Show => self.bring_back(ctx, is_wayland(frame)),
                 crate::tray::Cmd::PlayPause => {
@@ -635,17 +638,24 @@ impl App {
                 }
             }
         }
-        if let Some(at) = self.tray_click {
-            let interval = crate::tray::double_click_time();
-            if at.elapsed() >= interval {
-                self.tray_click = None;
-                self.tray_single_click(ctx, frame, &mut assumed_playing);
-            } else {
-                // An immediate repaint (the tray's own wake) can suppress an earlier
-                // one-shot request, so every pass with a click pending re-arms the
-                // remaining interval from the click's own stamp.
-                ctx.request_repaint_after(interval.saturating_sub(at.elapsed()));
-            }
+        if let Some(at) = self.tray_click
+            && tray_click_due(ctx, at, crate::tray::double_click_time())
+        {
+            self.tray_click = None;
+            self.tray_single_click(ctx, frame, &mut assumed_playing);
+        }
+    }
+
+    /// macOS: the red button and ⌘W hide the window and the music plays on, as Mac apps
+    /// do, tray icon or not; the Dock icon brings it back (see `macos_menu`). With "Close
+    /// to tray" on, `tray_window` hides it already, so this is the without-a-tray-setting
+    /// case — and the tray icon itself stays up either way.
+    #[cfg(target_os = "macos")]
+    pub(super) fn mac_window(&mut self, ctx: &egui::Context) {
+        if !self.close_to_tray && !self.exiting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
         }
     }
 
@@ -682,6 +692,7 @@ impl App {
                 }
                 app.np_open = false;
                 app.go(page);
+                app.show_window(ctx);
             };
             let nav_settings = |app: &mut Self, tab: super::pages::SettingsTab| {
                 nav_page(app, super::Page::Settings);
@@ -693,6 +704,9 @@ impl App {
                 Cmd::Settings => {
                     nav_page(self, super::Page::Settings);
                     self.settings_search.clear();
+                    // The window may be hidden (close-to-hide): the menu bar still works
+                    // there, so Settings… brings it back.
+                    self.show_window(ctx);
                 }
                 Cmd::SettingsAccount => nav_settings(self, super::pages::SettingsTab::Account),
                 Cmd::SettingsConnections => nav_settings(self, super::pages::SettingsTab::Connections),
@@ -717,6 +731,10 @@ impl App {
                     self.quit(ctx);
                     break;
                 }
+                // What the red button does: the close-to-hide of `mac_window` turns it
+                // into a hide, as on the Mac.
+                Cmd::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Cmd::Reopen => self.show_window(ctx),
                 Cmd::NewPlaylist => self.actions.push(super::Action::NewPlaylist(Vec::new())),
                 Cmd::CommandPalette => super::palette::open(self),
                 Cmd::ImportFiles => self.pick_local(ctx),
@@ -739,6 +757,7 @@ impl App {
                         self.go(super::Page::Search(q));
                     }
                     self.search_refocus = true;
+                    self.show_window(ctx);
                 }
                 Cmd::Home => nav_page(self, super::Page::Home),
                 Cmd::Explore => nav_page(self, super::Page::New),
@@ -766,16 +785,19 @@ impl App {
                         if self.fullscreen && !self.np_open {
                             self.set_fullscreen(ctx, false);
                         }
+                        self.show_window(ctx);
                     }
                 }
                 Cmd::Lyrics => {
                     if !self.mini.busy() && self.current().is_some() {
                         self.toggle_lyrics();
+                        self.show_window(ctx);
                     }
                 }
                 Cmd::Queue => {
                     if !self.mini.busy() {
                         self.toggle_queue();
+                        self.show_window(ctx);
                     }
                 }
                 Cmd::FullScreenPlayer => {
@@ -840,11 +862,13 @@ impl App {
                 Cmd::RepeatOne => self.queue.repeat = super::Repeat::One,
                 Cmd::ClearQueue => self.actions.push(super::Action::QueueClear),
                 Cmd::VolumeUp => {
-                    let v = (self.audio.volume() + 0.05).clamp(0.0, 1.0);
+                    let step = self.volume_step as f32 / 100.0;
+                    let v = (self.audio.volume() + step).clamp(0.0, 1.0);
                     self.audio.set_volume(v);
                 }
                 Cmd::VolumeDown => {
-                    let v = (self.audio.volume() - 0.05).clamp(0.0, 1.0);
+                    let step = self.volume_step as f32 / 100.0;
+                    let v = (self.audio.volume() - step).clamp(0.0, 1.0);
                     self.audio.set_volume(v);
                 }
                 Cmd::Mute => super::shell::toggle_mute(self, ctx),
@@ -917,4 +941,58 @@ impl App {
 pub(super) fn is_wayland(frame: &eframe::Frame) -> bool {
     use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     frame.display_handle().is_ok_and(|h| matches!(h.as_raw(), RawDisplayHandle::Wayland(_)))
+}
+
+/// Whether a tray click made `at` has waited out `wait` (the double-click time). Until
+/// then it asks for a repaint when it will have, on every pass: one asked for in the pass
+/// the tray's wake runs gets lost, as egui only passes on a delay shorter than the one
+/// already due, and a paused app in the tray has nothing else to wake it (#661).
+fn tray_click_due(ctx: &egui::Context, at: std::time::Instant, wait: std::time::Duration) -> bool {
+    let left = wait.saturating_sub(at.elapsed());
+    if !left.is_zero() {
+        ctx.request_repaint_after(left);
+    }
+    left.is_zero()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The repaint delays egui asks the window for after the tray's wake, once an idle app
+    /// (paused, in the tray) runs `pass` in the pass that sees the click and the ones after.
+    fn asked_after_tray_wake(pass: impl Fn(&egui::Context, usize)) -> Vec<std::time::Duration> {
+        use std::sync::{Arc, Mutex};
+        let ctx = egui::Context::default();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a = asked.clone();
+        ctx.set_request_repaint_callback(move |info| a.lock().unwrap().push(info.delay));
+        let run = |n| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| pass(ui.ctx(), n));
+            out.textures_delta.clear();
+        };
+        // Settle until nothing asks for a repaint any more.
+        for _ in 0..20 {
+            asked.lock().unwrap().clear();
+            run(usize::MAX);
+            if asked.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        assert!(asked.lock().unwrap().is_empty(), "never idle");
+        ctx.request_repaint();
+        for n in 0..3 {
+            run(n);
+        }
+        asked.lock().unwrap().clone()
+    }
+
+    /// A tray click waits out the double-click time before it plays or pauses, and the
+    /// app has to be woken then even when nothing else repaints (paused, in the tray) (#661).
+    #[test]
+    fn a_waiting_tray_click_wakes_the_app_when_it_is_due() {
+        let (at, wait) = (std::time::Instant::now(), std::time::Duration::from_secs(60));
+        let asked = asked_after_tray_wake(|ctx, n| assert!(n == usize::MAX || !tray_click_due(ctx, at, wait)));
+        assert!(asked.iter().any(|d| !d.is_zero() && *d <= wait), "asked: {asked:?}");
+    }
 }

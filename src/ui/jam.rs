@@ -108,6 +108,10 @@ pub struct Session {
 
 struct Stash {
     tracks: Vec<crate::model::Track>,
+    /// Each song's playlist row, as the queue kept it: the stashed queue comes back with them.
+    rows: Vec<Option<std::sync::Arc<super::queue::Row>>>,
+    /// The list the stashed queue played from, so clicking its playing song still pauses.
+    list: Option<super::queue::QueueList>,
     index: usize,
     position: Duration,
     was_playing: bool,
@@ -252,6 +256,8 @@ fn stash_player(app: &mut App) {
     let index = app.queue.index.unwrap_or(0).min(app.queue.tracks.len() - 1);
     app.jam.stash = Some(Stash {
         tracks: app.queue.tracks.clone(),
+        rows: app.queue.rows_snapshot(),
+        list: app.queue_list.clone(),
         index,
         position: app.resume_at.unwrap_or_else(|| app.audio.status.position()),
         was_playing: app.playing(),
@@ -262,10 +268,11 @@ fn restore_stash(app: &mut App, stash: Stash) {
     if stash.index >= stash.tracks.len() {
         return;
     }
-    app.queue_source = None;
+    app.queue_list = stash.list;
+    app.queue_source = app.queue_list.as_ref().and_then(|l| l.target());
     app.queue.fill = None;
     app.play_pending = None;
-    app.queue.tracks = stash.tracks;
+    app.queue.resumes(stash.tracks, stash.rows);
     app.queue.index = Some(stash.index);
     if stash.was_playing {
         app.play_current_at(stash.position, true);
@@ -661,10 +668,11 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
                 return;
             };
             app.queue_source = None;
+            app.queue_list = None;
             app.queue.fill = None;
             app.play_pending = None;
             app.queue_pending.clear();
-            app.queue.tracks = party.queue[i..].iter().take(1 + MAX_UPCOMING).cloned().collect();
+            app.queue.becomes(party.queue[i..].iter().take(1 + MAX_UPCOMING).cloned().collect());
             app.queue.index = Some(0);
         }
         app.jam.loaded = None;
@@ -695,7 +703,7 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
     };
     if let Some((from, to, at, remade)) = take {
         log::debug!("jam: taking the room's {} songs from its {}", to - from, if remade { "new order" } else { "list" });
-        app.queue.tracks.splice(at.., party.queue[from..to].iter().cloned());
+        app.queue.take_over(at, party.queue[from..to].iter().cloned().collect());
         if remade {
             // The party's order is the room's now; a playlist still loading can't add over it.
             app.queue.fill = None;
@@ -814,6 +822,7 @@ pub fn refused(app: &App, a: &Action) -> bool {
     match a {
         // The song already playing is a pause, and pausing is ours to do here.
         Action::Play(tracks, i) => !tracks.get(*i).is_some_and(|t| app.current_id() == Some(t.id.as_str())),
+        Action::PlayRows(entries, i, _) => !entries.get(*i).is_some_and(|e| app.current_id() == Some(e.track.id.as_str())),
         Action::PlayCollection(..)
         | Action::QueueCollection(..)
         | Action::PlayFound(_)
@@ -823,6 +832,7 @@ pub fn refused(app: &App, a: &Action) -> bool {
         | Action::Open(Target::Song(_))
         | Action::QueueJump(_)
         | Action::QueueRemove(_)
+        | Action::QueueNext(_)
         | Action::QueueClear
         | Action::QueueMove { .. }
         | Action::QueueInsert { .. }
@@ -857,7 +867,7 @@ fn dim(ui: &mut Ui, text: &str) {
 /// A one-line box on a glass fill, the width the row gives it (the Settings pages' fields).
 fn settings_field(ui: &mut Ui, text: &mut String, hint: &str, limit: usize) {
     let (rect, _) = ui.allocate_exact_size(vec2(200.0, 36.0), Sense::hover());
-    ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
+    ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
     let inner = rect.shrink2(vec2(12.0, 4.0));
     ui.put(
         inner,
@@ -898,14 +908,13 @@ fn lobby(app: &mut App, ui: &mut Ui) {
             join_now |= pill(ui, tr!("jam-join-button"), None, true).clicked();
             ui.add_space(10.0);
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-            ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
+            ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
             let inner = rect.shrink2(vec2(14.0, 4.0));
             let edit = ui.put(
                 inner,
                 egui::TextEdit::singleline(&mut app.jam.code_input)
                     .hint_text(RichText::new("ABC234").color(theme::text_faint()))
                     .font(theme::semibold(16.0))
-                    .char_limit(crate::jam::CODE_LEN)
                     .frame(egui::Frame::NONE)
                     .align(egui::Align2::LEFT_CENTER)
                     .desired_width(inner.width()),

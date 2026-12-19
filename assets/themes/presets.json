@@ -634,7 +634,7 @@
    "sidebar_alpha": 0.05,
    "bar_alpha": 0.2,
    "card_radius": 12,
-   "thumb_radius": 10,
+   "thumb_radius": 8,
    "panel_radius": 24,
    "hover": 1.4
   }
@@ -793,7 +793,8 @@
   },
   "app": {
    "font": "Google Sans Flex",
-   "card_radius": 24
+   "card_radius": 24,
+   "thumb_radius": 24
   }
  },
  {

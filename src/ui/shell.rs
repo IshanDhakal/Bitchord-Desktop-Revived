@@ -37,6 +37,33 @@ fn gradient(painter: &egui::Painter, rect: Rect, c: [Color32; 4]) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// `vgradient` along a smoothstep, so it has no visible start or end.
+pub fn smooth_vgradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    const ROWS: usize = 12;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=ROWS {
+        let t = i as f32 / ROWS as f32;
+        let c = top.lerp_to_gamma(bottom, t * t * (3.0 - 2.0 * t));
+        let y = egui::lerp(rect.top()..=rect.bottom(), t);
+        mesh.colored_vertex(pos2(rect.left(), y), c);
+        mesh.colored_vertex(pos2(rect.right(), y), c);
+        if i > 0 {
+            let at = (i * 2) as u32;
+            mesh.add_triangle(at - 2, at - 1, at);
+            mesh.add_triangle(at - 1, at + 1, at);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// `color` over `rect`, held down to the last `fade` points and fading out along a
+/// smoothstep over those, as the shaded top row's own fade does.
+fn fade_out_down(painter: &egui::Painter, rect: Rect, fade: f32, color: Color32) {
+    let from = (rect.bottom() - fade).max(rect.top());
+    painter.rect_filled(rect.with_max_y(from), 0.0, color);
+    smooth_vgradient(painter, rect.with_min_y(from), color, Color32::TRANSPARENT);
+}
+
 /// The background mode browse pages use: the theme's own choice, else whatever now
 /// playing uses.
 fn page_mode(look: &crate::preset::Preset) -> crate::preset::BgMode {
@@ -47,13 +74,6 @@ fn page_mode(look: &crate::preset::Preset) -> crate::preset::BgMode {
         PageBg::Accent => BgMode::AccentGradient,
         PageBg::Solid => BgMode::Solid,
     }
-}
-
-/// Whether the pages' background moves while music plays (static themes need no frames).
-pub fn pages_bg_moves(look: &crate::preset::Preset) -> bool {
-    use crate::preset::BgMode;
-    let b = &look.background;
-    matches!(page_mode(look), BgMode::Kawarp | BgMode::CoverFullbleed) && b.speed > 0.0 && b.intensity > 0.0
 }
 
 /// `only`: paint just this part (the rest is covered by now playing).
@@ -234,6 +254,29 @@ fn nav_bg(ui: &Ui, look: NavLook, rect: Rect, h: f32, s: f32) -> Color32 {
 /// A pinned playlist's pin leans over, like one stuck in a board.
 const PIN_TILT: f32 = 45.0;
 
+/// Where a sidebar playlist's cover play button answers: a square in the cover's middle,
+/// clear of its rim, so a click on the rest of the cover still opens the playlist (#633).
+fn cover_play_rect(cover: Rect) -> Rect {
+    let side = (cover.width().min(cover.height()) - 10.0).clamp(0.0, 26.0);
+    Rect::from_center_size(cover.center(), Vec2::splat(side))
+}
+
+/// A sidebar playlist row's right-click menu: pin or unpin it, or hide it from the
+/// sidebar. The cover's play button has it too, so a right-click there is the same.
+fn playlist_row_menu(resp: &egui::Response, id: &str, pinned: bool, actions: &mut Vec<Action>, hide: &mut Option<String>) {
+    glass::popup(egui::Popup::context_menu(resp), |ui| {
+        ui.set_min_width(190.0);
+        if ui.button(if pinned { tr!("widget-unpin-playlist") } else { tr!("widget-pin-playlist") }).clicked() {
+            actions.push(Action::Pin(id.to_owned(), !pinned));
+            ui.close();
+        }
+        if ui.button(tr!("widget-hide-from-sidebar")).clicked() {
+            *hide = Some(id.to_owned());
+            ui.close();
+        }
+    });
+}
+
 /// Sidebar width expanded and collapsed to an icon rail (points).
 pub const SIDEBAR_W: f32 = 236.0;
 pub const RAIL_W: f32 = 76.0;
@@ -390,6 +433,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
     ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
         if !app.logged_in {
+            // The Library page asks itself (all but Uploads, which needs no account): two
+            // prompts side by side would be one too many.
+            if matches!(&p, Page::Library(tab) if *tab != LibTab::Uploads) {
+                return;
+            }
             // In a low window it scrolls, as the playlists do, rather than run under Settings: no
             // taller than the room left (a scroll area is 64 pt at least, unless told otherwise).
             // The note and the rail's icon scroll apart: the note's offset would clip the icon.
@@ -489,25 +537,43 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 {
                     reorder = Some((did.clone(), id.clone()));
                 }
-                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
                 let selected = matches!(&c.target, Target::Playlist(id) if app.page == Page::Playlist(id.clone()));
-                let lift = if is_dragged { 0.10 } else { 0.0 };
-                ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h + if selected { 0.08 } else { 0.0 } + lift));
-                if matches!(over, Some(row_drag::Over::Held)) {
-                    ui.painter().rect_filled(rect, 8.0, theme::with_alpha(accent, 0.18));
-                    ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
-                }
+                let pinned = app.pinned.contains(&id);
                 let img = Rect::from_center_size(pos2(rect.left() + icon_x, rect.center().y), Vec2::splat(36.0));
+                // A click on the cover's middle plays the playlist without opening it (#633),
+                // as a card's cover does; the row itself still opens it everywhere else.
+                let play = (a > 0.0).then(|| cover_play_rect(img)).map(|at| {
+                    let name = format!("{} {}", tr!("ui-play"), c.title);
+                    let resp = named(ui.interact(at, ui.scope_id().with(("sidebar-play", &id)), Sense::click()), &name);
+                    playlist_row_menu(&resp, &id, pinned, &mut app.actions, &mut hide);
+                    resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
+                });
+                let play_hovered = play.as_ref().is_some_and(|r| r.hovered());
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || play_hovered, 0.15);
+                let play_on = if play.is_some() { theme::anim_bool(ui.ctx(), resp.id.with("play"), resp.hovered() || play_hovered, 0.12) } else { 0.0 };
+                let lift = if is_dragged { 0.10 } else { 0.0 };
+                ui.painter().rect_filled(rect, theme::corner(8.0), theme::glass(0.05 * h + if selected { 0.08 } else { 0.0 } + lift));
+                if matches!(over, Some(row_drag::Over::Held)) {
+                    ui.painter().rect_filled(rect, theme::corner(8.0), theme::with_alpha(accent, 0.18));
+                    ui.painter().rect_stroke(rect, theme::corner(8.0), egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+                }
                 paint_cover(ui, img, &c.thumbs, theme::thumb_radius(), 1.0);
+                // Its play button's scrim, under the downloaded veil and the pin so both stay
+                // readable; the triangle rides on top of them.
+                if play_on > 0.0 {
+                    ui.painter().rect_filled(img, theme::thumb_radius(), theme::shade(0.45 * play_on));
+                }
                 if let Target::Album(id) | Target::Playlist(id) = &c.target {
                     widgets::download_veil(ui, img, theme::thumb_radius(), id);
                 }
                 // Pinned: a badge on the cover's corner.
-                let pinned = app.pinned.contains(&id);
                 if pinned {
                     let at = img.right_bottom() - vec2(1.0, 1.0);
                     ui.painter().circle_filled(at, 8.0, theme::shade(0.8));
                     widgets::icon_turned(ui, at, icon::PIN, 10.0, Color32::WHITE, PIN_TILT);
+                }
+                if play_on > 0.0 {
+                    widgets::play_triangle(ui, img.center(), 7.0, theme::with_alpha(Color32::WHITE, play_on));
                 }
                 if a > 0.0 {
                     let w = full_w - 58.0;
@@ -517,22 +583,15 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(title_col, a), w);
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 26.0), &c.subtitle, theme::regular(12.0), theme::with_alpha(theme::text_dim(), a), w);
                 }
-                glass::popup(egui::Popup::context_menu(&resp), |ui| {
-                    ui.set_min_width(190.0);
-                    if ui.button(if pinned { tr!("widget-unpin-playlist") } else { tr!("widget-pin-playlist") }).clicked() {
-                        app.actions.push(Action::Pin(id.clone(), !pinned));
-                        ui.close();
-                    }
-                    if ui.button(tr!("widget-hide-from-sidebar")).clicked() {
-                        hide = Some(id.clone());
-                        ui.close();
-                    }
-                });
+                playlist_row_menu(&resp, &id, pinned, &mut app.actions, &mut hide);
                 // The first click opens it; a double click plays it too, as its menu's Play does.
                 // Only if the first click was on it: the list can change between the two. The
-                // one playing goes on (or out of pause), rather than starting over.
+                // one playing goes on (or out of pause), rather than starting over. A click on
+                // the cover's play button plays it, and is never also an open.
                 let first = egui::Id::unique("sidebar-first-click");
-                if resp.double_clicked() && !is_dragged && ui.data(|d| d.get_temp::<Target>(first)).as_ref() == Some(&c.target) {
+                if play.as_ref().is_some_and(|r| r.clicked()) {
+                    app.actions.push(Action::PlayCollection(c.target.clone(), false));
+                } else if resp.double_clicked() && !is_dragged && ui.data(|d| d.get_temp::<Target>(first)).as_ref() == Some(&c.target) {
                     match widgets::active_state(ui, &c.target) {
                         Some(true) => {}
                         Some(false) => app.actions.push(Action::TogglePlay),
@@ -584,7 +643,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 resp = resp.on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
             }
             let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-            ui.painter().rect_filled(rect, 12.0, theme::with_alpha(look.accent, 0.22 + 0.12 * h));
+            ui.painter().rect_filled(rect, theme::corner(12.0), theme::with_alpha(look.accent, 0.22 + 0.12 * h));
             glyphs::draw(ui, pos2(rect.left() + icon_x, rect.center().y), LUCIDE, glyphs::SPARKLES, theme::text());
             if a > 0.0 {
                 ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, theme::semibold(13.5), theme::with_alpha(theme::text(), a));
@@ -647,6 +706,9 @@ fn refresh_button(ui: &mut Ui) -> egui::Response {
     resp
 }
 
+/// The least shade behind the top row while the page is scrolled under it.
+const MIN_ROW_SHADE: f32 = 0.55;
+
 pub fn top_bar(app: &mut App, ui: &mut Ui) {
     // The search field lives on the Search page: nothing here to anchor suggestions to.
     // Its focus flag is left alone here: the page still has to see it before the box
@@ -671,31 +733,42 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
     let row = Rect::from_min_size(panel.min, vec2(panel.width(), 44.0));
     let right = panel.right() - super::titlebar::right_gap(ui.ctx(), row, 20.0);
     let at = pos2(right - 36.0, panel.top());
+    // The refresh button, beside the account circle (this fork has no back/forward row
+    // in the top bar: they live on the sidebar's logo line): at the corner when the
+    // account button has moved into the notch.
+    let refresh_x = if in_notch { right - 44.0 } else { at.x - 68.0 };
+    // The row on a layer of its own, over the page: header art scrolls up under the
+    // buttons and would otherwise cover the refresh button, which sat in the page's
+    // own layer, painted under by whatever scrolled past it.
+    egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(row.min).show(ui.ctx(), |ui| {
+        // Bright art scrolled under the row shows through and the controls get lost in
+        // it: once the page moves, an even shade over the row. It fades out along a
+        // smoothstep over the row's lower part, so it ends in no visible line through
+        // what's scrolled under.
+        let s = MIN_ROW_SHADE * (app.page_scrolled / 40.0).clamp(0.0, 1.0);
+        if s > 0.0 {
+            fade_out_down(ui.painter(), row, 44.0 * 0.8, theme::shade(s));
+        }
+        let r = Rect::from_min_size(pos2(refresh_x, panel.top()), Vec2::splat(44.0));
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+        if refresh_button(&mut rui).clicked() {
+            app.refresh();
+        }
+    });
     if !in_notch {
-        // Its own layer, above the pages: a page's header art scrolls up into this corner
+        // Its own layer, above the row's: a page's header art scrolls up into this corner
         // and would otherwise cover the picture and take its clicks.
         egui::Area::new(ui.scope_id().with("account")).order(egui::Order::Middle).fixed_pos(at).show(ui.ctx(), |ui| {
             let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
             account_button(app, ui, r, resp, 18.0);
         });
     }
-    // The refresh button, beside the account circle (this fork has no back/forward row
-    // in the top bar: they live on the sidebar's logo line): at the corner when the
-    // account button has moved into the notch.
-    let refresh_x = if in_notch { right - 44.0 } else { at.x - 68.0 };
     if app.loading {
         let spin_x = if in_notch { refresh_x - 26.0 } else { at.x - 34.0 };
         egui::Area::new(ui.scope_id().with("loading")).order(egui::Order::Middle)
             .fixed_pos(pos2(spin_x, panel.top() + 8.0)).interactable(false).show(ui.ctx(), |ui| {
                 ui.add(egui::Spinner::new().size(20.0));
             });
-    }
-    {
-        let r = Rect::from_min_size(pos2(refresh_x, panel.top()), Vec2::splat(44.0));
-        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
-        if refresh_button(&mut rui).clicked() {
-            app.refresh();
-        }
     }
 }
 
@@ -1036,7 +1109,7 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
     let hint = tr!("link-queue-hint");
     let resp = match app.link_preview.as_ref().filter(|(l, _)| *l == link).map(|(_, song)| song.as_ref()) {
         Some(Ok(t)) if !(app.hide_explicit && t.explicit) => {
-            let c = crate::model::Card { title: t.title.clone(), subtitle: String::new(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: Vec::new() };
+            let c = crate::model::Card { title: t.title.clone(), subtitle: String::new(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: Vec::new(), album: None };
             hit_row(ui, &c, &format!("{} • {hint}", t.artist_line()), true)
         }
         // Not looked up yet, or nothing to show for it.
@@ -1687,7 +1760,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         if r.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+                set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
             }
         }
         if r.clicked() {
@@ -1697,7 +1770,15 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // The speed button, when the setting is on: the speed it's at, lit (with the dot
     // under it) when it isn't 1×. Clicking opens a small card with its slider.
     if app.tempo_on {
-        let resp = rbtn(ui, 4, "tempo", "Playback speed");
+        // What's off normal rides the hover, as upstream's tooltip does: the speed
+        // it's at and the reverb's amount.
+        let bypassed = app.jam.active() || app.bit_perfect_active();
+        let details = [
+            (!bypassed && (app.speed - 1.0).abs() > 0.001).then(|| super::pages::times(app.speed)),
+            (!bypassed && app.reverb > 0).then(|| tr!("player-reverb-amount", percent = app.reverb)),
+        ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let name = if details.is_empty() { "Playback speed".to_owned() } else { format!("Playback speed · {details}") };
+        let resp = rbtn(ui, 4, "tempo", &name);
         tempo_button(app, ui, resp, accent, cap.bottom());
     }
 
@@ -1744,13 +1825,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
 }
 
 /// The player bar's speed button: the speed it's at, lit (with the dot under it) when
-/// it isn't 1×. Clicking opens a small card with its slider.
+/// the speed or the reverb isn't normal. Clicking opens a small card with its sliders.
 fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color32, dot_floor: f32) {
     let ctx = ui.ctx().clone();
     let jam = app.jam.active();
     let bp = app.bit_perfect_active();
     let bypassed = jam || bp;
-    let changed = !bypassed && (app.speed - 1.0).abs() > 0.001;
+    let changed = !bypassed && ((app.speed - 1.0).abs() > 0.001 || app.reverb > 0);
     let r = resp.rect;
     let h = theme::anim_bool(&ctx, resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
@@ -1766,7 +1847,7 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
     // A small card over the button: the speed, its slider under it.
     glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         use crate::audio::tempo::{MAX_SPEED, MIN_SPEED};
-        ui.set_width(248.0);
+        widgets::menu_body(ui, 248.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(6.0);
         let pad = 10.0;
@@ -1791,18 +1872,48 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
                 ui.add_space(pad - 8.0);
                 super::pages::slider_track(ui, &mut app.speed, (MIN_SPEED, MAX_SPEED, 0.05), Some(1.0), ui.available_width() - pad + 8.0, tr!("settings-speed"));
             });
+            ui.add_space(7.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.label(egui::RichText::new(tr!("settings-reverb")).font(theme::semibold(13.5)).color(theme::text()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(pad);
+                    ui.label(egui::RichText::new(super::pages::reverb_amount(app.reverb)).font(theme::regular(13.0)).color(theme::text_dim()));
+                });
+            });
+            let mut reverb = app.reverb as f32;
+            ui.horizontal(|ui| {
+                ui.add_space(pad - 8.0);
+                super::pages::slider_track(ui, &mut reverb, (0.0, 100.0, 5.0), Some(0.0), ui.available_width() - pad + 8.0, tr!("settings-reverb"));
+            });
+            app.reverb = reverb.round() as u8;
+            // The room sizes share the sliders' width.
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                let rooms = crate::audio::reverb::RoomSize::ALL;
+                let gap = 6.0;
+                ui.spacing_mut().item_spacing.x = gap;
+                let each = (ui.available_width() - pad - gap * (rooms.len() - 1) as f32) / rooms.len() as f32;
+                for room in rooms {
+                    if widgets::chip_at_least(ui, room.label(), room == app.reverb_room, each).clicked() {
+                        app.reverb_room = room;
+                    }
+                }
+            });
+            ui.add_space(4.0);
             // Always there, so the card keeps its size while the slider moves.
             ui.add_space(5.0);
             let (d, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
             ui.painter().rect_filled(d.shrink2(vec2(8.0, 0.0)), 0.0, theme::glass(0.08));
             ui.add_space(5.0);
-            let normal = (app.speed - 1.0).abs() < 0.001;
+            let normal = (app.speed - 1.0).abs() < 0.001 && app.reverb == 0;
             ui.add_enabled_ui(!normal, |ui| {
                 if normal {
                     ui.multiply_opacity(0.4);
                 }
                 if widgets::menu_action(ui, Some(icon::HISTORY), tr!("ui-back-normal")) {
                     app.speed = 1.0;
+                    app.reverb = 0;
                 }
             });
         });
@@ -1950,7 +2061,7 @@ pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str
         if vresp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+                set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
             }
         }
     }
@@ -2011,13 +2122,15 @@ pub fn queue_resize_handle(app: &mut App, ctx: &egui::Context, panel: Rect, room
 }
 
 pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
+    // Below the window buttons when they're over the drawer's top, not beside them: its
+    // Close next to the window's own was easy to mix up.
+    let top = ui.cursor().min.y;
+    if let Some(b) = super::titlebar::buttons_rect(ui.ctx()).filter(|b| b.left() < ui.max_rect().right() && b.bottom() > top) {
+        ui.add_space(b.bottom() + 8.0 - top);
+    }
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tr!("ui-up-next")).font(theme::bold(20.0)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Left of the window buttons, which sit over the drawer's top right; the
-            // drawer's frame keeps off the window's edge only what its scroll bar needs,
-            // so the row inset in queue_list gives this header its breathing room back.
-            ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 14.0));
             // Left of Close, with more in the queue than the song playing.
             if app.queue.tracks.len() > usize::from(app.queue.index.is_some()) && icon_button(ui, icon::TRASH_2, 15.0, tr!("ui-clear-queue"), false).clicked() {
                 app.actions.push(Action::QueueClear);
@@ -2061,7 +2174,7 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
 /// scroll bar hugs the edge — so it never crosses the remove ✕ or the ⋯ menu, and a
 /// scrub down it doesn't light the rows' ✕ buttons up as it passes.
 pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
-    let rows = super::pages::Rows::new(app, ui.input(|i| i.time));
+    let rows = super::pages::Rows::new(app, ui.input(|i| i.time)).without_replay();
     if app.queue.tracks.is_empty() {
         ui.label(egui::RichText::new(tr!("ui-empty-queue")).color(theme::text_dim()));
         return;
@@ -2069,7 +2182,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
     let start = app.queue.index.unwrap_or(0);
     // Above the list, so they stay in sight however far up it's scrolled.
     playing_from(app, ui);
-    ui.checkbox(&mut app.autoplay, egui::RichText::new(tr!("ui-auto-similar")).color(theme::text_dim())).on_hover_cursor(egui::CursorIcon::PointingHand);
+    widgets::check(ui, &mut app.autoplay, &tr!("ui-auto-similar"));
     ui.add_space(6.0);
     // A new current song (or a new queue) brings it back to the top of the list.
     let mut area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
@@ -2087,6 +2200,11 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
         let width = ui.max_rect().width() - bar_inset;
         ui.allocate_ui(vec2(width, 0.0), |ui| {
             let accent = app.accent_color();
+            // Songs played from your own playlist can come out of it, by their row.
+            let (editing, deleting) = (app.editing(), app.deleting().map(str::to_owned));
+            let lists = &app.lists;
+            let known: Vec<Option<std::sync::Arc<super::queue::Row>>> = (0..app.queue.tracks.len()).map(|i| app.queue.row(i)).collect();
+            let own = |i: usize| known.get(i).cloned().flatten().filter(|r| editing && super::collections::own_row_in(lists, deleting.as_deref(), r).is_some());
             let (queue, liked, acts, has_current, drag) = (&app.queue.tracks, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag);
             // Songs can be dragged into another order, those played too, as in YouTube
             // Music's queue, and songs dragged in from other lists land where they're let
@@ -2100,7 +2218,9 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                 if movable && !current {
                     row_drag::grip(ui, drag, list, i, t);
                 }
-                let o = widgets::RowOpts { current, hide_duration_hover: !current, ..rows.opts(liked, t, None, false) };
+                let remove = own(i).map(widgets::PlaylistRemove::Queued);
+                let queue_remove = (!current && drag.is_none()).then_some(i);
+                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, queue_remove, ..rows.opts(liked, t, None, false) };
                 let resp = widgets::track_row(ui, t, &o, acts);
                 if resp.clicked() {
                     // The playing row pauses/resumes instead of doing nothing.
@@ -2194,7 +2314,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_GUTTER, QUEUE_W, held_centre, load_queue_w};
+    use super::{BAR_GUTTER, QUEUE_W, cover_play_rect, held_centre, load_queue_w};
 
     /// Up next starts at its own width; saved, it stays between its narrowest and widest.
     #[test]
@@ -2205,6 +2325,20 @@ mod tests {
         assert_eq!(load_queue_w(Some("512".into())), 512.0);
         assert_eq!(load_queue_w(Some("10".into())), QUEUE_W.0);
         assert_eq!(load_queue_w(Some("5000".into())), QUEUE_W.2);
+    }
+
+    /// The sidebar's cover play button is the middle of the cover, clear of its rim, so the
+    /// rest of the cover (and the row) still opens the playlist (#633).
+    #[test]
+    fn the_sidebar_play_button_keeps_off_the_covers_rim() {
+        let cover = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(36.0, 36.0));
+        let play = cover_play_rect(cover);
+        assert_eq!(play.center(), cover.center());
+        assert_eq!(play.size(), egui::vec2(26.0, 26.0));
+        assert!(cover.contains_rect(play));
+        assert!(play.contains(cover.center()));
+        assert!(!play.contains(cover.left_top()));
+        assert!(!play.contains(cover.right_bottom()));
     }
 
     #[test]

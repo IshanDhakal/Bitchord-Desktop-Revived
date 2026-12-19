@@ -257,7 +257,7 @@ impl App {
                 steer.volume_pending = None;
             }
         }
-        self.queue.tracks = remote.song.clone().into_iter().chain(remote.up_next.iter().map(|(_, s)| s.clone())).collect();
+        self.queue.becomes(remote.song.clone().into_iter().chain(remote.up_next.iter().map(|(_, s)| s.clone())).collect());
         self.queue.index = remote.song.is_some().then_some(0);
         self.queue.repeat = match remote.repeat {
             // The phone's three modes, all of them this player has: 0 off, 1
@@ -297,7 +297,7 @@ impl App {
     /// desktop queue set aside with steering when that's what it was filling
     /// from, or over to a phone still taking a playlist from this screen. Never
     /// into the mirror on screen, which would only throw it away next frame.
-    pub(super) fn steer_fill_page(&mut self, id: &str, load: u64, page: &[Track], more: bool) -> SteerPage {
+    pub(super) fn steer_fill_page(&mut self, id: &str, load: u64, page: &[Track], set_ids: &[Option<String>], more: bool) -> SteerPage {
         if self.steer.is_none() {
             return SteerPage::None;
         }
@@ -329,7 +329,8 @@ impl App {
             // the page only joins it, and its fill completes the same as it
             // would have.
             let playing_it = self.queue_source == Some(crate::model::Target::Playlist(id.to_owned()));
-            steer.queue.fill_from(id, load, page.to_vec(), more, playing_it);
+            let entries: Vec<super::queue::Entry> = page.iter().cloned().zip(set_ids.iter().cloned().chain(std::iter::repeat(None))).map(|(t, s)| super::queue::Entry::listed(t, id, s)).collect();
+            steer.queue.fill_from(id, load, entries, more, playing_it);
             to = SteerPage::Saved;
         }
         if let Some(pending) = steer.remote_fill_pending.as_mut()

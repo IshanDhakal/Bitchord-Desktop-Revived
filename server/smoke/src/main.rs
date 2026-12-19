@@ -115,6 +115,18 @@ async fn stats() -> R<Value> {
     Ok(serde_json::from_str(&r[start..=end])?)
 }
 
+/// `/stats` is cached for 20 seconds: poll until a fresh snapshot differs from `prev`.
+async fn stats_changed(prev: &Value) -> R<Value> {
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = stats().await?;
+        if &now != prev {
+            return Ok(now);
+        }
+    }
+    stats().await
+}
+
 macro_rules! step {
     ($name:expr, $body:expr) => {{
         match $body {
@@ -334,6 +346,9 @@ async fn main() -> R {
 
     if base().starts_with("ws://") {
         step!("stats count rooms, joins and live listeners", async {
+            // `/stats` is cached for 20 s and no earlier step asks for it; wait out any
+            // snapshot a previous run left so the baseline includes this run's rooms.
+            tokio::time::sleep(Duration::from_secs(21)).await;
             let before = stats().await?;
             let code = new_code();
             let mut h = connect(&code, true, "Host").await?;
@@ -342,7 +357,7 @@ async fn main() -> R {
             expect(&mut g, "welcome").await?;
             let raw = http_get("/stats").await?;
             check(!raw.contains(&code), "stats must not leak room codes")?;
-            let mid = stats().await?;
+            let mid = stats_changed(&before).await?;
             let d = |s: &Value, k: &str| s["totals"][k].as_i64().unwrap_or(0);
             check(d(&mid, "rooms_created") == d(&before, "rooms_created") + 1, &mid.to_string())?;
             check(d(&mid, "guest_joins") == d(&before, "guest_joins") + 1, &mid.to_string())?;
@@ -352,7 +367,7 @@ async fn main() -> R {
             send(&mut h, json!({ "t": "end" })).await?;
             expect(&mut g, "ended").await?;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            let after = stats().await?;
+            let after = stats_changed(&mid).await?;
             check(d(&after, "rooms_ended") == d(&before, "rooms_ended") + 1, &after.to_string())?;
             check(d(&after, "sessions") == d(&before, "sessions") + 1, &after.to_string())?;
             check(after["live"]["listeners"].as_i64() <= Some(mid["live"]["listeners"].as_i64().unwrap_or(0) - 2), &after.to_string())

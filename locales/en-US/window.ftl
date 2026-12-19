@@ -10,6 +10,8 @@ ui-system = System
 ui-automatic = Automatic
 window-system-titlebar = System's
 window-minimize = Minimize
+# macOS menu bar: the Window menu's Close.
+window-mac-close = Close
 window-maximize = Maximize
 window-restore = Restore
 window-tray-show = Open BitChord
@@ -31,6 +33,7 @@ widget-pin-playlist = Pin playlist
 widget-unpin-playlist = Unpin playlist
 widget-hide-from-sidebar = Hide from sidebar
 widget-show-in-folder = Show in folder
+widget-delete-download = Delete from downloads folder
 palette-pages = Pages
 palette-actions = Actions
 palette-title = Command palette

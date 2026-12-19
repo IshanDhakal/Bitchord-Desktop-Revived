@@ -349,13 +349,14 @@ pub fn linked_text(
     let rtl = crate::bidi::has_rtl(text);
     let mut search_from = 0;
     for (i, l) in links.iter().enumerate() {
-        let Some(id) = &l.id else { continue };
         let name = crate::bidi::visual(&l.name);
         let from = if rtl { 0 } else { search_from };
         let Some(off) = shown[from..].find(name.as_ref()) else { continue };
         let start = from + off;
         let end = start + name.len();
+        // A shorter linked name can also occur inside a preceding unlinked name.
         search_from = end;
+        let Some(id) = &l.id else { continue };
         let c0 = shown[..start].chars().count();
         let c1 = shown[..end].chars().count();
         let x0 = g.pos_from_cursor(egui::text::CCursor::new(c0)).min.x;
@@ -508,8 +509,13 @@ pub fn pill_at(ui: &mut Ui, rect: Rect, salt: &str, label: &str, glyph: Option<c
 
 /// Selectable chip (home moods, library tabs).
 pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
+    chip_at_least(ui, label, selected, 0.0)
+}
+
+/// A chip at least `width` wide, its label in the middle: a row of them sharing a width.
+pub fn chip_at_least(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response {
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(13.5), Color32::PLACEHOLDER);
-    let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x + 28.0, 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2((text.size().x + 28.0).max(width), 34.0), Sense::click());
     let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
@@ -1000,12 +1006,18 @@ pub fn download_veil(ui: &Ui, img: Rect, radius: f32, id: &str) {
     ui.painter().with_clip_rect(Rect::from_min_max(img.min, pos2(img.right(), y))).rect_filled(img, radius, theme::shade(0.62 * on));
 }
 
+/// The album Go to album opens for `t`: its own, or the one `card` (a song card's) names.
+/// Neither, and the menu has no Go to album.
+fn go_to_album(t: &Track, card: Option<&str>) -> Option<String> {
+    t.album.as_ref().and_then(|a| a.id.clone()).or_else(|| card.map(str::to_owned))
+}
+
 /// A card's menu. `pin`: whether the playlist is pinned, where pinning it is offered.
 pub(crate) fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option<bool>, acts: &mut Vec<Action>) {
     match &c.target {
-        Target::Song(t) => song_menu(ui, t, liked, None, acts),
+        Target::Song(t) => song_menu(ui, t, c.album.as_deref(), liked, None, None, acts),
         t => {
-            ui.set_width(226.0);
+            menu_body(ui, 226.0);
             ui.add_space(3.0);
             if menu_action(ui, Some(icon::PLAY), tr!("ui-play")) {
                 acts.push(Action::PlayCollection(t.clone(), false));
@@ -1023,6 +1035,12 @@ pub(crate) fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option
             }
             if menu_action(ui, None, tr!("settings-open")) {
                 acts.push(Action::Open(t.clone()));
+            }
+            if let Target::Album(id) = t
+                && let Some(saved) = super::saved::album(id).filter(|_| !crate::ytm::uploaded(id))
+                && menu_action(ui, Some(icon::LIBRARY), if saved { tr!("ui-remove-library") } else { tr!("ui-save-library") })
+            {
+                acts.push(Action::SaveToLibrary(t.clone(), !saved));
             }
             if matches!(t, Target::Album(_) | Target::Playlist(_)) && menu_action(ui, Some(icon::DOWNLOAD), tr!("settings-download")) {
                 acts.push(Action::DownloadMany(Some(t.clone()), c.title.clone(), None));
@@ -1055,24 +1073,50 @@ fn more_button(ui: &mut Ui, rect: Rect, id: egui::Id, label: &str) -> Response {
     let response = named(ui.interact(rect, id, Sense::click()), label)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response)) {
-        ui.painter().rect_filled(rect, 7.0, theme::glass(0.16));
+        ui.painter().rect_filled(rect, theme::corner(7.0), theme::glass(0.16));
     }
     let color = if response.hovered() { theme::text() } else { theme::text_dim() };
     icon_at(ui, rect.center(), icon::ELLIPSIS_VERTICAL, 18.0, color);
     response
 }
 
+/// A menu's body: `width` wide, or as wide as its widest [`menu_action`] or
+/// [`menu_choice`] needs (a translation can run longer than the English the width was
+/// picked for), so a long label widens the menu instead of running past its edge.
+pub fn menu_body(ui: &mut Ui, width: f32) {
+    // A menu's first frame is egui's invisible sizing pass: there the rows widen the menu
+    // themselves, so it is placed at its full width before it shows. After that, it takes
+    // the widest the rows asked for in the frame before.
+    let widest = if ui.is_sizing_pass() { 0.0 } else { ui.ctx().data(|d| d.get_temp::<(u64, f32)>(widest_id(ui))).map_or(0.0, |(_, w)| w) };
+    ui.set_width(width.max(widest));
+}
+
+/// Where a menu's rows keep the widest of them in a frame, and which frame: under the
+/// menu's own layer, as each popup has one.
+fn widest_id(ui: &Ui) -> egui::Id {
+    ui.layer_id().id.with("menu-widest")
+}
+
 /// A menu row with its own drawing, for the marks that aren't in the Lucide char set
 /// (the player bar's own lyrics/queue glyphs).
 pub fn menu_row(ui: &mut Ui, label: &str, draw: impl FnOnce(&Ui, Pos2, Color32)) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::regular(14.0), theme::text());
+    // The label from the row's left edge to its glyph at the right, with room for both:
+    // what the menu must be wide enough for.
+    let need = text.size().x + 48.0;
+    let (id, pass) = (widest_id(ui), ui.ctx().cumulative_pass_nr());
+    ui.ctx().data_mut(|d| {
+        let widest = d.get_temp_mut_or_default::<(u64, f32)>(id);
+        *widest = (pass, if widest.0 == pass { widest.1.max(need) } else { need });
+    });
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(need), 34.0), Sense::click());
     let response = named(response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() {
-        ui.painter().rect_filled(rect, 7.0, theme::glass(0.12));
+        ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.12));
     }
     let color = if response.hovered() { theme::text() } else { theme::text_dim() };
     draw(ui, pos2(rect.right() - 19.0, rect.center().y), color);
-    ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, label, theme::regular(14.0), theme::text());
+    ui.painter().galley(pos2(rect.left() + 12.0, rect.center().y - text.size().y / 2.0), text, theme::text());
     if response.clicked() { ui.close(); }
     response.clicked()
 }
@@ -1119,20 +1163,49 @@ fn menu_action_star(ui: &mut Ui, liked: bool, label: &str) -> bool {
     })
 }
 
-/// `remove`: the song's row in the open playlist, when it's yours and the song can come out.
-pub fn song_menu(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, acts: &mut Vec<Action>) {
-    ui.set_width(226.0);
+/// Where `Remove from playlist` in a song menu takes the song out from.
+#[derive(Clone)]
+pub enum PlaylistRemove {
+    /// A row on the open playlist's page.
+    PageRow(usize),
+    /// The row a queued song was played from.
+    Queued(std::sync::Arc<super::queue::Row>),
+}
+
+/// `remove`: the song's row in your own playlist, when it's yours and the song can come out.
+/// `album`: a song card's album, from its menu, where the card's own text doesn't name it.
+/// `queued`: where the song is in the queue, for a row of the queue's own.
+pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<&PlaylistRemove>, queued: Option<usize>, acts: &mut Vec<Action>) {
+    menu_body(ui, 226.0);
     ui.add_space(3.0);
     song_actions(ui, t, liked, remove, acts, true);
     ui.separator();
-    if menu_action(ui, Some(icon::LIST_PLUS), tr!("player-play-next")) {
-        acts.push(Action::PlayNext(t.clone()));
+    if menu_action(ui, Some(icon::SKIP_FORWARD), tr!("player-play-next")) {
+        acts.push(match queued {
+            Some(i) => Action::QueueNext(i),
+            None => Action::PlayNext(t.clone()),
+        });
     }
-    if menu_action(ui, Some(icon::LIST_MUSIC), tr!("ui-add-queue")) {
-        acts.push(Action::Enqueue(t.clone()));
+    match queued {
+        // A song in the queue comes out, rather than going in again.
+        Some(i) => {
+            if menu_action(ui, Some(icon::LIST_MINUS), tr!("ui-remove-queue")) {
+                acts.push(Action::QueueRemove(i));
+            }
+        }
+        None => {
+            if menu_action(ui, Some(icon::LIST_MUSIC), tr!("ui-add-queue")) {
+                acts.push(Action::Enqueue(t.clone()));
+            }
+        }
     }
     if menu_action(ui, Some(icon::LIST_MUSIC), "View queue") {
         acts.push(Action::ViewQueue);
+    }
+    if let Some(id) = go_to_album(t, album)
+        && menu_action(ui, Some(icon::DISC_3), tr!("player-go-to-album"))
+    {
+        acts.push(Action::Open(Target::Album(id)));
     }
     // A radio needs a YouTube song to seed from; a local file isn't one.
     if !crate::local::is_local(&t.id)
@@ -1153,7 +1226,7 @@ pub fn song_menu(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, act
 /// `like`: the Like row — off in now playing's ⋯ menu, where the star already sits
 /// under the cover and a rating doesn't belong. The Dislike button is gone: the
 /// app's loop and queue tools are the right way to steer what plays next.
-pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, acts: &mut Vec<Action>, like: bool) {
+pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<&PlaylistRemove>, acts: &mut Vec<Action>, like: bool) {
     // A local song has no YouTube side: its file is the song. Where the file lives, and
     // taking it out of the list, are what's to do with it here; the likes, playlists,
     // links and downloads of the catalog don't apply to it.
@@ -1177,15 +1250,22 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, 
     if menu_action(ui, Some(icon::LIST_PLUS), tr!("ui-add-playlist")) {
         acts.push(Action::AddToPlaylist(vec![t.clone()]));
     }
-    if let Some(i) = remove
+    if let Some(remove) = remove
         && menu_action(ui, Some(icon::LIST_MINUS), tr!("ui-remove-playlist"))
     {
-        acts.push(Action::RemoveFromPlaylist(vec![i]));
+        acts.push(match remove {
+            PlaylistRemove::PageRow(i) => Action::RemoveFromPlaylist(vec![*i]),
+            PlaylistRemove::Queued(row) => Action::RemoveQueuedFromPlaylist(row.clone()),
+        });
     }
     match crate::downloads::file_for(t) {
         Some(path) => {
             if menu_action(ui, Some(icon::FOLDER_OPEN), tr!("widget-show-in-folder")) {
                 crate::downloads::show_file(&path);
+            }
+            // A music video's row finds its song version's file, which is kept under the song's id.
+            if crate::downloads::path(&t.id).is_some() && menu_action(ui, Some(icon::TRASH_2), tr!("widget-delete-download")) {
+                acts.push(Action::DeleteDownload(t.clone()));
             }
         }
         None => {
@@ -1193,6 +1273,13 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, 
                 acts.push(Action::Download(t.clone()));
             }
         }
+    }
+    // Only a song whose own row, signed in, carried YouTube Music's Save to library toggle:
+    // an upload's, an episode's and a signed-out one's don't.
+    if let Some(saved) = crate::ytm::in_library(&t.id)
+        && menu_action(ui, Some(icon::LIBRARY), if saved { tr!("ui-remove-library") } else { tr!("ui-save-library") })
+    {
+        acts.push(Action::SaveToLibrary(Target::Song(t.clone()), !saved));
     }
     if menu_action(ui, Some(icon::LINK), tr!("ui-copy-link")) {
         acts.push(Action::Share(Target::Song(t.clone())));
@@ -1214,7 +1301,7 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, acts: &mut Vec<Action>) {
             let (r, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
             let resp = named(resp, label).on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.hovered() {
-                ui.painter().rect_filled(r, 7.0, theme::glass(0.12));
+                ui.painter().rect_filled(r, theme::menu_row_radius(), theme::glass(0.12));
             }
             let color = if resp.hovered() { theme::text() } else { theme::text_dim() };
             (r, resp, color)
@@ -1404,11 +1491,19 @@ pub struct RowOpts {
     pub pick: bool,
     /// Selecting songs: a checkbox leads the row; `Some(true)` when this one is picked.
     pub selected: Option<bool>,
-    /// The row's index in your own open playlist, so its menu can take it out.
-    pub remove: Option<usize>,
+    /// The row in your own playlist, so its menu can take it out.
+    pub remove: Option<PlaylistRemove>,
+    /// The row's index in the queue: its menu moves it up or takes it out instead of
+    /// queueing it in again.
+    pub queue_remove: Option<usize>,
+    /// On an album page, the song is by the album's own artists: its artist line would
+    /// repeat the header on every row, so it's left out.
+    pub album_artists: bool,
     /// Queue rows: the length makes way for the remove ✕ while the row is hovered
     /// (the drawer and now playing draw it over the length's place).
     pub hide_duration_hover: bool,
+    /// The song playing, in another list than the queue's: a click plays it again from this one, so on hover it shows play, not the bars.
+    pub replays: bool,
 }
 
 /// A song row's height (the queue's drag maths borrows it too).
@@ -1448,6 +1543,8 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     // While selecting, the cover only shows the song (clicks pick) and picked rows are tinted.
     let h = if o.selected.is_some() { 0.0 } else { h };
+    // The playing song, clickable in another list than the queue's, shows play on hover there.
+    let bars = o.current && !(o.replays && h > 0.0);
     if o.selected == Some(true) {
         ui.painter().rect_filled(rect, 8.0, theme::with_alpha(o.accent, 0.14));
     }
@@ -1460,12 +1557,12 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let mut x = rect.left() + 10.0;
     let cy = rect.center().y;
     if let Some(on) = o.selected {
-        checkbox(ui, pos2(x + 9.0, cy), on);
+        checkbox(ui, base.id.with("pick"), pos2(x + 10.0, cy), on, resp.hovered(), resp.is_pointer_button_down_on());
         x += 30.0;
     }
     if let Some(n) = o.number {
         let slot = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 24.0));
-        if o.current {
+        if bars {
             equalizer(ui, slot.shrink(4.0), o.time, o.playing, o.accent);
         } else if h > 0.5 {
             play_triangle(ui, slot.center(), 6.0, theme::text());
@@ -1486,7 +1583,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
                 acts.push(Action::Play(vec![t.clone()], 0));
             }
         }
-        if o.current {
+        if bars {
             ui.painter().rect_filled(img, tr, theme::shade(0.45));
             equalizer(ui, img.shrink(10.0), o.time, o.playing, Color32::WHITE);
         } else if h > 0.0 {
@@ -1502,9 +1599,6 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let rating_w = if show_rating { 28.0 } else { 0.0 };
     let avail = right - dur_w - rating_w - x;
     let wide = avail > 520.0;
-    // Album rows (numbered) are just song name and plays; other rows are
-    // title + artists, then album, then plays when there's room.
-    let album_row = o.number.is_some();
     let (title_w, plays_x, album_x) = match (wide, o.show_album, t.plays) {
         (true, true, Some(_)) => (avail * 0.45, Some(x + avail * 0.82), Some(x + avail * 0.5)),
         (true, true, None) => (avail * 0.55, None, Some(x + avail * 0.6)),
@@ -1513,11 +1607,12 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     };
     let plays = t.plays.map(|n| tr!("status-plays", count = n, shown = crate::i18n::count(n)));
     let title_col = if o.current { o.accent } else { theme::text() };
-    let sub = match (album_row, &plays, plays_x) {
-        (true, Some(p), None) => Some(p.clone()),
-        (true, _, _) => None,
-        (false, Some(p), None) => Some(format!("{} \u{2022} {p}", t.artist_line())),
-        (false, _, _) => Some(t.artist_line()),
+    // The fork's rank rows (Mochy's Most played) keep the numbered-rows look: name only.
+    let artists = if o.album_artists || o.rank { String::new() } else { t.artist_line() };
+    let sub = match (&plays, plays_x) {
+        (Some(p), None) if artists.is_empty() => Some(p.clone()),
+        (Some(p), None) => Some(format!("{artists} \u{2022} {p}")),
+        _ => (!artists.is_empty()).then_some(artists),
     };
     let sub = match (sub, &o.added_by) {
         (Some(s), Some(by)) if !s.is_empty() => Some(format!("{s} \u{2022} Added by {by}")),
@@ -1534,7 +1629,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     title_at(ui, pos2(title_x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_room);
     if let Some(sub) = &sub {
-        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &t.artists, theme::regular(13.0), theme::text_dim(), title_w - mark_w, acts);
+        // Left out, the artists aren't linked either: "M" would find the M of "1M plays".
+        let links = if o.album_artists { &[][..] } else { &t.artists[..] };
+        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, links, theme::regular(13.0), theme::text_dim(), title_w - mark_w, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
         ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), theme::text_dim());
@@ -1588,21 +1685,71 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     let more_rect = Rect::from_center_size(pos2(rect.right() - 20.0, cy), Vec2::splat(30.0));
     let more = more_button(ui, more_rect, base.id.with("more"), "Song options");
-    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), o.queue_remove, acts));
     // Right-click anywhere on the row opens the same menu.
-    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), o.queue_remove, acts));
     resp
 }
 
-/// An 18 px tick box centred on `c`, white like a primary pill when ticked.
-fn checkbox(ui: &Ui, c: Pos2, on: bool) {
-    let r = Rect::from_center_size(c, Vec2::splat(18.0));
-    if on {
-        ui.painter().rect_filled(r, 5.0, theme::text());
-        icon_at(ui, c, icon::CHECK, 13.0, theme::on_text());
-    } else {
-        ui.painter().rect_stroke(r, 5.0, egui::Stroke::new(1.5, theme::text_dim()), egui::StrokeKind::Inside);
+/// The round 20 px tick box centered on `c`: the accent with a tick when on, an outline when
+/// off. `id` keys its animation; `hover` and `press` are its row's or label's.
+fn checkbox(ui: &Ui, id: egui::Id, c: Pos2, on: bool, hover: bool, press: bool) {
+    let ctx = ui.ctx();
+    let t = theme::anim_bool_linear(ctx, id.with("on"), on, 0.3);
+    let h = theme::anim_bool(ctx, id.with("h"), hover, 0.12);
+    let p = theme::anim_bool(ctx, id.with("p"), press, 0.08);
+    let accent = ctx.data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    // The fill comes first and the tick draws in after it; going off, the other way round.
+    let fill = theme::ease_out(t / 0.6);
+    let tick = theme::ease_out((t - 0.3) / 0.7);
+    // Going on, it swells a little past its size; pressed, it gives.
+    let pop = if on { 0.14 * (t * std::f32::consts::PI).sin() } else { 0.0 };
+    let r = 10.0 * (1.0 + pop - 0.1 * p);
+    let painter = ui.painter();
+    if fill < 1.0 {
+        painter.circle_filled(c, r, theme::glass(0.06 * h * (1.0 - fill)));
+        let line = theme::lerp_color(theme::text_dim(), theme::text(), h);
+        painter.circle_stroke(c, r - 0.75, egui::Stroke::new(1.5, theme::with_alpha(line, 1.0 - fill)));
     }
+    if fill > 0.0 {
+        painter.circle_filled(c, r, theme::with_alpha(accent, fill));
+    }
+    if tick > 0.0 {
+        // On a pale accent a white tick would vanish into it.
+        let ink = if theme::luma(accent) > 160.0 { Color32::from_gray(20) } else { Color32::WHITE };
+        let s = r / 10.0;
+        let [a, b, e] = [vec2(-4.0, 0.3), vec2(-1.3, 3.0), vec2(4.0, -3.0)].map(|v| c + v * s);
+        let (l1, l2) = ((b - a).length(), (e - b).length());
+        let d = tick * (l1 + l2);
+        let points = if d <= l1 { vec![a, a + (b - a) * (d / l1)] } else { vec![a, b, b + (e - b) * ((d - l1) / l2)] };
+        let w = 2.2 * s;
+        for end in [points[0], points[points.len() - 1]] {
+            painter.circle_filled(end, w / 2.0, ink);
+        }
+        painter.add(egui::Shape::line(points, egui::Stroke::new(w, ink)));
+    }
+}
+
+/// A [`checkbox`] and its label beside it, all of it one click: Autoplay in Up next. A long
+/// label wraps, the box staying by its first line.
+pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
+    let gap = 10.0;
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout(text.to_owned(), font, Color32::PLACEHOLDER, (ui.available_width() - 20.0 - gap).max(40.0));
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(20.0 + gap + galley.size().x, galley.size().y.max(22.0)), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let value = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), value, text));
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let first = galley.rows.first().map_or(galley.size().y, |r| r.rect().height());
+    let top = rect.top() + ((rect.height() - galley.size().y) / 2.0).max(0.0);
+    checkbox(ui, resp.id, pos2(rect.left() + 10.0, top + first / 2.0), value, resp.hovered(), resp.is_pointer_button_down_on());
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("label"), resp.hovered(), 0.12);
+    ui.painter().galley(pos2(rect.left() + 20.0 + gap, top), galley, theme::lerp_color(theme::text_dim(), theme::text(), h));
+    resp
 }
 
 /// Section header with optional strapline/avatar and ‹ › scroll arrows, which of them have
@@ -1736,10 +1883,13 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
         d.remove::<f32>(target_id);
         d.remove::<f32>(coast_id);
     });
-    let viewport_id = sid.with("viewport");
-    let viewport = ui.ctx().data(|d| d.get_temp::<f32>(viewport_id)).unwrap_or_else(|| ui.available_width());
     let step = item_width + gap;
-    let visible = ((viewport + gap) / step).floor().max(1.0) as usize;
+    let full = ui.available_width();
+    // The nudge keeps a grid sized to fit exactly (Quick picks) from losing a column to rounding.
+    let visible = ((full + gap) / step + 1e-3).floor().max(1.0) as usize;
+    // Only whole cards or columns show: one cut off at the edge looks broken, not like a
+    // hint that there's more (the arrows say that).
+    let viewport = (visible as f32 * step - gap).min(full);
     let starts = shelf_page_starts(count, visible);
     let last_start = *starts.last().unwrap();
     // Give the last page enough trailing room to land exactly on its first item.
@@ -1769,6 +1919,7 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
     use egui::scroll_area::{DragScroll, ScrollSource};
     let mut area = egui::ScrollArea::horizontal()
         .id_salt(sid)
+        .max_width(viewport)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .scroll_source(ScrollSource { drag: DragScroll::Never, ..ScrollSource::default() });
     let size_id = sid.with("size");
@@ -1812,7 +1963,6 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
         add(ui)
     }).inner);
     ui.ctx().data_mut(|d| {
-        d.insert_temp(viewport_id, out.inner_rect.width());
         // Not `inner_rect`'s height: that's all the room left below, over the next shelves.
         d.insert_temp(size_id, vec2(out.inner_rect.width(), out.content_size.y));
     });
@@ -1821,7 +1971,7 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
     let goes = |nudge| shelf_page_target(&starts, step, end, at, nudge);
     let arrows = (goes(-1) < at - 0.5, goes(1) > at + 0.5);
     let was = ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(shelf_arrows_id(id)), arrows));
-    if was != arrows || out.inner_rect.width() != viewport {
+    if was != arrows {
         ui.ctx().request_repaint();
     }
     (out.inner, reached_end)
@@ -2465,6 +2615,94 @@ mod pointer_on_tests {
         // would have moved it to keep it on screen.
         for y in [470.0, 531.0] {
             assert!(card_with_pointer_at(y).1, "at {y}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod go_to_album_tests {
+    use super::go_to_album;
+    use crate::model::{Link, Track};
+
+    #[test]
+    fn a_song_naming_its_album_goes_to_it() {
+        let t = Track { id: "aBhrEv5Z7uc".into(), album: Some(Link { name: "Odyssey".into(), id: Some("MPREb_83fMW9gQPxu".into()) }), ..Default::default() };
+        assert_eq!(go_to_album(&t, None).as_deref(), Some("MPREb_83fMW9gQPxu"));
+    }
+
+    #[test]
+    fn a_song_card_goes_to_the_album_its_menu_names() {
+        let t = Track { id: "ccOWvt_7Xig".into(), ..Default::default() };
+        assert_eq!(go_to_album(&t, Some("MPREb_ZVsoTQ0vbS4")).as_deref(), Some("MPREb_ZVsoTQ0vbS4"));
+    }
+
+    #[test]
+    fn without_an_album_there_is_no_go_to_album() {
+        let t = Track { id: "F9apex1lPEw".into(), video: true, ..Default::default() };
+        assert_eq!(go_to_album(&t, None), None);
+    }
+}
+
+#[cfg(test)]
+mod menu_width_tests {
+    use egui::{CentralPanel, Pos2, RawInput, Rect, vec2};
+
+    /// A 190-wide menu with a row for each of `labels`, opened from a button in the
+    /// window's top right corner. For each frame: whether the menu showed (egui's first
+    /// is an invisible sizing pass), how wide its rows were, and where it was.
+    fn open_menu(labels: &[&str]) -> Vec<(bool, f32, Rect)> {
+        let ctx = egui::Context::default();
+        let mut frames = Vec::new();
+        for i in 0..4 {
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+            let (mut seen, mut popup) = ((false, 0.0), egui::Id::NULL);
+            ctx.run_ui(raw, |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        let button = ui.button("⋮");
+                        popup = egui::Popup::default_response_id(&button);
+                        if i == 0 {
+                            egui::Popup::open_id(ui.ctx(), popup);
+                        }
+                        super::super::glass::popup(egui::Popup::menu(&button), |ui| {
+                            super::menu_body(ui, 190.0);
+                            for label in labels {
+                                super::menu_action(ui, None, label);
+                            }
+                            seen = (!ui.is_sizing_pass(), ui.min_rect().width());
+                        });
+                    });
+                });
+            })
+            .textures_delta
+            .clear();
+            frames.push((seen.0, seen.1, ctx.memory(|m| m.area_rect(popup)).unwrap()));
+        }
+        frames
+    }
+
+    #[test]
+    fn a_menu_grows_to_its_longest_row_from_the_first_frame_it_shows() {
+        let long = "Keep this playlist downloaded on this computer";
+        let frames = open_menu(&["Play next", long]);
+        let ctx = egui::Context::default();
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        let text = ctx.fonts_mut(|f| f.layout_no_wrap(long.into(), crate::theme::regular(14.0), egui::Color32::WHITE)).size().x;
+        assert!(!frames[0].0, "egui sizes a menu first, unseen");
+        // Sized in that pass, so it's placed for its full width when it first shows.
+        assert_eq!(frames[0].2.size(), frames[1].2.size());
+        for &(shown, rows, rect) in &frames[1..] {
+            assert!(shown);
+            assert!(rows >= text + 48.0, "rows {rows} wide for text {text} wide");
+            assert_eq!(rect, frames[1].2, "it never moves");
+            assert!(rect.right() <= 800.0, "it stays in the window: {rect:?}");
+        }
+    }
+
+    #[test]
+    fn a_menu_whose_rows_fit_keeps_its_width() {
+        for (_, rows, _) in open_menu(&["Play next", "Add to queue"]) {
+            assert_eq!(rows, 190.0);
         }
     }
 }
