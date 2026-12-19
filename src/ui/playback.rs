@@ -776,10 +776,13 @@ impl App {
     }
 
     /// Every frame: a jam starting or ending changes it too. Normal in a jam, where
-    /// everyone hears the same song at the same moment.
+    /// everyone hears the same song at the same moment (and no reverb, which is only
+    /// for here: downloads don't get it either).
     pub(super) fn sync_tempo(&self) {
-        self.audio.set_speed(if self.jam.active() || !self.tempo_on { 1.0 } else { self.speed });
+        let normal = self.jam.active() || !self.tempo_on;
+        self.audio.set_speed(if normal { 1.0 } else { self.speed });
         self.audio.set_keep_pitch(self.keep_pitch);
+        self.audio.set_reverb(if normal { 0 } else { self.reverb }, self.reverb_room);
     }
 
     /// Apply the transition settings to the engine: the mode's crossfade length and

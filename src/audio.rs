@@ -21,6 +21,7 @@ pub mod eq;
 pub mod limiter;
 #[cfg(any(windows, test))]
 pub mod pcm;
+pub mod reverb;
 pub mod spectrum;
 pub mod tempo;
 #[cfg(windows)]
@@ -242,6 +243,8 @@ pub struct AudioStatus {
     normalize: AtomicU8,
     /// The limiter's on, for songs normalization turns up.
     limit: Arc<AtomicBool>,
+    /// The reverb, between the equalizer and the limiter.
+    reverb: Arc<reverb::ReverbParams>,
     /// What normalization does to the playing song, in dB (f32 bits); NaN when it does
     /// nothing (off, or YouTube gave no loudness for it).
     norm_db: AtomicU32,
@@ -1136,6 +1139,12 @@ impl AudioHandle {
     /// Whether the speed leaves the pitch alone, or takes it along like a record.
     pub fn set_keep_pitch(&self, on: bool) {
         self.status.speed.set_keep_pitch(on);
+    }
+
+    /// The reverb's amount, 0 (off) to 100, and its room. Takes effect at once, gliding
+    /// there.
+    pub fn set_reverb(&self, amount: u8, room: reverb::RoomSize) {
+        self.status.reverb.set(amount, room);
     }
 
     /// Automix's handoff shape for the crossfade (see `Ramp::MixIn`).
@@ -2957,11 +2966,16 @@ struct Bridge {
     inner: Option<MixerSource>,
     slot: Arc<std::sync::Mutex<Option<MixerSource>>>,
     channels: u16,
-    /// Samples handed out, to give the mixer back on a frame boundary (else the next
-    /// device would get the channels swapped).
-    n: u64,
+    /// A frame is taken from the mixer whole, so the reverb can mix its sides, and the
+    /// mixer's always given back on a frame boundary (else the next device would get the
+    /// channels swapped). `at` is the next sample of it to hand out.
+    frame: Vec<f32>,
+    at: usize,
     /// The equalizer, shaping every sample on its way to the device.
     eq: eq::Eq,
+    /// The reverb, after the equalizer: the last song's tail rings on into the next, or
+    /// past a seek.
+    reverb: reverb::Reverb,
     /// Last, after the volume, so it only acts on what would really clip.
     limiter: limiter::Limiter,
     /// Bypasses EQ and limiter when Exclusive/ASIO bit-perfect mode is active.
@@ -2977,29 +2991,41 @@ impl Bridge {
         let channels = rodio::Source::channels(&source).get();
         let rate = rodio::Source::sample_rate(&source).get();
         let eq = eq::Eq::new(status.eq.clone(), rate, channels);
+        let reverb = reverb::Reverb::new(status.reverb.clone(), rate);
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
         let mut tap = status.spectrum.attach();
         tap.format(rate, channels);
-        Self { inner: Some(source), slot, channels, n: 0, eq, limiter, bit_perfect: status.active_bit_perfect.clone(), tap }
+        Self { inner: Some(source), slot, channels, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, limiter, bit_perfect: status.active_bit_perfect.clone(), tap }
     }
 }
 
 impl Iterator for Bridge {
     type Item = rodio::Sample;
     fn next(&mut self) -> Option<Self::Item> {
-        let channel = (self.n % self.channels.max(1) as u64) as usize;
-        self.n += 1;
-        let s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
-        let out = if self.bit_perfect.load(Ordering::Relaxed) {
-            s
-        } else {
-            self.limiter.process(self.eq.process(s, channel), channel)
-        };
-        // Unheard, the tap costs one atomic load a frame; heard, it is what the visualizer
-        // draws, mixed and at the listener's own volume.
+        let channel = self.at;
+        self.at = (self.at + 1) % self.frame.len().max(1);
         if channel == 0 {
+            for s in self.frame.iter_mut() {
+                *s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
+            }
+            if !self.bit_perfect.load(Ordering::Relaxed) {
+                for (c, s) in self.frame.iter_mut().enumerate() {
+                    *s = self.eq.process(*s, c);
+                }
+                // The room adds to the music's peaks.
+                if self.reverb.process(&mut self.frame) {
+                    self.limiter.boost();
+                }
+            }
+            // Unheard, the tap costs one atomic load a frame; heard, it is what the visualizer
+            // draws, mixed and at the listener's own volume.
             self.tap.begin();
         }
+        let out = if self.bit_perfect.load(Ordering::Relaxed) {
+            self.frame.get(channel).copied().unwrap_or(0.0)
+        } else {
+            self.limiter.process(self.frame.get(channel).copied().unwrap_or(0.0), channel)
+        };
         self.tap.push(channel as u16, out);
         Some(out)
     }
@@ -3022,11 +3048,8 @@ impl rodio::Source for Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        if let Some(mut source) = self.inner.take() {
-            while !self.n.is_multiple_of(self.channels.max(1) as u64) {
-                source.next();
-                self.n += 1;
-            }
+        // Frames are pulled whole, so the mixer is already on a frame boundary.
+        if let Some(source) = self.inner.take() {
             *self.slot.lock().unwrap() = Some(source);
         }
     }

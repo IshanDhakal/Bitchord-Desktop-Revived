@@ -3095,6 +3095,24 @@ fn settings_tempo(app: &mut App, ui: &mut Ui) {
                 setting_row(ui, tr!("settings-keep-pitch"), Some("Faster or slower without sounding higher or lower. Off, the pitch changes with the speed, like a record."), |ui| {
                     toggle(ui, &mut app.keep_pitch, tr!("settings-keep-pitch"));
                 });
+                divider(ui);
+                setting_row(ui, tr!("settings-reverb"), Some(tr!("settings-reverb-desc")), |ui| {
+                    let mut v = app.reverb as f32;
+                    step_slider(ui, &mut v, (0.0, 100.0, 5.0), Some(0.0), reverb_amount, tr!("settings-reverb"));
+                    app.reverb = v.round() as u8;
+                });
+                divider(ui);
+                setting_row(ui, tr!("settings-reverb-room-size"), None, |ui| {
+                    let rooms = crate::audio::reverb::RoomSize::ALL;
+                    let gap = 6.0;
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let each = (ui.available_width() - gap * (rooms.len() - 1) as f32) / rooms.len() as f32;
+                    for room in rooms {
+                        if widgets::chip_at_least(ui, room.label(), room == app.reverb_room, each).clicked() {
+                            app.reverb_room = room;
+                        }
+                    }
+                });
             });
         });
     });
@@ -3137,6 +3155,11 @@ pub(super) fn tempo_in_jam() -> &'static str {
 /// A speed as it's shown: 1×, 1.5×, 1.25×.
 pub(super) fn times(v: f32) -> String {
     format!("{}×", (v * 100.0).round() / 100.0)
+}
+
+/// A reverb amount as it's shown: Off, 40%.
+pub(super) fn reverb_amount(n: u8) -> String {
+    if n == 0 { tr!("ui-off").to_owned() } else { format!("{n}%") }
 }
 
 /// Settings › Playback › Equalizer: ten bands, presets, and the curve they make drawn

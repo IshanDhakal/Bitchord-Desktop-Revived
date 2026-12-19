@@ -948,6 +948,10 @@ pub struct App {
     speed: f32,
     /// Speed changes the tempo only, not the pitch (saved; on unless switched off).
     keep_pitch: bool,
+    /// The reverb, 0 (off) to 100: not saved either, so it's never left on unnoticed
+    /// for every song. Its room is saved, as a taste.
+    reverb: u8,
+    reverb_room: crate::audio::reverb::RoomSize,
     /// The next song starts because this one is ending: crossfade into it.
     handoff: Option<crate::audio::Blend>,
     /// The handoff just begun, for the play that starts the next song to pick up.
@@ -1625,6 +1629,8 @@ impl App {
             tempo_on: get("tempo").is_some_and(|v| v == "1"),
             speed: 1.0,
             keep_pitch: get("keep_pitch").is_none_or(|v| v == "1"),
+            reverb: 0,
+            reverb_room: get("reverb_room").map(|v| crate::audio::reverb::RoomSize::from_key(&v)).unwrap_or_default(),
             segments: None,
             segment_skipped: f64::NEG_INFINITY,
             bg_time: 0.0,
@@ -3216,6 +3222,7 @@ impl eframe::App for App {
         storage.set_string("eq_no_clip", b(self.eq_no_clip));
         storage.set_string("tempo", b(self.tempo_on));
         storage.set_string("keep_pitch", b(self.keep_pitch));
+        storage.set_string("reverb_room", self.reverb_room.key().to_owned());
         storage.set_string("show_roman", b(self.show_roman));
         storage.set_string("show_trans", b(self.show_trans));
         storage.set_string("lyrics_full_rate", b(self.lyrics_full_rate));

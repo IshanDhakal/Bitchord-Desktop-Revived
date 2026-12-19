@@ -20,6 +20,9 @@ const RELEASE_MS: f32 = 100.0;
 pub struct Limiter {
     /// Off, it passes everything through, the same lookahead behind.
     on: Arc<AtomicBool>,
+    /// On as well before this frame: the stage before it turns peaks up (reverb), and
+    /// what it turned up is still in the lookahead after it stops.
+    boost_until: u64,
     channels: usize,
     /// The last `lookahead` frames, interleaved; the oldest is the next out.
     delay: Vec<f32>,
@@ -45,6 +48,7 @@ impl Limiter {
         let release = 1.0 - (-1000.0 / (RELEASE_MS * sample_rate.max(1) as f32)).exp();
         Self {
             on,
+            boost_until: 0,
             channels,
             delay: vec![0.0; lookahead as usize * channels],
             at: 0,
@@ -56,6 +60,11 @@ impl Limiter {
             attack,
             release,
         }
+    }
+
+    /// On as well for the frame about to come in, and until it's out.
+    pub fn boost(&mut self) {
+        self.boost_until = self.frame + self.lookahead + 1;
     }
 
     /// One sample in (channel `channel` of the frame), the one from `LOOKAHEAD_MS`
@@ -81,7 +90,7 @@ impl Limiter {
         }
         self.frame += 1;
         let loudest = self.peaks.front().map_or(0.0, |&(_, p)| p);
-        let want = if self.on.load(Ordering::Relaxed) && loudest > CEILING { CEILING / loudest } else { 1.0 };
+        let want = if (self.frame < self.boost_until || self.on.load(Ordering::Relaxed)) && loudest > CEILING { CEILING / loudest } else { 1.0 };
         let k = if want < self.gain { self.attack } else { self.release };
         self.gain += (want - self.gain) * k;
     }

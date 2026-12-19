@@ -1735,13 +1735,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
 }
 
 /// The player bar's speed button: the speed it's at, lit (with the dot under it) when
-/// it isn't 1×. Clicking opens a small card with its slider.
+/// the speed or the reverb isn't normal. Clicking opens a small card with its sliders.
 fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color32, dot_floor: f32) {
     let ctx = ui.ctx().clone();
     let jam = app.jam.active();
     let bp = app.bit_perfect_active();
     let bypassed = jam || bp;
-    let changed = !bypassed && (app.speed - 1.0).abs() > 0.001;
+    let changed = !bypassed && ((app.speed - 1.0).abs() > 0.001 || app.reverb > 0);
     let r = resp.rect;
     let h = theme::anim_bool(&ctx, resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
@@ -1782,18 +1782,48 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
                 ui.add_space(pad - 8.0);
                 super::pages::slider_track(ui, &mut app.speed, (MIN_SPEED, MAX_SPEED, 0.05), Some(1.0), ui.available_width() - pad + 8.0, tr!("settings-speed"));
             });
+            ui.add_space(7.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.label(egui::RichText::new(tr!("settings-reverb")).font(theme::semibold(13.5)).color(theme::text()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(pad);
+                    ui.label(egui::RichText::new(super::pages::reverb_amount(app.reverb)).font(theme::regular(13.0)).color(theme::text_dim()));
+                });
+            });
+            let mut reverb = app.reverb as f32;
+            ui.horizontal(|ui| {
+                ui.add_space(pad - 8.0);
+                super::pages::slider_track(ui, &mut reverb, (0.0, 100.0, 5.0), Some(0.0), ui.available_width() - pad + 8.0, tr!("settings-reverb"));
+            });
+            app.reverb = reverb.round() as u8;
+            // The room sizes share the sliders' width.
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                let rooms = crate::audio::reverb::RoomSize::ALL;
+                let gap = 6.0;
+                ui.spacing_mut().item_spacing.x = gap;
+                let each = (ui.available_width() - pad - gap * (rooms.len() - 1) as f32) / rooms.len() as f32;
+                for room in rooms {
+                    if widgets::chip_at_least(ui, room.label(), room == app.reverb_room, each).clicked() {
+                        app.reverb_room = room;
+                    }
+                }
+            });
+            ui.add_space(4.0);
             // Always there, so the card keeps its size while the slider moves.
             ui.add_space(5.0);
             let (d, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
             ui.painter().rect_filled(d.shrink2(vec2(8.0, 0.0)), 0.0, theme::glass(0.08));
             ui.add_space(5.0);
-            let normal = (app.speed - 1.0).abs() < 0.001;
+            let normal = (app.speed - 1.0).abs() < 0.001 && app.reverb == 0;
             ui.add_enabled_ui(!normal, |ui| {
                 if normal {
                     ui.multiply_opacity(0.4);
                 }
                 if widgets::menu_action(ui, Some(icon::HISTORY), tr!("ui-back-normal")) {
                     app.speed = 1.0;
+                    app.reverb = 0;
                 }
             });
         });
