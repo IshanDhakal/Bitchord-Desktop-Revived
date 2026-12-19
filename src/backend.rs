@@ -57,6 +57,8 @@ pub enum Req {
     /// A Moods & genres category, by its browse params.
     Mood(String),
     Search(String),
+    /// A search sent signed out even when signed in (the Spotify import's Search buttons).
+    SearchSignedOut(String),
     /// A search of only your library or only your uploads.
     SearchIn { query: String, scope: ytm::Scope },
     /// The next page of a filtered search, by the token of the section it belongs to.
@@ -200,7 +202,7 @@ impl Req {
             Req::ArtistVideos(_) => "Finding live shows and videos",
             Req::Explore(_) => "Loading new",
             Req::Mood(_) => "Loading the category",
-            Req::Search(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => tr!("settings-search"),
+            Req::Search(_) | Req::SearchSignedOut(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => tr!("settings-search"),
             Req::Suggest { .. } => "Suggest",
             Req::ForgetSearch(_) => "Removing the search",
             Req::Album { .. } => "Loading album",
@@ -1485,6 +1487,7 @@ impl Backend {
                 Req::Explore(preferred_artists) => self.explore(&preferred_artists, me).await?,
                 Req::Mood(params) => Resp::Mood(ytm::mood(api, &params, me).await?),
                 Req::Search(query) => self.search(query, me).await?,
+                Req::SearchSignedOut(query) => self.search(query, false).await?,
                 Req::SearchIn { query, scope } => Resp::SearchIn(Self::search_in(ytm::search_in(api, &query, scope).await?, query, scope)),
                 Req::SearchMore { query, scope, section, token } => {
                     let page = ytm::search_more(api, &token, me).await?;

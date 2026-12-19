@@ -1967,6 +1967,7 @@ impl App {
         // Choosing a transfer match lasts while searching; any other page ends it.
         if !matches!(self.page, Page::Search(_)) {
             self.xfer.picking = None;
+            self.xfer.signed_out_query = None;
         }
         if let Some(id) = self.page_list().map(str::to_owned) {
             self.lists.move_to_front(&id);
@@ -1981,7 +1982,7 @@ impl App {
             Page::Mood(p) if self.mood.as_ref().is_none_or(|m| &m.params != p) => Some(Req::Mood(p.clone())),
             // The empty search is the page's landing state: nothing to ask for.
             Page::Search(q) if !q.trim().is_empty() && self.search.as_ref().is_none_or(|s| &s.query != q || s.scope != self.search_scope) => match self.search_scope {
-                crate::ytm::Scope::Everywhere => Some(Req::Search(q.clone())),
+                crate::ytm::Scope::Everywhere => Some(self.search_req(q)),
                 scope => Some(Req::SearchIn { query: q.clone(), scope }),
             },
             Page::Album(id) | Page::Playlist(id) => {
@@ -2054,6 +2055,11 @@ impl App {
     fn next_load(&mut self) -> u64 {
         self.loads += 1;
         self.loads
+    }
+
+    /// The request for a search of everything: the Spotify import's own query goes signed out.
+    fn search_req(&self, q: &str) -> Req {
+        if self.xfer.signed_out_query.as_deref() == Some(q) { Req::SearchSignedOut(q.to_owned()) } else { Req::Search(q.to_owned()) }
     }
 
     /// Ask for Home (`params`: a mood's): Home waits for this one now.
