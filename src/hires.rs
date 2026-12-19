@@ -1080,9 +1080,10 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
                             break;
                         }
                         attempt_deadline = (now + wait + if background_dolby { Duration::from_secs(90) } else { STREAM_TIMEOUT }).min(max_deadline);
-                        if background_dolby {
-                            row_deadline = row_deadline.max(attempt_deadline);
-                        }
+                        // The extension must reach the rows after this one too:
+                        // without it, the next row starts from a deadline these
+                        // waits already spent and is never tried.
+                        row_deadline = row_deadline.max(attempt_deadline);
                         let _ = found.send(FindEvent::Preparing(attempt_deadline));
                         log::info!(
                             "hi-res {}: candidate {} still preparing; retrying in {}ms ({}/{})",
@@ -2261,6 +2262,56 @@ mod tests {
             assert_eq!(second.info.rung(), 2);
             assert!(answers.try_recv().is_err());
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stereo_retry_extension_reaches_the_next_row() {
+        // Row "slow" answers in_progress once with a wait longer than the whole
+        // lookup's deadline, then a plain 404: only the deadline extension the
+        // retry earns can leave the "cd" row any window to answer with its FLAC.
+        let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cd_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (s_hits, c_hits) = (slow_hits.clone(), cd_hits.clone());
+        let (base, server) = serve(move |path, _| {
+            let s_hits = s_hits.clone();
+            let c_hits = c_hits.clone();
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                    "/stream/slow" => {
+                        if s_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (503, r#"{"reason":"in_progress","retryAfterMs":150,"pickId":"slow"}"#.to_owned())
+                        } else {
+                            (404, r#"{"error":"gone"}"#.to_owned())
+                        }
+                    }
+                    "/stream/cd" => {
+                        c_hits.fetch_add(1, Ordering::SeqCst);
+                        (200, r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#.to_owned())
+                    }
+                    _ => panic!("unexpected addon request: {path}"),
+                }
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let rows = ["slow", "cd"].map(|id| candidate(&serde_json::json!({"id":id,"title":"Test Song"})).unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        open_first(&http, &client, &rows, false, Lookup::Upgrade { fresh: true }, deadline, &send).await;
+        let stream = loop {
+            match answers.try_recv() {
+                Ok(FindEvent::Ready(stream)) => break *stream,
+                // The retry's extension is announced before the FLAC arrives.
+                Ok(FindEvent::Preparing(_)) => continue,
+                Err(_) => panic!("the cd row's FLAC should be reached"),
+            }
+        };
+        assert_eq!(stream.url, "https://example.invalid/cd.flac");
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(cd_hits.load(Ordering::SeqCst), 1);
+        assert!(answers.try_recv().is_err());
         server.abort();
     }
 
