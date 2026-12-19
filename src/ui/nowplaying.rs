@@ -1151,6 +1151,8 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     }
     // Stats for nerds, on the foot of the sleeve: what the decoder is being fed.
     nerd_stats(app, ui, art, round);
+    // The wheel over the cover sets the volume.
+    app.volume_wheel.cover(ui, art, round);
     // Title and artists: 17 semibold over 15 secondary, left-aligned to the art.
     let w = side;
     let x0 = art.left();

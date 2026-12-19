@@ -55,6 +55,7 @@ mod recognize;
 mod undo;
 mod vector;
 mod visualizer;
+mod volume_wheel;
 mod wheel;
 mod widgets;
 
@@ -790,6 +791,8 @@ pub struct App {
     seek_drag: Option<f32>,
     /// The mouse wheel over a seek bar: where it's seeking to until it rests.
     seek_wheel: seek_wheel::SeekWheel,
+    /// The mouse wheel over a cover, which sets the volume.
+    volume_wheel: volume_wheel::VolumeWheel,
 
     // visuals
     art_key: Option<String>,
@@ -1556,6 +1559,7 @@ impl App {
             radio_retry_at: None,
             seek_drag: None,
             seek_wheel: seek_wheel::SeekWheel::default(),
+            volume_wheel: volume_wheel::VolumeWheel::default(),
             art_key: None,
             art_uncovered: false,
             track_art: None,
@@ -3059,7 +3063,10 @@ impl eframe::App for App {
             }
         }
         let viewport_h = raw.screen_rect.map_or(800.0, |r| r.height());
-        // Ahead of smooth scrolling: the wheel over a seek bar seeks rather than scrolls.
+        // Ahead of smooth scrolling: the wheel over a cover sets the volume, and over a seek
+        // bar seeks, rather than scrolls.
+        let bars = std::mem::take(&mut self.seek_wheel.drawn);
+        self.volume_by_wheel(ctx, &mut raw.events, raw.time.unwrap_or(0.0), &bars);
         self.seek_by_wheel(ctx, &mut raw.events, raw.time.unwrap_or(0.0));
         if self.wheel.filter(&mut raw.events, raw.time.unwrap_or(0.0), raw.predicted_dt, viewport_h) {
             ctx.request_repaint();
