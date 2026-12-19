@@ -1830,7 +1830,7 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
     // A small card over the button: the speed, its slider under it.
     glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         use crate::audio::tempo::{MAX_SPEED, MIN_SPEED};
-        ui.set_width(248.0);
+        widgets::menu_body(ui, 248.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(6.0);
         let pad = 10.0;

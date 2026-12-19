@@ -407,7 +407,7 @@ fn sort_pill_list(ui: &mut Ui, sorts: &mut super::sorts::ListSorts, page: &Page,
     };
     let resp = pill(ui, &label, None, false);
     glass::popup(egui::Popup::menu(&resp), |ui| {
-        ui.set_width(190.0);
+        widgets::menu_body(ui, 190.0);
         ui.add_space(3.0);
         for (s, name) in options {
             if widgets::menu_choice(ui, name, s == now) {
@@ -433,7 +433,7 @@ fn saved_sort_pill(ui: &mut Ui, sorts: &mut super::sorts::ListSorts, id: &str, s
     };
     let resp = ui.add_enabled_ui(!busy, |ui| pill(ui, &label, None, false)).inner;
     glass::popup(egui::Popup::menu(&resp), |ui| {
-        ui.set_width(190.0);
+        widgets::menu_body(ui, 190.0);
         ui.add_space(3.0);
         for s in saved {
             if widgets::menu_choice(ui, &s.name, s.on) && !s.on {
@@ -1344,7 +1344,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 }
                 let more = circle_action(ui, CircleGlyph::More, tr!("player-more"), false);
                 glass::popup(egui::Popup::menu(&more), |ui| {
-                    ui.set_width(226.0);
+                    widgets::menu_body(ui, 226.0);
                     ui.add_space(3.0);
                     if let Some(first) = tracks.first()
                         && widgets::menu_action(ui, Some(icon::RADIO), tr!("player-start-radio"))

@@ -1759,7 +1759,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
     glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         // Kept short: the song's first rows as icons, the lyrics settings under a
         // header, so it fits the window.
-        ui.set_width(256.0);
+        widgets::menu_body(ui, 256.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(4.0);
         // No Like here: the star under the cover does the liking, and this menu keeps
@@ -1877,7 +1877,7 @@ fn sleep_row(app: &mut App, ui: &mut Ui) {
     };
     let mut pick = None;
     submenu_row(ui, tr!("player-sleep-timer"), &left, None, true, |ui| {
-        ui.set_width(200.0);
+        widgets::menu_body(ui, 200.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(4.0);
         if widgets::menu_choice(ui, tr!("player-sleep-off"), app.sleep.is_none()) {

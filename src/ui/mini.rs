@@ -2458,7 +2458,7 @@ fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, shown
     let mut pick = None;
     // Centered under the ⋮, the one place the whole menu fits inside the card.
     glass::popup(egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
-        ui.set_width(MENU_W);
+        widgets::menu_body(ui, MENU_W);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(4.0);
         if let Some((song, query)) = app.mini.picking.take() {

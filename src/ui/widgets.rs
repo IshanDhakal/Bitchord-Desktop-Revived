@@ -1017,7 +1017,7 @@ pub(crate) fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option
     match &c.target {
         Target::Song(t) => song_menu(ui, t, c.album.as_deref(), liked, None, None, acts),
         t => {
-            ui.set_width(226.0);
+            menu_body(ui, 226.0);
             ui.add_space(3.0);
             if menu_action(ui, Some(icon::PLAY), tr!("ui-play")) {
                 acts.push(Action::PlayCollection(t.clone(), false));
@@ -1080,17 +1080,43 @@ fn more_button(ui: &mut Ui, rect: Rect, id: egui::Id, label: &str) -> Response {
     response
 }
 
+/// A menu's body: `width` wide, or as wide as its widest [`menu_action`] or
+/// [`menu_choice`] needs (a translation can run longer than the English the width was
+/// picked for), so a long label widens the menu instead of running past its edge.
+pub fn menu_body(ui: &mut Ui, width: f32) {
+    // A menu's first frame is egui's invisible sizing pass: there the rows widen the menu
+    // themselves, so it is placed at its full width before it shows. After that, it takes
+    // the widest the rows asked for in the frame before.
+    let widest = if ui.is_sizing_pass() { 0.0 } else { ui.ctx().data(|d| d.get_temp::<(u64, f32)>(widest_id(ui))).map_or(0.0, |(_, w)| w) };
+    ui.set_width(width.max(widest));
+}
+
+/// Where a menu's rows keep the widest of them in a frame, and which frame: under the
+/// menu's own layer, as each popup has one.
+fn widest_id(ui: &Ui) -> egui::Id {
+    ui.layer_id().id.with("menu-widest")
+}
+
 /// A menu row with its own drawing, for the marks that aren't in the Lucide char set
 /// (the player bar's own lyrics/queue glyphs).
 pub fn menu_row(ui: &mut Ui, label: &str, draw: impl FnOnce(&Ui, Pos2, Color32)) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::regular(14.0), theme::text());
+    // The label from the row's left edge to its glyph at the right, with room for both:
+    // what the menu must be wide enough for.
+    let need = text.size().x + 48.0;
+    let (id, pass) = (widest_id(ui), ui.ctx().cumulative_pass_nr());
+    ui.ctx().data_mut(|d| {
+        let widest = d.get_temp_mut_or_default::<(u64, f32)>(id);
+        *widest = (pass, if widest.0 == pass { widest.1.max(need) } else { need });
+    });
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(need), 34.0), Sense::click());
     let response = named(response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() {
         ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.12));
     }
     let color = if response.hovered() { theme::text() } else { theme::text_dim() };
     draw(ui, pos2(rect.right() - 19.0, rect.center().y), color);
-    ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, label, theme::regular(14.0), theme::text());
+    ui.painter().galley(pos2(rect.left() + 12.0, rect.center().y - text.size().y / 2.0), text, theme::text());
     if response.clicked() { ui.close(); }
     response.clicked()
 }
@@ -1150,7 +1176,7 @@ pub enum PlaylistRemove {
 /// `album`: a song card's album, from its menu, where the card's own text doesn't name it.
 /// `queued`: where the song is in the queue, for a row of the queue's own.
 pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<&PlaylistRemove>, queued: Option<usize>, acts: &mut Vec<Action>) {
-    ui.set_width(226.0);
+    menu_body(ui, 226.0);
     ui.add_space(3.0);
     song_actions(ui, t, liked, remove, acts, true);
     ui.separator();
@@ -2610,5 +2636,69 @@ mod go_to_album_tests {
     fn without_an_album_there_is_no_go_to_album() {
         let t = Track { id: "F9apex1lPEw".into(), video: true, ..Default::default() };
         assert_eq!(go_to_album(&t, None), None);
+    }
+}
+
+#[cfg(test)]
+mod menu_width_tests {
+    use egui::{CentralPanel, Pos2, RawInput, Rect, vec2};
+
+    /// A 190-wide menu with a row for each of `labels`, opened from a button in the
+    /// window's top right corner. For each frame: whether the menu showed (egui's first
+    /// is an invisible sizing pass), how wide its rows were, and where it was.
+    fn open_menu(labels: &[&str]) -> Vec<(bool, f32, Rect)> {
+        let ctx = egui::Context::default();
+        let mut frames = Vec::new();
+        for i in 0..4 {
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+            let (mut seen, mut popup) = ((false, 0.0), egui::Id::NULL);
+            ctx.run_ui(raw, |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        let button = ui.button("⋮");
+                        popup = egui::Popup::default_response_id(&button);
+                        if i == 0 {
+                            egui::Popup::open_id(ui.ctx(), popup);
+                        }
+                        super::super::glass::popup(egui::Popup::menu(&button), |ui| {
+                            super::menu_body(ui, 190.0);
+                            for label in labels {
+                                super::menu_action(ui, None, label);
+                            }
+                            seen = (!ui.is_sizing_pass(), ui.min_rect().width());
+                        });
+                    });
+                });
+            })
+            .textures_delta
+            .clear();
+            frames.push((seen.0, seen.1, ctx.memory(|m| m.area_rect(popup)).unwrap()));
+        }
+        frames
+    }
+
+    #[test]
+    fn a_menu_grows_to_its_longest_row_from_the_first_frame_it_shows() {
+        let long = "Keep this playlist downloaded on this computer";
+        let frames = open_menu(&["Play next", long]);
+        let ctx = egui::Context::default();
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        let text = ctx.fonts_mut(|f| f.layout_no_wrap(long.into(), crate::theme::regular(14.0), egui::Color32::WHITE)).size().x;
+        assert!(!frames[0].0, "egui sizes a menu first, unseen");
+        // Sized in that pass, so it's placed for its full width when it first shows.
+        assert_eq!(frames[0].2.size(), frames[1].2.size());
+        for &(shown, rows, rect) in &frames[1..] {
+            assert!(shown);
+            assert!(rows >= text + 48.0, "rows {rows} wide for text {text} wide");
+            assert_eq!(rect, frames[1].2, "it never moves");
+            assert!(rect.right() <= 800.0, "it stays in the window: {rect:?}");
+        }
+    }
+
+    #[test]
+    fn a_menu_whose_rows_fit_keeps_its_width() {
+        for (_, rows, _) in open_menu(&["Play next", "Add to queue"]) {
+            assert_eq!(rows, 190.0);
+        }
     }
 }
