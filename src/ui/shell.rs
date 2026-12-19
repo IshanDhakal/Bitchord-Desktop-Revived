@@ -1719,7 +1719,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         if r.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+                set_volume(app, (vol + scroll * super::volume_wheel::PER_PX).clamp(0.0, 1.0));
             }
         }
         if r.clicked() {
@@ -1999,7 +1999,7 @@ pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str
         if vresp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+                set_volume(app, (vol + scroll * super::volume_wheel::PER_PX).clamp(0.0, 1.0));
             }
         }
     }
