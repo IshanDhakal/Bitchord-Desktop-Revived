@@ -349,13 +349,14 @@ pub fn linked_text(
     let rtl = crate::bidi::has_rtl(text);
     let mut search_from = 0;
     for (i, l) in links.iter().enumerate() {
-        let Some(id) = &l.id else { continue };
         let name = crate::bidi::visual(&l.name);
         let from = if rtl { 0 } else { search_from };
         let Some(off) = shown[from..].find(name.as_ref()) else { continue };
         let start = from + off;
         let end = start + name.len();
+        // A shorter linked name can also occur inside a preceding unlinked name.
         search_from = end;
+        let Some(id) = &l.id else { continue };
         let c0 = shown[..start].chars().count();
         let c1 = shown[..end].chars().count();
         let x0 = g.pos_from_cursor(egui::text::CCursor::new(c0)).min.x;
@@ -1456,6 +1457,9 @@ pub struct RowOpts {
     /// The row's index in the queue: its menu moves it up or takes it out instead of
     /// queueing it in again.
     pub queue_remove: Option<usize>,
+    /// On an album page, the song is by the album's own artists: its artist line would
+    /// repeat the header on every row, so it's left out.
+    pub album_artists: bool,
     /// Queue rows: the length makes way for the remove ✕ while the row is hovered
     /// (the drawer and now playing draw it over the length's place).
     pub hide_duration_hover: bool,
@@ -1552,9 +1556,6 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let rating_w = if show_rating { 28.0 } else { 0.0 };
     let avail = right - dur_w - rating_w - x;
     let wide = avail > 520.0;
-    // Album rows (numbered) are just song name and plays; other rows are
-    // title + artists, then album, then plays when there's room.
-    let album_row = o.number.is_some();
     let (title_w, plays_x, album_x) = match (wide, o.show_album, t.plays) {
         (true, true, Some(_)) => (avail * 0.45, Some(x + avail * 0.82), Some(x + avail * 0.5)),
         (true, true, None) => (avail * 0.55, None, Some(x + avail * 0.6)),
@@ -1563,11 +1564,12 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     };
     let plays = t.plays.map(|n| tr!("status-plays", count = n, shown = crate::i18n::count(n)));
     let title_col = if o.current { o.accent } else { theme::text() };
-    let sub = match (album_row, &plays, plays_x) {
-        (true, Some(p), None) => Some(p.clone()),
-        (true, _, _) => None,
-        (false, Some(p), None) => Some(format!("{} \u{2022} {p}", t.artist_line())),
-        (false, _, _) => Some(t.artist_line()),
+    // The fork's rank rows (Mochy's Most played) keep the numbered-rows look: name only.
+    let artists = if o.album_artists || o.rank { String::new() } else { t.artist_line() };
+    let sub = match (&plays, plays_x) {
+        (Some(p), None) if artists.is_empty() => Some(p.clone()),
+        (Some(p), None) => Some(format!("{artists} \u{2022} {p}")),
+        _ => (!artists.is_empty()).then_some(artists),
     };
     let sub = match (sub, &o.added_by) {
         (Some(s), Some(by)) if !s.is_empty() => Some(format!("{s} \u{2022} Added by {by}")),
@@ -1584,7 +1586,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     title_at(ui, pos2(title_x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_room);
     if let Some(sub) = &sub {
-        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &t.artists, theme::regular(13.0), theme::text_dim(), title_w - mark_w, acts);
+        // Left out, the artists aren't linked either: "M" would find the M of "1M plays".
+        let links = if o.album_artists { &[][..] } else { &t.artists[..] };
+        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, links, theme::regular(13.0), theme::text_dim(), title_w - mark_w, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
         ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), theme::text_dim());

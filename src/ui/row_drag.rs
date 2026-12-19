@@ -371,6 +371,7 @@ mod tests {
                             remove: None,
                             queue_remove: None,
                             hide_duration_hover: false,
+                            album_artists: false,
                         };
                         if track_row(ui, &songs[i], &o, &mut acts).clicked() {
                             clicked.push(i);
