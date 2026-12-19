@@ -5,8 +5,8 @@
 # its fingerprints, so any change recompiles the world. Use $HOME, never ~
 # — a tilde inside double quotes does not expand.
 
-if [ ! -d "$HOME/gtk-local/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
-  echo "scripts/env.sh: ~/gtk-local missing — run scripts/bootstrap.sh first" >&2
+if [ ! -f "$HOME/gtk-local/.bootstrap-ready" ] || [ ! -d "$HOME/gtk-local/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
+  echo "scripts/env.sh: ~/gtk-local incomplete — run scripts/bootstrap.sh first" >&2
   return 1 2>/dev/null || exit 1
 fi
 

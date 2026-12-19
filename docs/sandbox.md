@@ -9,7 +9,7 @@ needs lives in the repo.
 ## First commands of a session
 
 ```bash
-git clone https://github.com/LoserDenji/Bitchord-Desktop-Revived && cd bitchord
+git clone https://github.com/LoserDenji/Bitchord-Desktop-Revived.git bitchord && cd bitchord
 ./scripts/bootstrap.sh
 . scripts/env.sh
 ```
@@ -46,8 +46,11 @@ the truth.
 
   ```bash
   CARGO_PROFILE_TEST_DEBUG=false cargo test --no-run
-  cargo test
+  CARGO_PROFILE_TEST_DEBUG=false cargo test
   ```
+
+  If the dependencies are already built with debuginfo, relink only the
+  final test crate without it: `cargo rustc --bin bitchord --profile test -- -C debuginfo=0`.
 
   The durable alternative is `[profile.test] debug = false` in Cargo.toml
   (costs backtrace line info in tests). Never retry a killed link with
@@ -55,6 +58,25 @@ the truth.
 - **The workspace filesystem is 9p.** File leases don't work on it, so the
   AppImage file-lease test can never pass here. That failure is the
   environment, not the code — skip it and note that in the PR.
+- **APT package lists start empty, and sudo isn't available.** Plain
+  `apt-get download` fails with "Unable to locate package". Bootstrap now
+  creates a private apt state under `/tmp`, runs `apt-get update` there, and
+  retries with the same options. To do it by hand:
+
+  ```bash
+  apt_state=$(mktemp -d)
+  mkdir -p "$apt_state/lists/partial" "$apt_state/cache/archives/partial" "$apt_state/dpkg"
+  : > "$apt_state/status"
+  printf 'deb http://archive.ubuntu.com/ubuntu noble main universe\ndeb http://archive.ubuntu.com/ubuntu noble-updates main universe\n' > "$apt_state/sources.list"
+  apt_get=(apt-get -o "Dir::State::lists=$apt_state/lists" -o "Dir::Cache=$apt_state/cache" \
+    -o "Dir::State::status=$apt_state/status" -o "Dir::Etc::sourcelist=$apt_state/sources.list" \
+    -o "Dir::Etc::sourceparts=-" -o "DPkg::Options::=--admindir=$apt_state/dpkg")
+  "${apt_get[@]}" update
+  "${apt_get[@]}" download <package>...
+  ```
+
+  Bootstrap writes `~/gtk-local/.bootstrap-ready` only after the prefix is
+  complete; reruns always repair the `.so` links and stub `.pc` files.
 - **Expected durations** (don't kill a command for being "slow"):
   bootstrap ~3–5 min; cold `cargo test --no-run` on the order of ten
   minutes; `cargo check --tests` a couple of minutes after that. Never
