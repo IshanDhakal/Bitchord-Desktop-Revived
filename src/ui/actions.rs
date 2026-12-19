@@ -120,6 +120,15 @@ impl App {
                 self.queue_source = None;
                 self.play_list(vec![t], 0);
             }
+            // Autoplay off: a song clicked plays on its own, with no similar songs after
+            // it. Its Radio button and Start radio still put a radio behind it.
+            Action::Open(Target::Song(t)) if !self.autoplay => {
+                if self.playing_song().is(&t.id) {
+                    return;
+                }
+                self.queue_source = None;
+                self.play_for_radio(t);
+            }
             Action::Open(Target::Song(t)) | Action::Radio(t) => {
                 self.queue_source = None;
                 self.play_for_radio(t.clone());

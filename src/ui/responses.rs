@@ -643,6 +643,11 @@ impl App {
             }
             Resp::Radio { seed, tracks, autoplay } => {
                 self.radio_pending = false;
+                // Autoplay's, and it was turned off meanwhile: its songs don't line up
+                // behind whatever plays now.
+                if autoplay && !self.autoplay {
+                    return;
+                }
                 if autoplay {
                     if tracks.is_empty() {
                         // nothing landed: ask again soon, not every frame
