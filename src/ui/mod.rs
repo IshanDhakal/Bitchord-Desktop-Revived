@@ -528,6 +528,10 @@ pub struct App {
     /// Song picked on a music video's switch while it was paused: Play starts its song
     /// version, as the switch does while it plays.
     resume_as_song: bool,
+    /// Settings › Playback: last session's song plays on from where it stopped when the
+    /// app opens. Pending until the first frame has taken the links it was opened with.
+    resume_on_open: bool,
+    resume_on_open_pending: bool,
     /// When something last played here (unix seconds), to tell whether another
     /// device has played since. When the cross-device queue was last asked for (`now`).
     listened_at: u64,
@@ -1364,6 +1368,8 @@ impl App {
             resume_at: None,
             resume_counts: false,
             resume_as_song: false,
+            resume_on_open: get("resume_on_open").is_some_and(|v| v == "1"),
+            resume_on_open_pending: false,
             listened_at: 0,
             queue_checked: None,
             liked_checked: None,
@@ -1726,6 +1732,7 @@ impl App {
         // only searches; YTM_PAGE opens a page; YTM_NOWPLAYING opens the overlay.
         if let Some(s) = get(SESSION_KEY).filter(|_| std::env::var_os("YTM_SMOKE").is_none()) {
             app.restore_session(&s);
+            app.resume_on_open_pending = app.resume_on_open && app.resume_at.is_some();
         }
         let smoke = std::env::var("YTM_SMOKE").ok().filter(|q| !q.is_empty());
         if let Some(ids) = smoke.as_deref().and_then(|q| q.strip_prefix("id:")) {
@@ -2614,6 +2621,9 @@ impl eframe::App for App {
             self.bring_back(ctx, wayland);
         }
         for invite in crate::deeplink::take() {
+            // Opened with a link (a jam or party invite): that's what's wanted, not last
+            // session's song, even while the invite is still being joined.
+            self.resume_on_open_pending = false;
             self.bring_back(ctx, wayland);
             match invite {
                 crate::deeplink::Invite::Jam(code) => jam::open_link(self, code, None),
@@ -2622,6 +2632,9 @@ impl eframe::App for App {
         }
         for a in std::mem::take(&mut self.actions) {
             self.apply(a);
+        }
+        if std::mem::take(&mut self.resume_on_open_pending) {
+            self.resume_on_open();
         }
         jam::tick(self, ctx);
         connect::tick(self, ctx);
@@ -3103,6 +3116,7 @@ impl eframe::App for App {
         storage.set_string("repeat", repeat.into());
         let b = |v: bool| if v { "1" } else { "0" }.to_owned();
         storage.set_string("autoplay", b(self.autoplay));
+        storage.set_string("resume_on_open", b(self.resume_on_open));
         storage.set_string("recent_searches", serde_json::to_string(&self.recent_searches).unwrap_or_default());
         storage.set_string("jam_name", self.jam.name.clone());
         storage.set_string("jam_server", self.jam_server.clone());

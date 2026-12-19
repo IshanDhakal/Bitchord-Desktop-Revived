@@ -2808,6 +2808,10 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.autoplay, tr!("settings-autoplay"));
         });
         divider(ui);
+        setting_row(ui, tr!("settings-resume-on-open"), Some(tr!("settings-resume-on-open-desc")), |ui| {
+            toggle(ui, &mut app.resume_on_open, tr!("settings-resume-on-open"));
+        });
+        divider(ui);
         let bp = app.bit_perfect_active();
         let desc = if bp { BIT_PERFECT_BYPASS.to_owned() } else { normalization_desc(app) };
         ui.add_enabled_ui(!bp, |ui| {
