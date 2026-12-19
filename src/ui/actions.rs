@@ -320,6 +320,7 @@ impl App {
             Action::DownloadMany(target, title, tracks) => {
                 self.backend.request(Req::DownloadMany { target, title, tracks, confirmed: false });
             }
+            Action::DeleteDownload(t) => self.backend.request(Req::Delete { track: t }),
             Action::CancelDownload(key) => self.backend.cancel_downloads(&key),
             Action::AddToPlaylist(tracks) => {
                 if !self.logged_in { return self.toast(tr!("status-sign-in-edit")); }

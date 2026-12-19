@@ -104,6 +104,8 @@ pub enum Req {
     /// skipped. More than `LARGE_DOWNLOAD` to go asks first (`Resp::ConfirmDownload`)
     /// unless `confirmed`.
     DownloadMany { target: Option<Target>, title: String, tracks: Option<Vec<Track>>, confirmed: bool },
+    /// Take one song's file out of the downloads folder, with its index entry.
+    Delete { track: Track },
     Lyrics(Track),
     /// SponsorBlock's parts of a video to skip.
     Segments { video_id: String },
@@ -219,6 +221,7 @@ impl Req {
             Req::SongRating { .. } => tr!("backend-rating"),
             Req::Upload(_) => "Upload",
             Req::Download { .. } | Req::DownloadMany { .. } => tr!("settings-download"),
+            Req::Delete { .. } => tr!("widget-delete-download"),
             Req::Lyrics(_) => tr!("settings-lyrics"),
             Req::Segments { .. } => "SponsorBlock",
             Req::LyricsExtras { .. } => tr!("settings-translation"),
@@ -505,6 +508,8 @@ pub enum Resp {
     /// Upload finished: how many files went up, and which failed.
     Uploaded { done: usize, failed: Vec<String> },
     Downloaded { title: String, path: PathBuf },
+    /// A song taken out of the downloads folder, with the path it had (`None`: it was already gone).
+    Deleted { id: String, title: String, path: Option<PathBuf> },
     /// Every album, playlist or selection being downloaded, after one of them moved on.
     /// A finished one (`DownloadRun::finished`) is listed this once.
     Downloads(Vec<DownloadRun>),
@@ -1815,6 +1820,11 @@ impl Backend {
                 Req::PlayCollection { target, ask } => {
                     let (title, tracks) = self.tracks_of(&target, me).await?;
                     Resp::PlayQueue { ask, target, title, tracks }
+                }
+                Req::Delete { track: t } => {
+                    let id = t.id.clone();
+                    let path = tokio::task::spawn_blocking(move || crate::downloads::delete(&id)).await??;
+                    Resp::Deleted { id: t.id, title: t.title, path }
                 }
                 Req::Download { track: t, for_video } => {
                     let (path, _) = self.download(&t, for_video, false).await?;

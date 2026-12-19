@@ -1230,6 +1230,10 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<&Playlis
             if menu_action(ui, Some(icon::FOLDER_OPEN), tr!("widget-show-in-folder")) {
                 crate::downloads::show_file(&path);
             }
+            // A music video's row finds its song version's file, which is kept under the song's id.
+            if crate::downloads::path(&t.id).is_some() && menu_action(ui, Some(icon::TRASH_2), tr!("widget-delete-download")) {
+                acts.push(Action::DeleteDownload(t.clone()));
+            }
         }
         None => {
             if menu_action(ui, Some(icon::DOWNLOAD), tr!("settings-download")) {

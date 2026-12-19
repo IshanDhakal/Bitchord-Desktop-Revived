@@ -529,6 +529,28 @@ impl App {
                     self.reload_downloads();
                 }
             }
+            Resp::Deleted { id, title, path } => {
+                if let Some(path) = &path {
+                    log::info!("deleted {}", path.display());
+                    self.toast(format!("Deleted \u{201c}{title}\u{201d}"));
+                }
+                self.all_downloaded.clear();
+                if let Some(list) = &mut self.downloads
+                    && let Some(i) = list.iter().position(|t| t.id == id)
+                {
+                    list.remove(i);
+                    if self.selection.page == Some(Page::Downloads) {
+                        // Its row goes, so the picks below it move up a row with their songs.
+                        let shift = |r: usize| match r {
+                            r if r == i => None,
+                            r if r > i => Some(r - 1),
+                            r => Some(r),
+                        };
+                        self.selection.rows = self.selection.rows.iter().filter_map(|&r| shift(r)).collect();
+                        self.selection.anchor = self.selection.anchor.and_then(shift);
+                    }
+                }
+            }
             Resp::Downloads(runs) => self.on_download_runs(runs),
             Resp::ConfirmDownload { target, title, tracks, count } => {
                 // Edit playlist's picked picture isn't shown any more.
