@@ -18,6 +18,7 @@ player-sync-line = Line synced
 player-sync-none = Not synced
 player-lyrics-original-retimed = Timed from the original
 player-lyrics-from-unison = Lyrics from Unison
+player-reverb-amount = Reverb { $percent }%
 player-timing = Timing
 player-lyrics-later = Lyrics later (+0.1 s)
 player-lyrics-earlier = Lyrics earlier (−0.1 s)

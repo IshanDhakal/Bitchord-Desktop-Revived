@@ -198,6 +198,12 @@ impl App {
                 }
             }
             Action::QueueNext(i) => {
+                // A steered phone's up next is its own queue, mirrored here: the link
+                // protocol can jump or remove a row on it, but not reorder one, so the
+                // move has nowhere to go. (Jams refuse this action in jam::refused.)
+                if self.steered().is_some() {
+                    return;
+                }
                 if self.queue.move_track(i, self.queue.index.map_or(0, |c| c + 1)) {
                     self.prefetch_next();
                 }

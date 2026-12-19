@@ -1761,7 +1761,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // The speed button, when the setting is on: the speed it's at, lit (with the dot
     // under it) when it isn't 1×. Clicking opens a small card with its slider.
     if app.tempo_on {
-        let resp = rbtn(ui, 4, "tempo", "Playback speed");
+        // What's off normal rides the hover, as upstream's tooltip does: the speed
+        // it's at and the reverb's amount.
+        let details = [
+            ((app.speed - 1.0).abs() > 0.001).then(|| super::pages::times(app.speed)),
+            (app.reverb > 0).then(|| tr!("player-reverb-amount", percent = app.reverb)),
+        ].into_iter().flatten::<String>().collect::<Vec<_>>().join(" · ");
+        let name = if details.is_empty() { "Playback speed".to_owned() } else { format!("Playback speed · {details}") };
+        let resp = rbtn(ui, 4, "tempo", &name);
         tempo_button(app, ui, resp, accent, cap.bottom());
     }
 

@@ -144,6 +144,24 @@ mod tests {
     }
 
     #[test]
+    fn a_boost_covers_its_peaks_until_theyre_out() {
+        let mut l = limiter(false);
+        // Reverb holds the limiter on while it's adding to the music's peaks, and the
+        // raised peak stays in the lookahead a little after it stops.
+        let out: Vec<f32> = (0..4_800)
+            .flat_map(|i| {
+                if i <= 1_000 {
+                    l.boost();
+                }
+                let s = if i == 1_000 { 2.0 } else { 0.0 };
+                [l.process(s, 0), l.process(s, 1)]
+            })
+            .collect();
+        let max = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(max <= CEILING * 1.01, "peak {max}");
+    }
+
+    #[test]
     fn off_it_changes_nothing_but_clipping() {
         let mut l = limiter(false);
         let out = run(&mut l, 4_800, |i| sine(i, 0.95));

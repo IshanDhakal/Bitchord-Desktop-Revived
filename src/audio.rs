@@ -3005,8 +3005,11 @@ struct Bridge {
     reverb: reverb::Reverb,
     /// Last, after the volume, so it only acts on what would really clip.
     limiter: limiter::Limiter,
-    /// Bypasses EQ and limiter when Exclusive/ASIO bit-perfect mode is active.
+    /// Bypasses EQ and limiter when Exclusive/ASIO bit-perfect mode is active; read once
+    /// a frame so a whole frame is treated the same way.
     bit_perfect: Arc<AtomicBool>,
+    /// This frame's `bit_perfect`, set when the frame is pulled.
+    raw: bool,
     /// The visualizer's tap: everything this bridge hands the device, analysed for drawing.
     tap: spectrum::Tap,
 }
@@ -3022,7 +3025,7 @@ impl Bridge {
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
         let mut tap = status.spectrum.attach();
         tap.format(rate, channels);
-        Self { inner: Some(source), slot, channels, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, limiter, bit_perfect: status.active_bit_perfect.clone(), tap }
+        Self { inner: Some(source), slot, channels, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, limiter, bit_perfect: status.active_bit_perfect.clone(), raw: status.active_bit_perfect.load(Ordering::Relaxed), tap }
     }
 }
 
@@ -3035,7 +3038,11 @@ impl Iterator for Bridge {
             for s in self.frame.iter_mut() {
                 *s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
             }
-            if !self.bit_perfect.load(Ordering::Relaxed) {
+            // Read once a frame, so the whole frame is treated the same way even if the
+            // flag flips between its samples (a flip drops the device, but the last frame
+            // it takes shouldn't be half of each).
+            self.raw = self.bit_perfect.load(Ordering::Relaxed);
+            if !self.raw {
                 for (c, s) in self.frame.iter_mut().enumerate() {
                     *s = self.eq.process(*s, c);
                 }
@@ -3048,7 +3055,7 @@ impl Iterator for Bridge {
             // draws, mixed and at the listener's own volume.
             self.tap.begin();
         }
-        let out = if self.bit_perfect.load(Ordering::Relaxed) {
+        let out = if self.raw {
             self.frame.get(channel).copied().unwrap_or(0.0)
         } else {
             self.limiter.process(self.frame.get(channel).copied().unwrap_or(0.0), channel)

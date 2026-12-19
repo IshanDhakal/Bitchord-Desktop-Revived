@@ -2582,6 +2582,59 @@ mod tests {
         assert_eq!(l.lines[0].start, 1245);
     }
 
+    fn timed(lines: &[(i32, i32, &str, bool)], sync: Sync) -> Lyrics {
+        let lines = lines.iter().map(|&(start, dur, text, instrumental)| Line { start, dur, text: text.into(), instrumental, ..Default::default() }).collect();
+        Lyrics { lines, sync, provider: Provider::LrclibSynced, language: None, songwriters: vec![], unison: None }
+    }
+
+    #[test]
+    fn speed_ratio_agrees_with_the_marker_and_changes_timing_enough() {
+        for (edit, valid, invalid) in [
+            (SpeedEdit::Slowed, [102.0, 130.0, 200.0], [80.0, 100.0, 101.9, 200.1]),
+            (SpeedEdit::SpedUp, [50.0, 80.0, 98.0], [49.9, 98.1, 100.0, 120.0]),
+        ] {
+            for d in valid {
+                assert_eq!(edit.ratio(d, 100.0), Some(d / 100.0));
+            }
+            for d in invalid {
+                assert_eq!(edit.ratio(d, 100.0), None);
+            }
+        }
+    }
+
+    #[test]
+    fn retiming_scales_lines_parts_and_timed_romanisation() {
+        let part = |start, dur| Part { start, dur, text: "la".into(), bg: false };
+        let mut lines = [
+            Line { start: 1001, dur: 499, parts: vec![part(1100, 399)], timed_roman: vec![part(1099, 250)], ..Default::default() },
+            Line { start: 1500, dur: 1000, instrumental: true, ..Default::default() },
+        ];
+        scale_timestamps(&mut lines, 1.2);
+        assert_eq!((lines[0].start, lines[0].dur), (1201, 599));
+        assert_eq!(lines[0].parts, vec![part(1320, 479)]);
+        assert_eq!(lines[0].timed_roman, vec![part(1319, 300)]);
+        assert_eq!((lines[1].start, lines[1].dur), (1800, 1200));
+    }
+
+    #[test]
+    fn original_lookup_requires_a_speed_edit_without_usable_synced_lyrics() {
+        let mut q = Query {
+            video_id: "v", song: "Song (Slowed)", artist: "Artist", album: None,
+            duration: Some(180), bare_song: "Song (Slowed)", main_artist: "Artist",
+        };
+        let plain = timed(&[(0, 0, "plain", false)], Sync::None);
+        let instrumental = timed(&[(1000, 8000, "", true)], Sync::Line);
+        assert!(original_lookup(&q, &[plain, instrumental]).is_some());
+        for sync in [Sync::Line, Sync::Word] {
+            assert!(original_lookup(&q, &[timed(&[(1000, 500, "exact", false)], sync)]).is_none());
+        }
+        q.bare_song = "Song";
+        assert!(original_lookup(&q, &[]).is_none());
+        q.bare_song = "Song (Slowed)";
+        q.duration = None;
+        assert!(original_lookup(&q, &[]).is_none());
+    }
+
     #[test]
     fn enhanced_lrc_parts() {
         let l = parse_lrc("[00:31.69] <00:31.69> Like <00:35.63>   <00:35.64> the <00:35.69>\n[00:40.00] Next", 60_000);

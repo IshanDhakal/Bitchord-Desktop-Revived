@@ -856,11 +856,13 @@ impl App {
                 Cmd::RepeatOne => self.queue.repeat = super::Repeat::One,
                 Cmd::ClearQueue => self.actions.push(super::Action::QueueClear),
                 Cmd::VolumeUp => {
-                    let v = (self.audio.volume() + 0.05).clamp(0.0, 1.0);
+                    let step = self.volume_step as f32 / 100.0;
+                    let v = (self.audio.volume() + step).clamp(0.0, 1.0);
                     self.audio.set_volume(v);
                 }
                 Cmd::VolumeDown => {
-                    let v = (self.audio.volume() - 0.05).clamp(0.0, 1.0);
+                    let step = self.volume_step as f32 / 100.0;
+                    let v = (self.audio.volume() - step).clamp(0.0, 1.0);
                     self.audio.set_volume(v);
                 }
                 Cmd::Mute => super::shell::toggle_mute(self, ctx),

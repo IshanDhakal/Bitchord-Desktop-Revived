@@ -178,6 +178,11 @@ impl Bindings {
     /// the frame sees the key. A text box's Ctrl+K, say, deletes to the end of the line
     /// when it's left the event alone, so the palette takes the key first.
     pub fn take_once(&self, cmd: Cmd, ctx: &egui::Context) -> bool {
+        // An unfocused window's keys aren't ours (upstream checks this too; egui
+        // normally delivers only focused events, this is the belt to that).
+        if !ctx.input(|i| i.focused) {
+            return false;
+        }
         let Some((want_mods, want_key)) = parse_combo(self.get(cmd)) else { return false };
         let (want_ctrl, want_shift, want_alt, want_cmd) = want_mods.map_or((false, false, false, false), |m| (m.ctrl, m.shift, m.alt, m.mac_cmd));
         let same_mods = |m: egui::Modifiers| m.ctrl == want_ctrl && m.shift == want_shift && m.alt == want_alt && m.mac_cmd == want_cmd;

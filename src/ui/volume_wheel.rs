@@ -14,7 +14,7 @@ use super::App;
 use super::wheel::{NOTCH_PX, PAUSE, TOUCHPAD_SCALE};
 
 /// How far a notch of the wheel, or Volume up / down, can move the volume, in percent, for
-/// Settings › Sound. 5 by default, so the wheel can set it finely.
+/// Settings › Playback. 5 by default, so the wheel can set it finely.
 pub(super) const STEPS: [u32; 5] = [1, 2, 3, 5, 10];
 pub(super) const DEFAULT_STEP: u32 = 5;
 
@@ -129,7 +129,7 @@ impl VolumeWheel {
 }
 
 impl App {
-    /// How much a point of scroll moves the volume, at the step chosen in Settings › Sound.
+    /// How much a point of scroll moves the volume, at the step chosen in Settings › Playback.
     pub(super) fn volume_per_px(&self) -> f32 {
         per_px(self.volume_step)
     }

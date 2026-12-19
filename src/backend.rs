@@ -1957,7 +1957,9 @@ impl Backend {
                     Resp::Collaboration(ytm::collaboration(api, &info.playlist_id).await?)
                 }
                 Req::SaveToLibrary { target, save } => {
-                    let message = if save { "status-library-saved" } else { "status-library-removed" };
+                    // `message:` stays on this line: the i18n test's walk reads the ids
+                    // PlaylistChanged carries from it.
+                    let message: &str = if save { "status-library-saved" } else { "status-library-removed" };
                     match target {
                         Target::Song(t) => {
                             ytm::save_song(api, &t.id, save).await?;
