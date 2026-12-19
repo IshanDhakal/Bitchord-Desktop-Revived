@@ -671,6 +671,7 @@ mod tests {
     #[test]
     fn app_protocol() {
         assert_eq!(parse("ytm-rs://jam/ABC234"), Some(Invite::Jam("ABC234".into())));
+        assert_eq!(parse("ytm-rs://jam/JMAB-C234"), Some(Invite::Jam("ABC234".into())));
         assert_eq!(parse("ytm-rs://jam/abc234/"), Some(Invite::Jam("ABC234".into())));
         assert_eq!(parse("YTM-RS://JAM/aBc234"), Some(Invite::Jam("ABC234".into())));
         assert_eq!(parse("\"ytm-rs://jam/ABC234\""), Some(Invite::Jam("ABC234".into())));
