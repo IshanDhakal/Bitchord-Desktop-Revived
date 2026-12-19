@@ -1362,7 +1362,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     if let Some(save_id) = save_id.clone()
                         && widgets::menu_action(ui, Some(icon::LIBRARY), if saved { tr!("ui-remove-library") } else { tr!("ui-save-library") })
                     {
-                        acts.push(Action::SaveCollection(save_id, !saved));
+                        acts.push(Action::SaveToLibrary(Target::Playlist(save_id), !saved));
                     }
                     if app.logged_in && !auto && !tracks.is_empty() {
                         if widgets::menu_action(ui, Some(icon::LIST_CHECKS), if selecting { tr!("ui-done-selecting") } else { tr!("ui-select") }) {

@@ -469,6 +469,10 @@ impl App {
                 }
                 // One deleted here, waiting on its Undo, stays out.
                 l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p)));
+                super::saved::albums_in(l.albums.iter().filter_map(|c| match &c.target {
+                    Target::Album(id) => Some(id.as_str()),
+                    _ => None,
+                }));
                 self.library = Some(l);
                 self.loading = false;
             }
@@ -1338,6 +1342,7 @@ impl App {
         self.undo = None;
         self.removal_intents.clear();
         self.logged_in = v;
+        super::saved::reset(v);
         self.channels = None;
         self.channels_asked = None;
         // Recent searches belong to the account.

@@ -180,7 +180,8 @@ pub enum Req {
     /// A playlist's collaboration settings and invite link.
     Collaboration(String),
     SetCollaboration { info: ytm::Collaboration, change: ytm::CollabChange },
-    SaveCollection { id: String, save: bool },
+    /// A song (to Library › Songs), an album or someone else's playlist.
+    SaveToLibrary { target: Target, save: bool },
     /// Save one of your playlist's sort orders to it ([`PlaylistSort::actions`]).
     SortPlaylist { id: String, actions: serde_json::Value },
     Subscribe { channel_id: String, on: bool },
@@ -244,7 +245,8 @@ impl Req {
             Req::DeletePlaylist(_) => tr!("dialog-delete-playlist"),
             Req::Collaboration(_) => "Loading collaboration",
             Req::SetCollaboration { .. } => "Collaboration",
-            Req::SaveCollection { .. } => tr!("ui-save-library"),
+            Req::SaveToLibrary { save: true, .. } => tr!("ui-save-library"),
+            Req::SaveToLibrary { save: false, .. } => tr!("ui-remove-library"),
             Req::SortPlaylist { .. } => "Sort playlist",
             Req::Subscribe { .. } => tr!("ui-subscribe"),
             Req::SetCookie(_) => tr!("nav-sign-in"),
@@ -1952,9 +1954,24 @@ impl Backend {
                     ytm::set_collaboration(api, &info, change).await?;
                     Resp::Collaboration(ytm::collaboration(api, &info.playlist_id).await?)
                 }
-                Req::SaveCollection { id, save } => {
-                    ytm::save_collection(api, &id, save).await?;
-                    Resp::PlaylistChanged { id, message: if save { "status-library-saved" } else { "status-library-removed" }, seq: None }
+                Req::SaveToLibrary { target, save } => {
+                    let message = if save { "status-library-saved" } else { "status-library-removed" };
+                    match target {
+                        Target::Song(t) => {
+                            ytm::save_song(api, &t.id, save).await?;
+                            Resp::PlaylistChanged { id: ytm::LIBRARY_SONGS.to_owned(), message, seq: None }
+                        }
+                        Target::Album(id) => {
+                            let list = ytm::album_playlist(api, &id).await?;
+                            ytm::save_collection(api, &list, save).await?;
+                            Resp::PlaylistChanged { id: list, message, seq: None }
+                        }
+                        Target::Playlist(id) => {
+                            ytm::save_collection(api, &id, save).await?;
+                            Resp::PlaylistChanged { id, message, seq: None }
+                        }
+                        Target::Artist(_) => anyhow::bail!("an artist isn't saved to the library"),
+                    }
                 }
                 // A failure is answered too, so the Sort button comes back.
                 Req::SortPlaylist { id, actions } => match ytm::sort_playlist(api, &id, actions).await {

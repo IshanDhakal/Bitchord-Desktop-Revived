@@ -35,6 +35,7 @@ mod ratings;
 mod responses;
 mod resume;
 mod row_drag;
+mod saved;
 mod seek_wheel;
 mod shell;
 mod sorts;
@@ -226,7 +227,8 @@ pub enum Action {
     /// The open playlist's collaboration settings.
     Collaborate,
     DeletePlaylist,
-    SaveCollection(String, bool),
+    /// A song (to Library › Songs), an album or someone else's playlist: saved (true) or removed.
+    SaveToLibrary(Target, bool),
     /// Subscribe to the open artist (true), or unsubscribe.
     Subscribe(bool),
     OpenNowPlaying(bool),
@@ -1273,6 +1275,7 @@ impl App {
         crate::lastfm::init(backend.data_dir());
         crate::local::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
+        saved::reset(logged_in);
         // Before any request: a song started at launch (dev hooks) must see this setting.
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
