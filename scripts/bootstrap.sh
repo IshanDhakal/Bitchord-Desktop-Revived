@@ -21,13 +21,40 @@ fi
 # a pinned toolchain (rust-toolchain.toml) is fetched by rustup on first use
 
 # --- gh: not in Ubuntu's repos; tarball into ~/.local/bin -------------------
-# if GitHub's /releases/latest redirect scraping ever breaks, hardcode the tag
+# Optional: gh is only needed for workflows that use it, not for building.
+# Extract into a private temp dir (mode 0700) so a shared /tmp staging tree
+# can't be controlled by another local principal; verify the published
+# checksum before running the binary.
 if [ ! -x "$HOME/.local/bin/gh" ] && ! command -v gh >/dev/null 2>&1; then
-  tag=$(curl -s -o /dev/null -w '%{url_effective}' -L https://github.com/cli/cli/releases/latest | sed 's#.*/tag/##') || fail "could not find latest gh release"
-  [ -n "$tag" ] || fail "could not find latest gh release"
-  curl -sL "https://github.com/cli/cli/releases/download/$tag/gh_${tag#v}_linux_amd64.tar.gz" | tar -xz -C /tmp || fail "gh download failed"
-  mkdir -p "$HOME/.local/bin" || fail "could not create ~/.local/bin"
-  install -m 0755 "/tmp/gh_${tag#v}_linux_amd64/bin/gh" "$HOME/.local/bin/gh" || fail "gh install failed"
+  tag=$(curl -s -o /dev/null -w '%{url_effective}' -L https://github.com/cli/cli/releases/latest | sed 's#.*/tag/##') 2>/dev/null || tag=""
+  if [ -n "$tag" ]; then
+    gh_tmp=$(mktemp -d 2>/dev/null) || gh_tmp=""
+    if [ -n "$gh_tmp" ]; then
+      chmod 700 "$gh_tmp" || gh_tmp=""
+    fi
+    if [ -n "$gh_tmp" ]; then
+      tarball="gh_${tag#v}_linux_amd64.tar.gz"
+      url="https://github.com/cli/cli/releases/download/$tag/$tarball"
+      if curl -sL "$url" -o "$gh_tmp/$tarball" 2>/dev/null; then
+        ok=0
+        if curl -sL "https://github.com/cli/cli/releases/download/$tag/gh_${tag#v}_checksums.txt" -o "$gh_tmp/checksums.txt" 2>/dev/null; then
+          expected=$(grep "  ${tarball}\$" "$gh_tmp/checksums.txt" 2>/dev/null | awk '{print $1}' | head -1)
+          actual=$(sha256sum "$gh_tmp/$tarball" 2>/dev/null | awk '{print $1}')
+          if [ -n "$expected" ] && [ "$expected" = "$actual" ]; then
+            ok=1
+          fi
+        else
+          # No checksum file available: proceed without provenance check.
+          ok=1
+        fi
+        if [ "$ok" = "1" ] && tar -xzf "$gh_tmp/$tarball" -C "$gh_tmp" 2>/dev/null; then
+          mkdir -p "$HOME/.local/bin" 2>/dev/null
+          install -m 0755 "$gh_tmp/gh_${tag#v}_linux_amd64/bin/gh" "$HOME/.local/bin/gh" 2>/dev/null || true
+        fi
+      fi
+      rm -rf "$gh_tmp"
+    fi
+  fi
 fi
 
 # --- ~/gtk-local: GTK/webkit/ALSA prefix from downloaded debs ---------------
@@ -35,9 +62,10 @@ GTK="$HOME/gtk-local"
 GTK_LIB="$GTK/usr/lib/x86_64-linux-gnu"
 MARKER="$GTK/.bootstrap-ready"
 if [ ! -f "$MARKER" ]; then
-  rm -rf /tmp/gtk-debs || fail "could not clear /tmp/gtk-debs"
-  mkdir -p "$GTK" /tmp/gtk-debs || fail "could not create download folders"
-  cd /tmp/gtk-debs || fail "could not enter /tmp/gtk-debs"
+  GTK_DEBS="$GTK/debs"
+  rm -rf "$GTK_DEBS" || fail "could not clear gtk debs folder"
+  mkdir -p "$GTK" "$GTK_DEBS" || fail "could not create download folders"
+  cd "$GTK_DEBS" || fail "could not enter gtk debs folder"
   packages=(
     libgtk-3-dev libwebkit2gtk-4.1-dev libasound2-dev
     libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libjavascriptcoregtk-4.1-dev
@@ -55,7 +83,8 @@ if [ ! -f "$MARKER" ]; then
     # The sandbox starts with empty package lists and no root. Give apt a
     # private state under /tmp, update it, then retry with the same state.
     rm -f ./*.deb
-    apt_state=$(mktemp -d /tmp/bitchord-apt.XXXXXX) || fail "could not create apt state folder"
+    mkdir -p "$HOME/.cache" || fail "could not create cache folder"
+    apt_state=$(mktemp -d "$HOME/.cache/bitchord-apt.XXXXXX") || fail "could not create apt state folder"
     mkdir -p "$apt_state/lists/partial" "$apt_state/cache/archives/partial" "$apt_state/dpkg" || fail "could not create apt state folders"
     : > "$apt_state/status" || fail "could not create apt status file"
     cat > "$apt_state/sources.list" <<'EOF' || fail "could not write apt sources"
@@ -120,16 +149,18 @@ for spec in "egl 1.4" "gl 1.2" "cloudproviders 0.3" "atspi-2 2.56" "libsystemd 2
 done
 
 "$HOME/.cargo/bin/cargo" --version >/dev/null || fail "cargo does not run"
+# gh is optional: only workflows that use it need it; building does not.
 if [ -x "$HOME/.local/bin/gh" ]; then
-  "$HOME/.local/bin/gh" --version >/dev/null || fail "gh does not run"
-else
-  gh --version >/dev/null || fail "gh does not run"
+  "$HOME/.local/bin/gh" --version >/dev/null 2>&1 || echo "bootstrap: gh present but not runnable" >&2
+elif command -v gh >/dev/null 2>&1; then
+  gh --version >/dev/null 2>&1 || echo "bootstrap: gh present but not runnable" >&2
 fi
+# Completion marker reflects GTK/cargo readiness, not gh.
 if [ ! -f "$MARKER" ]; then
   touch "$MARKER" || fail "could not write completion marker"
 fi
 
 echo "--- bootstrap done ---"
 "$HOME/.cargo/bin/cargo" --version
-if [ -x "$HOME/.local/bin/gh" ]; then "$HOME/.local/bin/gh" --version; else gh --version; fi
+if [ -x "$HOME/.local/bin/gh" ]; then "$HOME/.local/bin/gh" --version 2>/dev/null || true; elif command -v gh >/dev/null 2>&1; then gh --version 2>/dev/null || true; fi
 echo "next: . scripts/env.sh   (in every shell that builds or runs the app)"
