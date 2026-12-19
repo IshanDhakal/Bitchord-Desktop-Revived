@@ -1026,6 +1026,7 @@ impl App {
                 target: crate::model::Target::Album(album.id.clone().unwrap_or_default()),
                 round: false,
                 links: Vec::new(),
+                album: None,
             })
             .collect();
         rng.shuffle(&mut albums);
@@ -1390,7 +1391,7 @@ const MAX_SKIPS: u32 = 3;
 
 /// A played song as a card, for Home's "Recently played" and "Keep listening" rows.
 pub(super) fn song_card(t: &Track) -> Card {
-    Card { title: t.title.clone(), subtitle: t.artist_line(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: t.artists.clone() }
+    Card { title: t.title.clone(), subtitle: t.artist_line(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: t.artists.clone(), album: None }
 }
 
 /// YouTube's own shelves drop the songs the listener banned — the ban is a promise
@@ -1527,12 +1528,12 @@ mod drop_banned_shelves_tests {
     #[test]
     fn banned_songs_leave_the_feed_and_emptied_shelves_leave_the_page() {
         let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, kind };
-        let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![] };
+        let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![], album: None };
         let shelves = vec![
             shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2 }),
             shelf("For you", ShelfKind::Cards(vec![card("stay"), card("gone")])),
             shelf("Only the one", ShelfKind::Songs { tracks: vec![song("gone")], rows: 1 }),
-            shelf(tr!("nav-albums"), ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![] }])),
+            shelf(tr!("nav-albums"), ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![], album: None }])),
         ];
         let out = drop_banned_shelves(shelves, &["gone".to_owned()]);
         // the emptied shelf left the page; the others kept what wasn't banned

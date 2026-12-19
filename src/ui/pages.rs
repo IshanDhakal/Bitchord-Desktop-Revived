@@ -899,6 +899,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 target: Target::Song(t.clone()),
                 round: false,
                 links: t.artists.clone(),
+                album: None,
             };
             let liked_it = liked.contains(&t.id);
             top_result(ui, &c, pick, liked_it, acts);

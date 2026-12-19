@@ -1036,7 +1036,7 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
     let hint = tr!("link-queue-hint");
     let resp = match app.link_preview.as_ref().filter(|(l, _)| *l == link).map(|(_, song)| song.as_ref()) {
         Some(Ok(t)) if !(app.hide_explicit && t.explicit) => {
-            let c = crate::model::Card { title: t.title.clone(), subtitle: String::new(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: Vec::new() };
+            let c = crate::model::Card { title: t.title.clone(), subtitle: String::new(), thumbs: t.thumbs.clone(), target: Target::Song(t.clone()), round: false, links: Vec::new(), album: None };
             hit_row(ui, &c, &format!("{} • {hint}", t.artist_line()), true)
         }
         // Not looked up yet, or nothing to show for it.

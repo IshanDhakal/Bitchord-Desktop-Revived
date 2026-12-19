@@ -291,7 +291,7 @@ fn suggested_hit(r: &Value, podcasts: bool) -> Option<Card> {
     // An episode names its show where a song names its artists.
     if !show_links(detail).is_empty() {
         let t = episode_row(r).filter(|_| podcasts)?;
-        return Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t) });
+        return Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None });
     }
     let mut t = list_item(r)?;
     // These rows lead with their kind ("Song • Daft Punk • 401M plays"), in the language
@@ -306,7 +306,7 @@ fn suggested_hit(r: &Value, podcasts: bool) -> Option<Card> {
             t.artists.remove(0);
         }
     }
-    Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t) })
+    Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None })
 }
 
 fn parse_suggestions(v: &Value) -> Vec<Suggestion> {
@@ -2232,6 +2232,17 @@ fn shelf(s: &Value) -> Option<Shelf> {
     (!empty).then_some(Shelf { title, strapline, strap_thumb, kind })
 }
 
+/// The album a menu's Go to album opens: a song card's only mention of its album.
+fn menu_album(menu: &Value) -> Option<String> {
+    // Read as a row's album link is: the item carries its navigation as a text run does.
+    // The first album item with an id wins, so a broken one ahead of it doesn't hide it.
+    arr(&menu["menuRenderer"]["items"])
+        .iter()
+        .map(|i| &i["menuNavigationItemRenderer"])
+        .filter(|i| page_type(i) == Some("MUSIC_PAGE_TYPE_ALBUM"))
+        .find_map(|i| browse_id(i).filter(|id| !id.is_empty()))
+}
+
 /// A square/round card (album, playlist, artist, or a song shown as a card).
 fn two_row(r: &Value) -> Option<Card> {
     let title = text(&r["title"])?;
@@ -2255,7 +2266,8 @@ fn two_row(r: &Value) -> Option<Card> {
         target(nav)?
     };
     let round = matches!(target, Target::Artist(_));
-    Some(Card { title, subtitle, thumbs, target, round, links: artist_links(&r["subtitle"]) })
+    let album = matches!(target, Target::Song(_)).then(|| menu_album(&r["menu"])).flatten();
+    Some(Card { title, subtitle, thumbs, target, round, links: artist_links(&r["subtitle"]), album })
 }
 
 /// What a browse endpoint opens.
@@ -2299,7 +2311,7 @@ fn list_card(r: &Value) -> Option<Card> {
         _ => parts.join(" • "),
     };
     let round = matches!(target, Target::Artist(_));
-    Some(Card { title, subtitle, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), target, round, links: artist_links(detail) })
+    Some(Card { title, subtitle, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), target, round, links: artist_links(detail), album: None })
 }
 
 /// A podcast episode as Home's Podcasts feed and a show's page list it: its show stands

@@ -1563,6 +1563,7 @@ impl Backend {
                             target: Target::Song(t.clone()),
                             round: false,
                             links: t.artists.clone(),
+                            album: None,
                         })
                         .collect();
                     Resp::AllTimeHits(hits)
@@ -4340,6 +4341,7 @@ mod explore_tests {
             target,
             round: false,
             links: artist_id.map(|id| model::Link { name: "Artist".into(), id: Some(id.into()) }).into_iter().collect(),
+            album: None,
         }
     }
 

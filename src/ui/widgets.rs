@@ -1005,10 +1005,16 @@ pub fn download_veil(ui: &Ui, img: Rect, radius: f32, id: &str) {
     ui.painter().with_clip_rect(Rect::from_min_max(img.min, pos2(img.right(), y))).rect_filled(img, radius, theme::shade(0.62 * on));
 }
 
+/// The album Go to album opens for `t`: its own, or the one `card` (a song card's) names.
+/// Neither, and the menu has no Go to album.
+fn go_to_album(t: &Track, card: Option<&str>) -> Option<String> {
+    t.album.as_ref().and_then(|a| a.id.clone()).or_else(|| card.map(str::to_owned))
+}
+
 /// A card's menu. `pin`: whether the playlist is pinned, where pinning it is offered.
 pub(crate) fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option<bool>, acts: &mut Vec<Action>) {
     match &c.target {
-        Target::Song(t) => song_menu(ui, t, liked, None, acts),
+        Target::Song(t) => song_menu(ui, t, c.album.as_deref(), liked, None, acts),
         t => {
             ui.set_width(226.0);
             ui.add_space(3.0);
@@ -1125,7 +1131,8 @@ fn menu_action_star(ui: &mut Ui, liked: bool, label: &str) -> bool {
 }
 
 /// `remove`: the song's row in the open playlist, when it's yours and the song can come out.
-pub fn song_menu(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, acts: &mut Vec<Action>) {
+/// `album`: a song card's album, from its menu, where the card's own text doesn't name it.
+pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<usize>, acts: &mut Vec<Action>) {
     ui.set_width(226.0);
     ui.add_space(3.0);
     song_actions(ui, t, liked, remove, acts, true);
@@ -1138,6 +1145,11 @@ pub fn song_menu(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, act
     }
     if menu_action(ui, Some(icon::LIST_MUSIC), "View queue") {
         acts.push(Action::ViewQueue);
+    }
+    if let Some(id) = go_to_album(t, album)
+        && menu_action(ui, Some(icon::DISC_3), tr!("player-go-to-album"))
+    {
+        acts.push(Action::Open(Target::Album(id)));
     }
     // A radio needs a YouTube song to seed from; a local file isn't one.
     if !crate::local::is_local(&t.id)
@@ -1593,9 +1605,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     let more_rect = Rect::from_center_size(pos2(rect.right() - 20.0, cy), Vec2::splat(30.0));
     let more = more_button(ui, more_rect, base.id.with("more"), "Song options");
-    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, None, o.liked, o.remove, acts));
     // Right-click anywhere on the row opens the same menu.
-    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, None, o.liked, o.remove, acts));
     resp
 }
 
@@ -2471,5 +2483,29 @@ mod pointer_on_tests {
         for y in [470.0, 531.0] {
             assert!(card_with_pointer_at(y).1, "at {y}");
         }
+    }
+}
+
+#[cfg(test)]
+mod go_to_album_tests {
+    use super::go_to_album;
+    use crate::model::{Link, Track};
+
+    #[test]
+    fn a_song_naming_its_album_goes_to_it() {
+        let t = Track { id: "aBhrEv5Z7uc".into(), album: Some(Link { name: "Odyssey".into(), id: Some("MPREb_83fMW9gQPxu".into()) }), ..Default::default() };
+        assert_eq!(go_to_album(&t, None).as_deref(), Some("MPREb_83fMW9gQPxu"));
+    }
+
+    #[test]
+    fn a_song_card_goes_to_the_album_its_menu_names() {
+        let t = Track { id: "ccOWvt_7Xig".into(), ..Default::default() };
+        assert_eq!(go_to_album(&t, Some("MPREb_ZVsoTQ0vbS4")).as_deref(), Some("MPREb_ZVsoTQ0vbS4"));
+    }
+
+    #[test]
+    fn without_an_album_there_is_no_go_to_album() {
+        let t = Track { id: "F9apex1lPEw".into(), video: true, ..Default::default() };
+        assert_eq!(go_to_album(&t, None), None);
     }
 }
