@@ -2129,12 +2129,16 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
             let w = audio_badge_width(ui, app, small);
             let h = g.size().y.max(gh);
             let rect = Rect::from_min_size(at, vec2(w, h));
-            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::hover());
-            named(resp, tr!("player-audio-quality")).on_hover_text(tr!("player-quality-preparing"));
+            // The details stay reachable while the copy is prepared: the click keeps
+            // its target on what plays now — the stream's, or the output's without a
+            // badge — rather than dropping it for the ⋯ menu.
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             let mut x = at.x;
             super::glyphs::draw(ui, pos2(x + gh / 2.0, at.y + h / 2.0), gh, super::glyphs::WAVE, mark);
             x += gh + 5.0;
             ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
             w
         }
         QualityBadge::Info(info) => {
@@ -2214,7 +2218,13 @@ pub(super) fn audio_badge_icon(app: &App, ui: &mut Ui, center: egui::Pos2, small
             let alpha = 0.35 + 0.65 * pulse;
             let accent = app.accent_color();
             let mark = theme::with_alpha(accent, alpha);
+            let rect = Rect::from_center_size(center, vec2(gh, gh));
+            // The glyph keeps its details target while the copy is prepared, the
+            // same one the full badge's carries.
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             super::glyphs::draw(ui, center, gh, super::glyphs::WAVE, mark);
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
             return;
         }
         QualityBadge::Info(info) if has_quality_glyph(info) => info,
@@ -2340,6 +2350,16 @@ fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
     egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
         audio_info_contents(ui, info, app);
     });
+}
+
+/// What an upgrading badge opens: the details of what plays now — the stream's
+/// when its information is in, the output's otherwise — so the click target stays
+/// through the upgrade rather than falling back to the ⋯ menu.
+fn upgrading_details_menu(ui: &mut Ui, app: &App) {
+    match app.audio_info.as_ref().map(|(_, i)| i) {
+        Some(info) => audio_info_menu(ui, info, app),
+        None => output_only_menu(ui, &app.audio.active_output(), app.audio.status.bit_perfect(), app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s)),
+    }
 }
 
 fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
