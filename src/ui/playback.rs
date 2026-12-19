@@ -711,6 +711,19 @@ impl App {
         }
     }
 
+    /// How far the playlist playing has got, for its Resume: not with a song that joined the
+    /// queue after it (autoplay's, or one played next), nor shuffled, nor in a jam's shared
+    /// queue.
+    fn note_list_place(&mut self, id: &str) {
+        if let Some(crate::model::Target::Playlist(list)) = &self.queue_source
+            && !self.queue.plays_elsewhere()
+            && !self.queue.shuffled()
+            && !self.jam.active()
+        {
+            self.left_lists.note(list, id);
+        }
+    }
+
     fn start_current(&mut self, at: Duration, report: bool, as_song: bool, resume_held: bool) {
         let as_song = std::mem::take(&mut self.resume_as_song) || as_song;
         let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
@@ -718,6 +731,7 @@ impl App {
         // Noted again once it's playing: one that fails to start has got nowhere.
         self.left_from = None;
         let Some(track) = self.current().cloned() else { return };
+        self.note_list_place(&track.id);
         // A link's time goes before where it was left.
         let linked = if at.is_zero() && !as_song && !resume_held { self.link_start(&track.id, track.duration) } else { None };
         // A long track picked again picks up where it was left (not in a party, which plays
@@ -1084,6 +1098,8 @@ impl App {
         self.buffering = false;
         self.seek_drag = None;
         let track = self.current().cloned().unwrap_or(staged.track);
+        // Gapless is on by default: most songs of a playlist played through start here.
+        self.note_list_place(&track.id);
         self.audio_info = metadata.info.map(|info| (generation, info));
         self.stream_stats = Some((generation, metadata.stats));
         let shown = match metadata.song {

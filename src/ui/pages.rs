@@ -1324,6 +1324,22 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
                 play_pill(ui, acts, &target, tracks, play_order.as_deref());
+                // Played partway and left for something else: on from the song it got
+                // to. Not from its first, which is Play's. Looked up in the order on
+                // show, the one Play plays (the list's sorts).
+                let left_at = app.left_lists.at(id).and_then(|at| {
+                    play_order.as_deref().map_or_else(|| (0..tracks.len()).find(|&p| tracks[p].id == at), |o| o.iter().position(|&p| tracks[p].id == at))
+                });
+                if !is_album
+                    && widgets::active_state(ui, &target).is_none()
+                    && let Some(i) = left_at.filter(|&i| i > 0)
+                    && pill(ui, crate::tr!("ui-resume"), Some(icon::HISTORY), false)
+                        .on_hover_text(tr!("ui-resume-from", title = tracks[play_order.as_deref().map_or(i, |o| o[i])].title.as_str()))
+                        .clicked()
+                {
+                    let plays: Vec<Track> = play_order.as_deref().map_or_else(|| tracks.to_vec(), |o| o.iter().map(|&p| tracks[p].clone()).collect());
+                    acts.push(Action::Play(plays, i));
+                }
                 if circle_action(ui, CircleGlyph::Char(icon::SHUFFLE), tr!("ui-shuffle"), false).clicked() && !tracks.is_empty() {
                     let mut t = tracks.clone();
                     super::shuffle(&mut t);
