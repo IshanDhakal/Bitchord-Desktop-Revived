@@ -1124,6 +1124,10 @@ impl App {
         self.note_list_place(&track.id);
         self.audio_info = metadata.info.map(|info| (generation, info));
         self.stream_stats = Some((generation, metadata.stats));
+        // The new song's stream is already playing its own decoder; an upgrade
+        // under way was for the song before it, and so was any pending ask.
+        self.upgrading_quality = false;
+        self.upgrade_asked = None;
         let shown = match metadata.song {
             Some(song) => {
                 let song = Track { album: song.album.or(track.album.clone()), thumbs: if song.thumbs.is_empty() { track.thumbs.clone() } else { song.thumbs }, ..song };
