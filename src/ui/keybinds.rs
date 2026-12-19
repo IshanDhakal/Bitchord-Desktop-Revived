@@ -257,16 +257,23 @@ mod tests {
         ] {
             let ctx = egui::Context::default();
             let mut taken = false;
-            ctx.run_ui(egui::RawInput { events: vec![press(modifiers)], ..Default::default() }, |ctx| {
+            ctx.run_ui(egui::RawInput { events: vec![press(modifiers)], focused: true, ..Default::default() }, |ctx| {
                 taken = bindings.take_once(Cmd::OpenSettings, ctx);
                 // Taken with it: nothing later in the frame sees the key again.
                 assert!(!bindings.take_once(Cmd::OpenSettings, ctx));
             });
             assert_eq!(taken, opens, "with {modifiers:?}");
         }
+        // An unfocused window's keys aren't ours either.
+        let ctx = egui::Context::default();
+        let mut taken = false;
+        ctx.run_ui(egui::RawInput { events: vec![press(egui::Modifiers::CTRL)], ..Default::default() }, |ctx| {
+            taken = bindings.take_once(Cmd::OpenSettings, ctx);
+        });
+        assert!(!taken);
         // Holding the key (an auto-repeat) doesn't open Settings again.
         let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::Comma, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::CTRL }], ..Default::default() }, |ctx| {
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::Comma, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::CTRL }], focused: true, ..Default::default() }, |ctx| {
             assert!(!bindings.take_once(Cmd::OpenSettings, ctx));
         });
     }

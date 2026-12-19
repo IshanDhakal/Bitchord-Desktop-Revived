@@ -1766,7 +1766,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         let details = [
             ((app.speed - 1.0).abs() > 0.001).then(|| super::pages::times(app.speed)),
             (app.reverb > 0).then(|| tr!("player-reverb-amount", percent = app.reverb)),
-        ].into_iter().flatten::<String>().collect::<Vec<_>>().join(" · ");
+        ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let name = if details.is_empty() { "Playback speed".to_owned() } else { format!("Playback speed · {details}") };
         let resp = rbtn(ui, 4, "tempo", &name);
         tempo_button(app, ui, resp, accent, cap.bottom());
