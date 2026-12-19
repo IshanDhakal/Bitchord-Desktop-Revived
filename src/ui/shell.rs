@@ -254,6 +254,29 @@ fn nav_bg(ui: &Ui, look: NavLook, rect: Rect, h: f32, s: f32) -> Color32 {
 /// A pinned playlist's pin leans over, like one stuck in a board.
 const PIN_TILT: f32 = 45.0;
 
+/// Where a sidebar playlist's cover play button answers: a square in the cover's middle,
+/// clear of its rim, so a click on the rest of the cover still opens the playlist (#633).
+fn cover_play_rect(cover: Rect) -> Rect {
+    let side = (cover.width().min(cover.height()) - 10.0).clamp(0.0, 26.0);
+    Rect::from_center_size(cover.center(), Vec2::splat(side))
+}
+
+/// A sidebar playlist row's right-click menu: pin or unpin it, or hide it from the
+/// sidebar. The cover's play button has it too, so a right-click there is the same.
+fn playlist_row_menu(resp: &egui::Response, id: &str, pinned: bool, actions: &mut Vec<Action>, hide: &mut Option<String>) {
+    glass::popup(egui::Popup::context_menu(resp), |ui| {
+        ui.set_min_width(190.0);
+        if ui.button(if pinned { tr!("widget-unpin-playlist") } else { tr!("widget-pin-playlist") }).clicked() {
+            actions.push(Action::Pin(id.to_owned(), !pinned));
+            ui.close();
+        }
+        if ui.button(tr!("widget-hide-from-sidebar")).clicked() {
+            *hide = Some(id.to_owned());
+            ui.close();
+        }
+    });
+}
+
 /// Sidebar width expanded and collapsed to an icon rail (points).
 pub const SIDEBAR_W: f32 = 236.0;
 pub const RAIL_W: f32 = 76.0;
@@ -514,25 +537,43 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 {
                     reorder = Some((did.clone(), id.clone()));
                 }
-                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
                 let selected = matches!(&c.target, Target::Playlist(id) if app.page == Page::Playlist(id.clone()));
+                let pinned = app.pinned.contains(&id);
+                let img = Rect::from_center_size(pos2(rect.left() + icon_x, rect.center().y), Vec2::splat(36.0));
+                // A click on the cover's middle plays the playlist without opening it (#633),
+                // as a card's cover does; the row itself still opens it everywhere else.
+                let play = (a > 0.0).then(|| cover_play_rect(img)).map(|at| {
+                    let name = format!("{} {}", tr!("ui-play"), c.title);
+                    let resp = named(ui.interact(at, ui.scope_id().with(("sidebar-play", &id)), Sense::click()), &name);
+                    playlist_row_menu(&resp, &id, pinned, &mut app.actions, &mut hide);
+                    resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
+                });
+                let play_hovered = play.as_ref().is_some_and(|r| r.hovered());
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || play_hovered, 0.15);
+                let play_on = if play.is_some() { theme::anim_bool(ui.ctx(), resp.id.with("play"), resp.hovered() || play_hovered, 0.12) } else { 0.0 };
                 let lift = if is_dragged { 0.10 } else { 0.0 };
                 ui.painter().rect_filled(rect, theme::corner(8.0), theme::glass(0.05 * h + if selected { 0.08 } else { 0.0 } + lift));
                 if matches!(over, Some(row_drag::Over::Held)) {
                     ui.painter().rect_filled(rect, theme::corner(8.0), theme::with_alpha(accent, 0.18));
                     ui.painter().rect_stroke(rect, theme::corner(8.0), egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
                 }
-                let img = Rect::from_center_size(pos2(rect.left() + icon_x, rect.center().y), Vec2::splat(36.0));
                 paint_cover(ui, img, &c.thumbs, theme::thumb_radius(), 1.0);
+                // Its play button's scrim, under the downloaded veil and the pin so both stay
+                // readable; the triangle rides on top of them.
+                if play_on > 0.0 {
+                    ui.painter().rect_filled(img, theme::thumb_radius(), theme::shade(0.45 * play_on));
+                }
                 if let Target::Album(id) | Target::Playlist(id) = &c.target {
                     widgets::download_veil(ui, img, theme::thumb_radius(), id);
                 }
                 // Pinned: a badge on the cover's corner.
-                let pinned = app.pinned.contains(&id);
                 if pinned {
                     let at = img.right_bottom() - vec2(1.0, 1.0);
                     ui.painter().circle_filled(at, 8.0, theme::shade(0.8));
                     widgets::icon_turned(ui, at, icon::PIN, 10.0, Color32::WHITE, PIN_TILT);
+                }
+                if play_on > 0.0 {
+                    widgets::play_triangle(ui, img.center(), 7.0, theme::with_alpha(Color32::WHITE, play_on));
                 }
                 if a > 0.0 {
                     let w = full_w - 58.0;
@@ -542,22 +583,15 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(title_col, a), w);
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 26.0), &c.subtitle, theme::regular(12.0), theme::with_alpha(theme::text_dim(), a), w);
                 }
-                glass::popup(egui::Popup::context_menu(&resp), |ui| {
-                    ui.set_min_width(190.0);
-                    if ui.button(if pinned { tr!("widget-unpin-playlist") } else { tr!("widget-pin-playlist") }).clicked() {
-                        app.actions.push(Action::Pin(id.clone(), !pinned));
-                        ui.close();
-                    }
-                    if ui.button(tr!("widget-hide-from-sidebar")).clicked() {
-                        hide = Some(id.clone());
-                        ui.close();
-                    }
-                });
+                playlist_row_menu(&resp, &id, pinned, &mut app.actions, &mut hide);
                 // The first click opens it; a double click plays it too, as its menu's Play does.
                 // Only if the first click was on it: the list can change between the two. The
-                // one playing goes on (or out of pause), rather than starting over.
+                // one playing goes on (or out of pause), rather than starting over. A click on
+                // the cover's play button plays it, and is never also an open.
                 let first = egui::Id::unique("sidebar-first-click");
-                if resp.double_clicked() && !is_dragged && ui.data(|d| d.get_temp::<Target>(first)).as_ref() == Some(&c.target) {
+                if play.as_ref().is_some_and(|r| r.clicked()) {
+                    app.actions.push(Action::PlayCollection(c.target.clone(), false));
+                } else if resp.double_clicked() && !is_dragged && ui.data(|d| d.get_temp::<Target>(first)).as_ref() == Some(&c.target) {
                     match widgets::active_state(ui, &c.target) {
                         Some(true) => {}
                         Some(false) => app.actions.push(Action::TogglePlay),
@@ -2250,7 +2284,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_GUTTER, QUEUE_W, held_centre, load_queue_w};
+    use super::{BAR_GUTTER, QUEUE_W, cover_play_rect, held_centre, load_queue_w};
 
     /// Up next starts at its own width; saved, it stays between its narrowest and widest.
     #[test]
@@ -2261,6 +2295,20 @@ mod tests {
         assert_eq!(load_queue_w(Some("512".into())), 512.0);
         assert_eq!(load_queue_w(Some("10".into())), QUEUE_W.0);
         assert_eq!(load_queue_w(Some("5000".into())), QUEUE_W.2);
+    }
+
+    /// The sidebar's cover play button is the middle of the cover, clear of its rim, so the
+    /// rest of the cover (and the row) still opens the playlist (#633).
+    #[test]
+    fn the_sidebar_play_button_keeps_off_the_covers_rim() {
+        let cover = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(36.0, 36.0));
+        let play = cover_play_rect(cover);
+        assert_eq!(play.center(), cover.center());
+        assert_eq!(play.size(), egui::vec2(26.0, 26.0));
+        assert!(cover.contains_rect(play));
+        assert!(play.contains(cover.center()));
+        assert!(!play.contains(cover.left_top()));
+        assert!(!play.contains(cover.right_bottom()));
     }
 
     #[test]
