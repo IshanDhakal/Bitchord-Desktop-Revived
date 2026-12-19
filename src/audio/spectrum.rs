@@ -4,7 +4,8 @@
 //!
 //! The tap sits in `Bridge`, after the mixer (so both songs of a crossfade are heard),
 //! the players' volume and the equalizer: what the listener hears is what the spectrum
-//! shows. Samples cross to the analyzer over a ring that never blocks, allocates or
+//! shows. With native Dolby the synchronized decoder feeds it before the stereo mute
+//! instead. Samples cross to the analyzer over a ring that never blocks, allocates or
 //! waits on a lock, and nothing is sent at all while nobody draws the visualizer.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -88,6 +89,9 @@ pub struct Spectrum {
     right: Lane,
     /// How many `Listening` guards are held. The taps send nothing while there are none.
     listeners: Arc<AtomicUsize>,
+    /// Only the current tap may publish. An idle device or a staged gapless decoder
+    /// must not decay the playing decoder's bands back to zero.
+    current: Arc<AtomicUsize>,
     /// The analyzer threads, which park while nobody listens and are woken by `listen`.
     analyzers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -107,6 +111,7 @@ impl Spectrum {
             left: Lane::new(),
             right: Lane::new(),
             listeners: Arc::new(AtomicUsize::new(0)),
+            current: Arc::default(),
             analyzers: Arc::default(),
         }
     }
@@ -145,11 +150,13 @@ impl Spectrum {
     /// the format of what it is fed through `Tap::format` before the first sample, and again
     /// whenever that changes.
     pub fn attach(&self) -> Tap {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (feed, listener) = feed_channel(RING_CAPACITY);
         let target = self.clone();
         let spawned = std::thread::Builder::new()
             .name("spectrum".to_owned())
-            .spawn(move || analyze(listener, target));
+            .spawn(move || analyze(listener, target, id));
         match spawned {
             Ok(analyzer) => {
                 let mut analyzers = self
@@ -166,6 +173,8 @@ impl Spectrum {
         }
         Tap {
             feed,
+            id,
+            current: self.current.clone(),
             listeners: self.listeners.clone(),
             on: false,
         }
@@ -181,6 +190,8 @@ impl Default for Spectrum {
 /// Where the samples go in, on the device thread.
 pub struct Tap {
     feed: Feed,
+    id: usize,
+    current: Arc<AtomicUsize>,
     listeners: Arc<AtomicUsize>,
     /// Whether the frame under way is sent, read once at its first sample.
     on: bool,
@@ -196,6 +207,9 @@ impl Tap {
     /// Starts a frame: looks once whether anyone listens, which is all it costs unheard.
     pub fn begin(&mut self) {
         self.on = self.listeners.load(Ordering::Relaxed) > 0;
+        if self.on && self.current.load(Ordering::Relaxed) != self.id {
+            self.current.store(self.id, Ordering::Release);
+        }
     }
 
     /// Takes one sample of the frame `begin` started, `channel` being its place in it.
@@ -228,13 +242,15 @@ impl Side {
     }
 
     /// Lowers every band one `DECAY` step towards zero, for a stretch with no samples.
-    fn fall(&mut self) {
+    fn fall(&mut self, publish: bool) {
         for (band, level) in self.smoothed.iter_mut().enumerate() {
             *level = match *level * (1. - DECAY) {
                 lower if lower < FALLEN => 0.,
                 lower => lower,
             };
-            self.lane.set(band, *level);
+            if publish {
+                self.lane.set(band, *level);
+            }
         }
     }
 }
@@ -264,7 +280,7 @@ fn band_edges(rate: f32) -> Vec<usize> {
         .collect()
 }
 
-fn analyze(mut listener: Listener, spectrum: Spectrum) {
+fn analyze(mut listener: Listener, spectrum: Spectrum, id: usize) {
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(FFT_SIZE);
     let window = hann_window();
@@ -275,6 +291,7 @@ fn analyze(mut listener: Listener, spectrum: Spectrum) {
         left,
         right,
         listeners,
+        current,
         ..
     } = spectrum;
     let mut sides = [Side::new(left), Side::new(right)];
@@ -305,7 +322,8 @@ fn analyze(mut listener: Listener, spectrum: Spectrum) {
             let due = quiet.saturating_sub(hold).as_millis() / FALL_STEP.as_millis();
             while fallen < due {
                 fallen += 1;
-                sides.iter_mut().for_each(Side::fall);
+                let publish = current.load(Ordering::Acquire) == id;
+                sides.iter_mut().for_each(|side| side.fall(publish));
             }
             // Nothing arrives until someone listens, and `listen` wakes the thread for that.
             if listeners.load(Ordering::Relaxed) == 0 && sides.iter().all(Side::at_rest) {
@@ -352,6 +370,9 @@ fn analyze(mut listener: Listener, spectrum: Spectrum) {
             continue;
         }
         filled = 0;
+        if current.load(Ordering::Acquire) != id {
+            continue;
+        }
 
         for side in sides.iter_mut() {
             for ((slot, sample), weight) in buffer.iter_mut().zip(side.samples).zip(&window) {

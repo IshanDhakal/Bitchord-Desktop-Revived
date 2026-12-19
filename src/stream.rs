@@ -87,6 +87,14 @@ pub struct Refresh {
     pub(crate) once: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpgradeMode {
+    Better,
+    Lossless,
+    /// A saved preference missed on a later play. Only replace lossy audio.
+    DolbyFallback,
+}
+
 /// The container and codec a stream carries.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Format {
@@ -175,6 +183,8 @@ impl Drop for Shared {
 }
 
 pub struct Shared {
+    #[cfg(target_os = "macos")]
+    pub native: Option<Arc<crate::native_atmos::Source>>,
     inner: Mutex<Inner>,
     ready: Condvar,
     pub total: u64,
@@ -257,6 +267,8 @@ impl Shared {
             duration_ms,
             loudness_db,
             tempo: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            native: None,
             format,
             info,
             feed,
@@ -271,6 +283,17 @@ impl Shared {
     pub fn from_bytes(data: Vec<u8>, duration_ms: u64, loudness_db: Option<f32>) -> Arc<Self> {
         // Saved songs are AAC (downloads take that stream).
         Self::from_bytes_with_format(data, duration_ms, loudness_db, Format::Aac, None)
+    }
+
+    pub fn from_rendition(audio: crate::dash::Audio, loudness: Option<f32>, format: Format, info: Option<crate::hires::Info>) -> Arc<Self> {
+        let shared = Self::from_bytes_with_format(audio.pcm, audio.duration_ms, loudness, format, info);
+        #[cfg(target_os = "macos")]
+        let shared = {
+            let mut shared = shared;
+            Arc::get_mut(&mut shared).unwrap().native = audio.native;
+            shared
+        };
+        shared
     }
 
     /// A buffer that's already whole, in whatever container it was decoded to.
@@ -335,6 +358,22 @@ impl Shared {
     /// The first buffered block, if already loaded in memory (used for non-blocking header inspection).
     pub fn head_block(&self) -> Option<Bytes> {
         self.inner.lock().unwrap().blocks.first().cloned().flatten()
+    }
+
+    // The resolver, engine and published badge must agree about this exception
+    // to the quality ladder. A stereo downmix of Atmos isn't a lossless copy.
+    pub fn preferred_over(&self, other: &Self, mode: UpgradeMode) -> bool {
+        other.accepts(self.info.as_ref(), mode)
+    }
+
+    pub fn accepts(&self, candidate: Option<&crate::hires::Info>, mode: UpgradeMode) -> bool {
+        let Some(new) = candidate else { return false };
+        let current = self.info.as_ref().map_or(0, crate::hires::Info::rung);
+        match mode {
+            UpgradeMode::Better => new.rung() > current,
+            UpgradeMode::Lossless => new.lossless() && !new.atmos && (current == 3 || new.rung() > current),
+            UpgradeMode::DolbyFallback => new.atmos && current == 0,
+        }
     }
 
     /// Wait until the download stops, however it ends.

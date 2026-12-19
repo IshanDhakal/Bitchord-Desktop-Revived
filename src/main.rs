@@ -26,6 +26,8 @@ mod discord;
 mod discord_artwork;
 mod discord_link;
 mod dash;
+#[cfg(target_os = "macos")]
+mod native_atmos;
 mod downloads;
 mod hires;
 mod images;

@@ -18,7 +18,7 @@ use crate::audio::{AudioCmd, AudioHandle};
 use crate::link::Link;
 use crate::lyrics::{self, LyricsSet};
 use crate::model::{self, Card, Target, Thumb, Track, sized};
-use crate::stream::{self, Shared};
+use crate::stream::{self, Shared, UpgradeMode};
 use crate::{hires, innertube, jsc, providers, webmusic, ytdlp, ytm, ytmapi};
 
 pub enum Req {
@@ -580,8 +580,11 @@ pub enum Resp {
     PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration> },
     /// What `generation` is playing from a hi-res source (codec, rate, depth, size).
     AudioInfo { generation: u64, info: crate::hires::Info },
-    /// Whether `generation` is actively attempting to upgrade quality from hi-res addons.
-    UpgradingQuality { generation: u64, active: bool },
+    /// Whether an upgrade for `generation` is preparing a playable copy, and when it
+    /// stops, whether one actually handed off. Only a verified, worth-swapping copy
+    /// shows it; a search that finds nothing stays silent.
+    UpgradingQuality { generation: u64, active: bool, upgraded: bool },
+    SongQualityNotice { generation: u64, revision: u64, message: String },
     /// What `generation`'s decoder is being fed, whatever the source (stats for nerds).
     StreamStats { generation: u64, stats: stream::Stats },
     /// Play `generation` is the song version of the music video that was asked for
@@ -1011,6 +1014,75 @@ const UPGRADE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// its origin's sake (three lanes, not six — see `dash`), so the window has to
 /// cover a ~35 MB rendition walked at that pace, not just a cold resolve.
 const UPGRADE_ADDON_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+const ATMOS_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
+const ATMOS_RECHECKS: usize = 4;
+
+#[derive(Clone, Copy)]
+enum UpgradeRequest {
+    Automatic,
+    Manual,
+    AtmosRecheck,
+    Song(u64),
+    SavedFallback(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SongChoice {
+    Follow,
+    Once,
+    Always,
+}
+
+#[derive(Default)]
+struct SongQuality {
+    // Map both the queue entry and the playing upload to one song. Resetting
+    // it from either entry must remove the other entry's preference too.
+    saved: std::collections::BTreeMap<String, String>,
+    // A repeat, even of the same id, starts a new generation.
+    once: Option<u64>,
+}
+
+impl SongQuality {
+    fn load(value: &str) -> Self {
+        Self { saved: serde_json::from_str(value).unwrap_or_default(), once: None }
+    }
+
+    fn encode(&self) -> String {
+        serde_json::to_string(&self.saved).expect("song ids are strings")
+    }
+
+    fn choice(&self, generation: u64, id: &str) -> SongChoice {
+        if self.once == Some(generation) {
+            SongChoice::Once
+        } else if self.saved.contains_key(id) {
+            SongChoice::Always
+        } else {
+            SongChoice::Follow
+        }
+    }
+
+    fn choose(&mut self, generation: u64, id: &str, listed: &str, choice: SongChoice) {
+        self.once = (choice == SongChoice::Once).then_some(generation);
+        let song = self.saved.get(id).cloned().unwrap_or_else(|| id.to_owned());
+        if choice == SongChoice::Always {
+            self.saved.insert(id.to_owned(), song.clone());
+            self.saved.insert(listed.to_owned(), song);
+        } else {
+            self.saved.retain(|key, value| key != listed && *value != song);
+        }
+    }
+}
+
+/// How long the prepared upgrade waits for the audio engine to say it committed.
+/// Past it the command is left to see a dropped acknowledgement and stand down.
+const UPGRADE_ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn finish_upgrade_wait(rx: &mut tokio::sync::oneshot::Receiver<()>) -> bool {
+    // Close first: a send that won the race remains readable, and a later
+    // one must fail before we cancel the prepared decoder.
+    rx.close();
+    rx.try_recv().is_ok()
+}
 
 /// The playlists made lately, and when.
 type NewPlaylists = std::sync::Mutex<Vec<(String, std::time::Instant)>>;
@@ -1073,6 +1145,10 @@ pub struct Backend {
     visionos_hls: Arc<std::sync::atomic::AtomicBool>,
     /// The listener's hi-res addons, in the order their links were given.
     hires: Arc<std::sync::RwLock<Vec<Arc<hires::Client>>>>,
+    /// Which upgrade attempts hold the "Upgrading quality" indicator: aggregate, so
+    /// an overlapping attempt (a manual ask during the automatic one) ending can't
+    /// clear the one still preparing.
+    upgrading: Arc<std::sync::Mutex<UpgradeProgress>>,
     /// Music providers, ported from Mochy-Music: Monochrome's FLAC and JioSaavn's AAC.
     monochrome: Arc<providers::Monochrome>,
     jiosaavn: Arc<providers::JioSaavn>,
@@ -1081,6 +1157,7 @@ pub struct Backend {
     sources: Arc<std::sync::RwLock<Vec<(MusicSource, bool)>>>,
     /// Ask the addons for Dolby Atmos renditions when they offer one.
     atmos: Arc<std::sync::atomic::AtomicBool>,
+    song_quality: Arc<std::sync::Mutex<SongQuality>>,
     /// Play YouTube first and upgrade to hi-res in the background (see
     /// `set_disable_direct_stream`): the addons are still asked, but only once the
     /// song is already playing, and their copy takes over in place when one answers.
@@ -1154,7 +1231,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1861,7 +1938,7 @@ impl Backend {
                     if generation != self.audio.status.wanted_gen.load(Ordering::Acquire) { return Ok(None); }
                     self.gapless_started(track.id.clone(), generation);
                     if !crate::local::is_local(&track.id) {
-                        self.try_upgrade_hires(track.id.clone(), generation, track, false).await;
+                        self.upgrade_after_start(track.id.clone(), generation, track).await;
                     }
                     return Ok(None);
                 }
@@ -2715,7 +2792,7 @@ impl Backend {
                     if let Some((this, id, Some(track))) = upgrade.filter(|_| audio.status.wanted_gen.load(Ordering::Relaxed) == generation) {
                         let rt = this.rt.clone();
                         rt.spawn(async move {
-                            this.try_upgrade_hires(id, generation, track, false).await;
+                            this.upgrade_after_start(id, generation, track).await;
                         });
                     }
                 }
@@ -3060,7 +3137,7 @@ impl Backend {
             return None;
         }
         let (sources, track) = deferred;
-        self.from_hires(sources, track, hires::Lookup::Startup).await.map(|s| Found::Url(Source::HiRes, s))
+        self.lookup_hires(sources, track, hires::Lookup::Startup).await.map(|s| Found::Url(Source::HiRes, s))
     }
 
     fn start_stream(&self, video_id: &str, found: Found, prefetch: bool, deferred: DeferredAddons) -> Opened {
@@ -3070,7 +3147,7 @@ impl Backend {
         };
         // Atmos arrives already decoded: a complete buffer, no download to run.
         if let Some(data) = s.data {
-            return (Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format, s.info), source, deferred);
+            return (Shared::from_rendition(data, s.loudness_db, s.format, s.info), source, deferred);
         }
         match (&s.starts, &s.media) {
             (Some(starts), _) => log::info!("stream {video_id}: {} segments from {source:?}", starts.len()),
@@ -3313,7 +3390,7 @@ impl Backend {
                         if sources.is_empty() {
                             continue;
                         }
-                        let found = self.from_hires(&sources, track, lookup).await.map(|s| (Source::HiRes, s));
+                        let found = self.lookup_hires(&sources, track, lookup).await.map(|s| (Source::HiRes, s));
                         if found.is_none() && matches!(lookup, hires::Lookup::Playback | hires::Lookup::Prefetch) {
                             *deferred_addons = Some((sources, track.clone()));
                         }
@@ -3345,7 +3422,7 @@ impl Backend {
             && !prefetch
             && failed.is_empty()
             && let Some((sources, track)) = deferred_addons.take()
-            && let Some(stream) = self.from_hires(&sources, &track, hires::Lookup::Startup).await
+            && let Some(stream) = self.lookup_hires(&sources, &track, hires::Lookup::Startup).await
         {
             return Ok((Source::HiRes, stream));
         }
@@ -3534,7 +3611,7 @@ impl Backend {
 
     /// The listener's addons, searched together. Atmos leads when the preference is on,
     /// then hi-res/lossless; `None` when none of them has a copy (a miss, not a fault).
-    async fn from_hires(&self, sources: &[Arc<hires::Client>], track: &Track, lookup: hires::Lookup) -> Option<ResolvedStream> {
+    async fn lookup_hires(&self, sources: &[Arc<hires::Client>], track: &Track, lookup: hires::Lookup) -> Option<ResolvedStream> {
         let enabled;
         let sources = if matches!(lookup, hires::Lookup::Startup) {
             if !self.source_on(MusicSource::Addons) || self.disable_direct.load(Ordering::Relaxed) {
@@ -3549,10 +3626,19 @@ impl Backend {
         } else {
             sources
         };
-        let atmos = self.atmos.load(Ordering::Relaxed);
+        // Startup and prefetch are for a new play. Never carry a one-play
+        // override into a queued repeat of the same song.
+        let prefer_atmos = self.atmos.load(Ordering::Relaxed);
+        let atmos = prefer_atmos && !self.song_quality.lock().unwrap().saved.contains_key(&track.id);
         let http = self.http();
-        let budget = if matches!(lookup, hires::Lookup::Upgrade { .. }) { UPGRADE_ADDON_WAIT } else { HIRES_WAIT };
-        let found = hires::find(&http, sources, track, atmos, tokio::time::Instant::now() + budget, lookup).await;
+        let budget = if matches!(lookup, hires::Lookup::Upgrade { .. } | hires::Lookup::AtmosRecheck) { UPGRADE_ADDON_WAIT } else { HIRES_WAIT };
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut found = hires::find(&http, sources, track, atmos, deadline, lookup).await;
+        // Startup is the last source before a playback error. A saved preference
+        // shouldn't make a Dolby-only song unplayable.
+        if found.is_none() && prefer_atmos && !atmos && matches!(lookup, hires::Lookup::Startup) {
+            found = hires::find(&http, sources, track, true, deadline, lookup).await;
+        }
         let Some(found) = found else {
             log::info!("hi-res: no copy of \"{}\" on {} source(s)", track.title, sources.len());
             return None;
@@ -3733,6 +3819,83 @@ impl Backend {
         self.atmos.store(on, Ordering::Relaxed);
     }
 
+    pub fn load_lossless_songs(&self, saved: &str) {
+        *self.song_quality.lock().unwrap() = SongQuality::load(saved);
+    }
+
+    pub fn lossless_songs(&self) -> String {
+        self.song_quality.lock().unwrap().encode()
+    }
+
+    pub fn song_choice(&self, generation: u64, id: &str) -> SongChoice {
+        self.song_quality.lock().unwrap().choice(generation, id)
+    }
+
+    fn song_notice(&self, generation: u64, revision: u64, message: &str) {
+        let _ = self.tx.send(Resp::SongQualityNotice { generation, revision, message: message.to_owned() });
+        self.wake();
+    }
+
+    fn playing_lossless(&self, id: &str) -> bool {
+        self.current.lock().unwrap().as_ref().is_some_and(|(current, stream)| {
+            current == id && stream.info.as_ref().is_some_and(|i| !i.atmos && i.lossless())
+        })
+    }
+
+    pub fn choose_song_quality(&self, generation: u64, track: &Track, listed: &str, choice: SongChoice) {
+        if self.audio.status.wanted_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let revision = {
+            let mut prefs = self.song_quality.lock().unwrap();
+            prefs.choose(generation, &track.id, listed, choice);
+            self.audio.status.quality_revision.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        let want_lossless = choice != SongChoice::Follow;
+        let done = match choice {
+            SongChoice::Follow => tr!("player-format-reset"),
+            SongChoice::Once => tr!("player-format-playing"),
+            SongChoice::Always => tr!("player-format-saved"),
+        };
+        if want_lossless && self.playing_lossless(&track.id) {
+            self.song_notice(generation, revision, done);
+            return;
+        }
+        if !want_lossless {
+            self.song_notice(generation, revision, done);
+            if !self.atmos.load(Ordering::Relaxed) {
+                return;
+            }
+        } else {
+            self.upgrade_quality(&track.id);
+            self.upgrade_quality(listed);
+            self.song_notice(generation, revision, tr!("player-format-looking"));
+        }
+        let (this, track) = (self.clone(), track.clone());
+        self.rt.spawn(async move {
+            this.try_upgrade_hires(&track.id, generation, &track, UpgradeRequest::Song(revision)).await;
+            if want_lossless && !this.reverted.lock().unwrap().contains(&track.id) {
+                let switched = this.playing_lossless(&track.id);
+                // A failed one-play request shouldn't stay checked or block
+                // default upgrades. A saved preference still applies next time.
+                let revision = if !switched && choice == SongChoice::Once {
+                    let mut prefs = this.song_quality.lock().unwrap();
+                    let status = &this.audio.status;
+                    if status.wanted_gen.load(Ordering::Acquire) != generation
+                        || status.quality_revision.load(Ordering::Acquire) != revision
+                    {
+                        return;
+                    }
+                    prefs.once = None;
+                    status.quality_revision.fetch_add(1, Ordering::AcqRel) + 1
+                } else {
+                    revision
+                };
+                this.song_notice(generation, revision, if switched { done } else { tr!("player-format-unavailable") });
+            }
+        });
+    }
+
     /// Send a song back to YouTube audio: later plays of it skip the hi-res sources.
     pub fn revert_quality(&self, video_id: &str) {
         let mut reverted = self.reverted.lock().unwrap();
@@ -3755,53 +3918,106 @@ impl Backend {
         self.disable_direct.store(on, Ordering::Relaxed);
     }
 
+    async fn upgrade_after_start(&self, video_id: String, generation: u64, track: Track) {
+        let revision = self.audio.status.quality_revision.load(Ordering::Acquire);
+        let saved = self.song_choice(generation, &video_id) == SongChoice::Always;
+        self.try_upgrade_hires(&video_id, generation, &track, UpgradeRequest::Automatic).await;
+        if saved && revision == self.audio.status.quality_revision.load(Ordering::Acquire)
+            && generation == self.audio.status.wanted_gen.load(Ordering::Acquire)
+            && !self.reverted.lock().unwrap().contains(&video_id)
+            && !self.playing_lossless(&video_id)
+        {
+            // With YouTube-first enabled, a saved preference can miss before
+            // Dolby has even been requested. Never displace a lossless stream.
+            self.try_upgrade_hires(&video_id, generation, &track, UpgradeRequest::SavedFallback(revision)).await;
+            if !self.playing_lossless(&video_id) {
+                self.song_notice(generation, revision, tr!("player-format-unavailable"));
+            }
+        }
+        // An addon can start offering Atmos after a stereo copy has taken over.
+        // Only look in the held library and only for the song still playing.
+        for _ in 0..ATMOS_RECHECKS {
+            if !self.can_recheck_atmos(&video_id, generation) {
+                break;
+            }
+            tokio::time::sleep(ATMOS_RECHECK_INTERVAL).await;
+            if !self.can_recheck_atmos(&video_id, generation) {
+                break;
+            }
+            self.try_upgrade_hires(&video_id, generation, &track, UpgradeRequest::AtmosRecheck).await;
+        }
+    }
+
+    fn can_recheck_atmos(&self, video_id: &str, generation: u64) -> bool {
+        if generation != self.audio.status.wanted_gen.load(Ordering::Relaxed)
+            || !self.atmos.load(Ordering::Relaxed)
+            || self.song_choice(generation, video_id) != SongChoice::Follow
+            || !self.source_on(MusicSource::Addons)
+        {
+            return false;
+        }
+        let current = self.current.lock().unwrap();
+        current.as_ref().is_some_and(|(id, stream)| {
+            id == video_id && !stream.is_stopped()
+                && stream.info.as_ref().is_some_and(|info| !info.atmos && info.lossless())
+        })
+    }
+
     /// After playback starts, opportunistically look for a finer copy from the
     /// configured music sources (addons, Monochrome servers the listener added,
     /// Monochrome's built-in streamer, or JioSaavn) and upgrade the playing stream in
     /// place. Prepare useful answers as they arrive. A cold addon can still
     /// improve the copy later if it offers a higher quality tier.
-    async fn try_upgrade_hires(&self, video_id: String, generation: u64, track: Track, fresh: bool) {
+    async fn try_upgrade_hires(&self, video_id: &str, generation: u64, track: &Track, request: UpgradeRequest) {
+        let recheck = matches!(request, UpgradeRequest::AtmosRecheck);
+        let (revision, choice) = {
+            let prefs = self.song_quality.lock().unwrap();
+            (self.audio.status.quality_revision.load(Ordering::Acquire), prefs.choice(generation, video_id))
+        };
+        let fallback = matches!(request, UpgradeRequest::SavedFallback(_));
+        if matches!(request, UpgradeRequest::Song(r) | UpgradeRequest::SavedFallback(r) if r != revision)
+            || (recheck && choice != SongChoice::Follow)
+            || (fallback && (choice != SongChoice::Always || !self.atmos.load(Ordering::Relaxed)))
+        {
+            return;
+        }
+        let mode = if fallback { UpgradeMode::DolbyFallback } else if choice != SongChoice::Follow { UpgradeMode::Lossless } else { UpgradeMode::Better };
+        let lossless = mode == UpgradeMode::Lossless;
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             return;
         }
-        if self.reverted.lock().unwrap().contains(&video_id) {
+        if self.reverted.lock().unwrap().contains(video_id) {
             return;
         }
         // Snapshot the configured sources together: the upgrade can come from any of
         // them. YouTube is the fallback the user is already playing, so it's skipped.
-        let sources = self.sources.read().unwrap().clone();
+        let mut sources = self.sources.read().unwrap().clone();
+        if recheck || fallback {
+            sources.retain(|(kind, _)| *kind == MusicSource::Addons);
+        }
         let has_upgrade_path = sources.iter().any(|(kind, on)| *on && *kind != MusicSource::Youtube);
         if !has_upgrade_path {
             return;
         }
 
-        // YouTube has no Info (rung 0); Atmos (rung 3) has no possible upgrade.
-        let playing_rung = self.current.lock().unwrap().as_ref().and_then(|(_, s)| s.info.as_ref()).map(hires::Info::rung).unwrap_or(0);
-        if playing_rung == 3 {
+        // Only a song override can replace Atmos (rung 3) with stereo.
+        let playing_rung = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
+            .and_then(|(_, s)| s.info.as_ref()).map_or(0, hires::Info::rung);
+        if (playing_rung == 3 && !lossless) || (fallback && playing_rung != 0) {
             return;
         }
-
-        let _ = self.tx.send(Resp::UpgradingQuality { generation, active: true });
-        self.wake();
-        struct UpgradeGuard<'a> {
-            backend: &'a Backend,
-            generation: u64,
-        }
-        impl<'a> Drop for UpgradeGuard<'a> {
-            fn drop(&mut self) {
-                let _ = self.backend.tx.send(Resp::UpgradingQuality { generation: self.generation, active: false });
-                self.backend.wake();
-            }
-        }
-        let _guard = UpgradeGuard { backend: self, generation };
 
         let started = std::time::Instant::now();
         // Open each useful answer as it comes in. Slower lookups stay alive
         // so a better copy can still replace the one that starts first.
         let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
         let mut asks = tokio::task::JoinSet::new();
+        let lookup = match request {
+            UpgradeRequest::AtmosRecheck | UpgradeRequest::SavedFallback(_) => hires::Lookup::AtmosRecheck,
+            _ => hires::Lookup::Upgrade { fresh: matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)) },
+        };
         for (kind, on) in sources {
-            if !on || kind == MusicSource::Youtube {
+            if !on || kind == MusicSource::Youtube || (lossless && kind == MusicSource::JioSaavn) {
                 continue;
             }
             let (this, track) = (self.clone(), track.clone());
@@ -3809,10 +4025,18 @@ impl Backend {
             asks.spawn(async move {
                 if kind == MusicSource::Addons {
                     let clients = this.hires.read().unwrap().clone();
-                    let atmos = this.atmos.load(Ordering::Relaxed);
+                    let atmos = !lossless && this.atmos.load(Ordering::Relaxed);
                     let deadline = tokio::time::Instant::now() + UPGRADE_ADDON_WAIT;
-                    let (_tasks, mut found) = hires::lookup_tasks(&this.http(), &clients, &track, atmos, deadline, hires::Lookup::Upgrade { fresh });
-                    while let Ok(Some(stream)) = tokio::time::timeout_at(deadline, found.recv()).await {
+                    let (_tasks, mut found) = hires::lookup_tasks(&this.http(), &clients, &track, atmos, deadline, lookup);
+                    let mut until = deadline;
+                    while let Ok(Some(event)) = tokio::time::timeout_at(until, found.recv()).await {
+                        let stream = match event {
+                            hires::FindEvent::Ready(stream) => *stream,
+                            hires::FindEvent::Preparing(next) => {
+                                until = until.max(next);
+                                continue;
+                            }
+                        };
                         if send.send((Source::HiRes, Self::addon_stream(stream))).is_err() {
                             break;
                         }
@@ -3832,7 +4056,13 @@ impl Backend {
         }
         drop(send);
         loop {
-            if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+            if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
+                || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
+                || ((recheck || fallback) && !self.atmos.load(Ordering::Relaxed))
+                || self.reverted.lock().unwrap().contains(video_id)
+            {
+                asks.abort_all();
+                log::debug!("hi-res upgrade for {video_id} cancelled while waiting");
                 return;
             }
             let (source, stream_res) = match tokio::time::timeout(std::time::Duration::from_millis(250), answers.recv()).await {
@@ -3840,35 +4070,38 @@ impl Backend {
                 Ok(None) => break,
                 Err(_) => continue,
             };
-            let playing_rung = self.current.lock().unwrap().as_ref()
-                .and_then(|(_, shared)| shared.info.as_ref()).map_or(0, hires::Info::rung);
-            let rung = stream_res.info.as_ref().map_or(0, hires::Info::rung);
-            if rung > playing_rung {
-                self.install_upgrade(&video_id, generation, source, stream_res).await;
+            let worth = self.current.lock().unwrap().as_ref().is_some_and(|(id, playing)| {
+                id == video_id && playing.accepts(stream_res.info.as_ref(), mode)
+            });
+            if worth {
+                self.install_upgrade(video_id, generation, (source, stream_res), recheck, revision, mode).await;
+                if matches!(request, UpgradeRequest::Song(_)) && lossless && self.playing_lossless(video_id) {
+                    return;
+                }
                 log::debug!("hi-res upgrade candidate handled after {:?}", started.elapsed());
             }
         }
     }
 
-    async fn install_upgrade(&self, video_id: &str, generation: u64, source: Source, stream_res: ResolvedStream) {
+    async fn install_upgrade(&self, video_id: &str, generation: u64, (source, s): (Source, ResolvedStream), recheck: bool, revision: u64, mode: UpgradeMode) {
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             log::debug!("hi-res upgrade for {video_id} dropped: generation changed");
             return;
         }
-        if self.reverted.lock().unwrap().contains(video_id) {
+        if self.reverted.lock().unwrap().contains(video_id) || (recheck && !self.atmos.load(Ordering::Relaxed)) {
             log::debug!("hi-res upgrade for {video_id} dropped: reverted to YouTube");
             return;
         }
 
-        if let Some(info) = stream_res.info.as_ref() {
+        if let Some(info) = s.info.as_ref() {
             log::info!("{video_id}: upgrading to {} audio from {}", info.badge(), info.source);
         } else {
             log::info!("{video_id}: upgrading from {:?}", source);
         }
 
-        let (source, s) = (source, stream_res);
+        let mut progress = begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation);
         let shared = if let Some(data) = s.data {
-            Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format.clone(), s.info.clone())
+            Shared::from_rendition(data, s.loudness_db, s.format.clone(), s.info.clone())
         } else {
             let shared = s.buffer(false);
             let refresh = Some(self.refresher(source, video_id, &s));
@@ -3882,34 +4115,29 @@ impl Backend {
             ));
             shared
         };
-
-        let shared_decode = shared.clone();
         let status = self.audio.status.clone();
-        let seek_revision = status.seek_revision.load(Ordering::Acquire);
+        let start_revision = status.seek_revision.load(Ordering::Acquire);
+        let seekable = matches!(shared.format, stream::Format::DashFlac { .. }) || !status.position().is_zero();
+        let shared_decode = shared.clone();
         let mut prepare = tokio::task::spawn_blocking(move || {
-            let dash = matches!(shared_decode.format, stream::Format::DashFlac { .. });
-            let seekable = dash || !status.position().is_zero();
             let mut decoder = stream::decoder(shared_decode, seekable)?;
-            let mut at = status.position();
-            if seekable {
-                rodio::Source::try_seek(&mut decoder, at).map_err(|e| anyhow::anyhow!("seek: {e}"))?;
-            }
             if let stream::TrackDecoder::DashFlac(source) = &mut decoder {
-                // Keep the current audio playing until the target and the
-                // following fragment have arrived. Recheck the position after
-                // that wait, as it may now be in a different fragment.
+                // Buffer the next fragment, then follow any seek or playback advance.
                 for _ in 0..3 {
-                    source.warm_next()?;
-                    let live = status.position();
-                    if live.abs_diff(at) <= std::time::Duration::from_millis(100) {
-                        return Ok((decoder, at, seekable));
-                    }
-                    at = live;
+                    let (at, revision) = sample_playhead(&status);
                     rodio::Source::try_seek(source.as_mut(), at).map_err(|e| anyhow::anyhow!("seek: {e}"))?;
+                    source.warm_next()?;
+                    let (live, now) = sample_playhead(&status);
+                    if now == revision && live.abs_diff(at) <= std::time::Duration::from_millis(100) {
+                        return Ok((decoder, at, seekable, revision));
+                    }
                 }
                 anyhow::bail!("the DASH buffer could not catch up to playback");
             }
-            Ok::<_, anyhow::Error>((decoder, at, seekable))
+            let (at, revision) = position_handoff(&status, seekable, start_revision, &mut |at| {
+                rodio::Source::try_seek(&mut decoder, at).map_err(|e| anyhow::anyhow!("seek: {e}"))
+            })?;
+            Ok::<_, anyhow::Error>((decoder, at, seekable, revision))
         });
         let deadline = tokio::time::Instant::now() + UPGRADE_ADDON_WAIT;
         let res = loop {
@@ -3917,6 +4145,7 @@ impl Backend {
                 result = &mut prepare => break result,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
                     if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
+                        || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
                         || tokio::time::Instant::now() >= deadline
                     {
                         shared.cancel();
@@ -3926,7 +4155,7 @@ impl Backend {
             }
         };
 
-        let (decoder, actual_pos, seekable) = match res {
+        let (decoder, actual_pos, seekable, seek) = match res {
             Ok(Ok(tuple)) => tuple,
             Ok(Err(e)) => {
                 shared.cancel();
@@ -3940,34 +4169,62 @@ impl Backend {
             }
         };
 
-        // Keep the rung check, state update and audio command ordered together:
-        // another attempt may have installed a finer copy while this one decoded.
-        let mut current = self.current.lock().unwrap();
-        let reverted = self.reverted.lock().unwrap();
-        let still_finer = current.as_ref().is_some_and(|(id, playing)| {
-            id == video_id && shared.info.as_ref().map_or(0, hires::Info::rung) > playing.info.as_ref().map_or(0, hires::Info::rung)
-        });
-        if !still_finer || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
-            || self.audio.status.seek_revision.load(Ordering::Acquire) != seek_revision || reverted.contains(video_id)
+        if mode == UpgradeMode::Lossless {
+            let spec = decoder.source_spec(&shared);
+            if !spec.lossless || spec.atmos || spec.downmixed {
+                shared.cancel();
+                return;
+            }
+        }
+        // What the badge will say, and the stats, read while the decoder is ours.
+        let mut published_info = shared.info.clone();
+        if let Some(info) = published_info.as_mut() {
+            info.sample_rate = Some(rodio::Source::sample_rate(&decoder).get());
+            info.channels = Some(rodio::Source::channels(&decoder).get() as u8);
+        }
+        let stats = stream::Stats::of(&shared, &decoder);
+
+        if (recheck && !self.can_recheck_atmos(video_id, generation))
+            || (mode == UpgradeMode::DolbyFallback && !self.atmos.load(Ordering::Relaxed))
+            || self.reverted.lock().unwrap().contains(video_id)
         {
             shared.cancel();
             return;
         }
+        // The engine is the one that can still reject (a seek landed, a gapless
+        // track is queued, a better copy got there first); publish only once it
+        // says it committed.
+        let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
+        self.audio.send(AudioCmd::Upgrade { generation, decoder, shared: shared.clone(), at: actual_pos, seekable, seek, accepted: Some(accepted_tx), revision, mode });
+        let accepted = match tokio::time::timeout(UPGRADE_ACCEPT_WAIT, &mut accepted_rx).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+            // The engine may have answered just as the wait expired.
+            Err(_) => finish_upgrade_wait(&mut accepted_rx),
+        };
+        if !accepted {
+            shared.cancel();
+            log::info!("{video_id}: the audio engine didn't take the upgrade; keeping the playing copy");
+            return;
+        }
 
+        let mut current = self.current.lock().unwrap();
+        let reverted = self.reverted.lock().unwrap();
+        let active = current.as_ref().filter(|(id, _)| id == video_id).map(|(_, s)| s.as_ref());
+        if !publish_upgrade(accepted, &shared, active, mode)
+            || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
+            || reverted.contains(video_id)
+        {
+            log::debug!("hi-res upgrade for {video_id} dropped after the engine took it: a better copy or another song won");
+            return;
+        }
         *current = Some((video_id.to_owned(), shared.clone()));
-        if let Some(mut info) = shared.info.clone() {
-            info.sample_rate = Some(rodio::Source::sample_rate(&decoder).get());
-            info.channels = Some(rodio::Source::channels(&decoder).get() as u8);
+        // Committed and published: the indicator's end may now say an upgrade happened.
+        progress.succeed();
+        if let Some(info) = published_info {
             let _ = self.tx.send(Resp::AudioInfo { generation, info });
         }
-        let _ = self.tx.send(Resp::StreamStats { generation, stats: stream::Stats::of(&shared, &decoder) });
-        self.audio.send(AudioCmd::Upgrade {
-            generation,
-            decoder,
-            shared,
-            at: actual_pos,
-            seekable,
-        });
+        let _ = self.tx.send(Resp::StreamStats { generation, stats });
         drop(reverted);
         drop(current);
         self.wake();
@@ -3985,11 +4242,14 @@ impl Backend {
         let Some(track) = track else { return };
         let this = self.clone();
         self.rt.spawn(async move {
-            // The listener asked by hand, so the addons' cached stream answers are
+            // The listener asked by hand, so cached search and stream answers are
             // skipped: a retry must be able to recover from an addon that answered
             // while one of its backends was unavailable (the Android app's
             // `clearCompletedTrackCalls` for its manual upgrade).
-            this.try_upgrade_hires(video_id, generation, track, true).await;
+            this.try_upgrade_hires(&video_id, generation, &track, UpgradeRequest::Manual).await;
+            // Nothing verified (or an overlapping attempt is still preparing):
+            // close the manual ask without clearing the other attempt.
+            transition(&this.upgrading, &this.tx, &this.wake, generation, |state| state.hint(generation));
         });
     }
 
@@ -4125,6 +4385,201 @@ impl Backend {
 /// `YTM_REPORT_PLAYS` is set.
 fn reports_plays() -> bool {
     std::env::var_os("YTM_BACKGROUND").is_none() || std::env::var_os("YTM_REPORT_PLAYS").is_some()
+}
+
+/// How far a prepared, non-seekable decoder may be behind the playhead: Tempo
+/// discards that much from the start, which is cheap; more means a seek or a stall,
+/// and the handoff is rejected instead.
+const MAX_HANDOFF_SKIP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Where a ready decoder should start. The playhead is read *after* the decoder is
+/// ready, so a seek or pause during preparation is seen; a seek that lands while we
+/// position the decoder is followed up to three times, then the handoff is rejected
+/// rather than fighting the listener. A decoder that can't seek rejects a landed
+/// seek instead of decoding from the start to reach it.
+fn position_handoff(
+    status: &crate::audio::AudioStatus,
+    seekable: bool,
+    start_revision: u64,
+    seek: &mut dyn FnMut(std::time::Duration) -> anyhow::Result<()>,
+) -> anyhow::Result<(std::time::Duration, u64)> {
+    let (mut target, mut expected) = sample_playhead(status);
+    if !seekable {
+        // A non-seekable decoder starts at the song's beginning: a landed seek is
+        // the listener's and is rejected, and a large natural advance is not worth
+        // decoding from the start to reach.
+        anyhow::ensure!(expected == start_revision, "the listener seeked while the upgrade was prepared");
+        anyhow::ensure!(target <= MAX_HANDOFF_SKIP, "the upgrade was prepared too late to hand off");
+        return Ok((target, expected));
+    }
+    // Once the decoder has moved, a retry must move it again even back to zero:
+    // skipping the seek would leave it at the old spot while reporting the new one.
+    let mut moved = false;
+    for _ in 0..3 {
+        if moved || !target.is_zero() {
+            seek(target)?;
+            moved = true;
+        }
+        let (now, landed) = sample_playhead(status);
+        if landed == expected {
+            return Ok((target, expected));
+        }
+        expected = landed;
+        target = now;
+    }
+    anyhow::bail!("the listener kept seeking while the upgrade was prepared")
+}
+
+/// The playhead and the revision it belongs to, sampled coherently: the audio
+/// thread writes the position before it bumps the revision (Release), so the
+/// revision is read first (Acquire) and confirmed after the position. If seeks
+/// keep landing, the last sample is revision-first, which can only pair a new
+/// position with an old revision, never the reverse: the engine rejects it.
+fn sample_playhead(status: &crate::audio::AudioStatus) -> (std::time::Duration, u64) {
+    for _ in 0..3 {
+        let before = status.seek_revision.load(Ordering::Acquire);
+        let pos = status.position_smooth();
+        let after = status.seek_revision.load(Ordering::Acquire);
+        if before == after {
+            return (pos, after);
+        }
+    }
+    let revision = status.seek_revision.load(Ordering::Acquire);
+    (status.position_smooth(), revision)
+}
+
+/// The upgrade indicator's aggregate state: every attempt holding it, so an
+/// overlapping attempt ending can't clear one still preparing.
+#[derive(Default)]
+struct UpgradeProgress {
+    generation: u64,
+    attempts: std::collections::HashSet<u64>,
+    next: u64,
+    upgraded: bool,
+}
+
+enum UpgradeEvent {
+    Show,
+    Hide { upgraded: bool },
+}
+
+impl UpgradeProgress {
+    /// Hold the indicator for one attempt; `Some(Show)` when it wasn't shown.
+    /// A late attempt from the song before never resets the newer song's state.
+    fn begin(&mut self, generation: u64) -> (u64, Option<UpgradeEvent>) {
+        let id = self.next;
+        self.next += 1;
+        if generation < self.generation {
+            return (id, None);
+        }
+        if generation > self.generation {
+            self.generation = generation;
+            self.attempts.clear();
+            self.upgraded = false;
+        }
+        let show = self.attempts.is_empty();
+        self.attempts.insert(id);
+        (id, show.then_some(UpgradeEvent::Show))
+    }
+
+    /// Release one attempt; `Some(Hide)` when none is left. An attempt from an
+    /// older generation is ignored: the song changed and the UI reset already.
+    fn end(&mut self, generation: u64, id: u64, upgraded: bool) -> Option<UpgradeEvent> {
+        if self.generation != generation {
+            return None;
+        }
+        self.upgraded |= upgraded;
+        self.attempts.remove(&id);
+        if !self.attempts.is_empty() {
+            return None;
+        }
+        Some(UpgradeEvent::Hide { upgraded: std::mem::take(&mut self.upgraded) })
+    }
+
+    /// A manual ask that never reached a verified copy still ends its feedback:
+    /// hide when nothing else holds the indicator. A duplicate hide is harmless,
+    /// the UI takes the ask once.
+    fn hint(&mut self, generation: u64) -> Option<UpgradeEvent> {
+        // A late ask from the song before answers nothing and touches nothing.
+        if generation < self.generation {
+            return None;
+        }
+        // A manual ask on a new song isn't held up by the last song's slow attempt.
+        if generation > self.generation {
+            self.generation = generation;
+            self.attempts.clear();
+            self.upgraded = false;
+        }
+        self.attempts.is_empty().then_some(UpgradeEvent::Hide { upgraded: false })
+    }
+}
+
+/// One attempt's hold on the indicator; dropping it releases the hold.
+struct UpgradeAttempt {
+    state: Arc<std::sync::Mutex<UpgradeProgress>>,
+    tx: Sender<Resp>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    generation: u64,
+    id: u64,
+    upgraded: bool,
+}
+
+impl UpgradeAttempt {
+    /// The copy actually handed off: the indicator's end may say so.
+    fn succeed(&mut self) {
+        self.upgraded = true;
+    }
+}
+
+impl UpgradeEvent {
+    fn resp(self, generation: u64) -> Resp {
+        match self {
+            Self::Show => Resp::UpgradingQuality { generation, active: true, upgraded: false },
+            Self::Hide { upgraded } => Resp::UpgradingQuality { generation, active: false, upgraded },
+        }
+    }
+}
+
+impl Drop for UpgradeAttempt {
+    fn drop(&mut self) {
+        transition(&self.state, &self.tx, &self.wake, self.generation, |state| state.end(self.generation, self.id, self.upgraded));
+    }
+}
+
+/// Run one transition and enqueue its event while the state stays locked, so two
+/// attempts on different threads can't enqueue their Show/Hide out of order. The
+/// wake runs after the lock is released.
+fn transition(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>, wake: &Arc<dyn Fn() + Send + Sync>, generation: u64, change: impl FnOnce(&mut UpgradeProgress) -> Option<UpgradeEvent>) {
+    let wake = wake.clone();
+    let announced = {
+        let mut state = state.lock().unwrap();
+        let Some(event) = change(&mut state) else { return };
+        let _ = tx.send(event.resp(generation));
+        true
+    };
+    if announced {
+        wake();
+    }
+}
+
+/// Hold the "Upgrading quality" indicator for one attempt. The event goes out only
+/// when the aggregate becomes visible, so an overlapping attempt can't clear one
+/// that is still preparing.
+fn begin_upgrade(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>, wake: &Arc<dyn Fn() + Send + Sync>, generation: u64) -> UpgradeAttempt {
+    let mut id = 0;
+    transition(state, tx, wake, generation, |progress| {
+        let (begun, event) = progress.begin(generation);
+        id = begun;
+        event
+    });
+    UpgradeAttempt { state: state.clone(), tx: tx.clone(), wake: wake.clone(), generation, id, upgraded: false }
+}
+
+/// Whether a committed upgrade may be published: the engine accepted it, and the
+/// active stream is still no better (a concurrent upgrade may have installed a
+/// finer copy while this one waited for its acknowledgement).
+fn publish_upgrade(accepted: bool, new: &Shared, active: Option<&Shared>, mode: UpgradeMode) -> bool {
+    accepted && active.is_some_and(|active| new.preferred_over(active, mode))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4265,7 +4720,7 @@ struct ResolvedStream {
     /// How this source takes byte ranges.
     ranging: stream::Ranging,
     /// Already-decoded audio (Dolby Atmos out of DASH): no download to run.
-    data: Option<Vec<u8>>,
+    data: Option<crate::dash::Audio>,
     selection: Option<RefreshSelection>,
 }
 
@@ -4732,5 +5187,252 @@ mod download_queue_tests {
         assert_eq!(q.more_workers(), 0);
         while q.next().is_some() {}
         assert_eq!(q.workers, DOWNLOADS_AT_ONCE.min(3) - 1);
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn an_expired_handoff_cannot_be_committed_after_the_stream_is_cancelled() {
+        let (send, mut wait) = tokio::sync::oneshot::channel();
+        assert!(!finish_upgrade_wait(&mut wait));
+        assert!(send.send(()).is_err(), "engine still allowed to take the cancelled decoder");
+        let (send, mut wait) = tokio::sync::oneshot::channel();
+        send.send(()).unwrap();
+        assert!(finish_upgrade_wait(&mut wait), "an already committed handoff must stand");
+    }
+
+    #[test]
+    fn lossless_choice_follows_the_play_or_saved_song_only() {
+        use SongChoice::*;
+        let mut prefs = SongQuality::default();
+        prefs.choose(7, "song", "video", Once);
+        assert_eq!(prefs.choice(7, "song"), Once);
+        assert_eq!(prefs.choice(8, "song"), Follow);
+        assert!(prefs.saved.is_empty());
+        prefs.choose(7, "song", "video", Always);
+        let mut restored = SongQuality::load(&prefs.encode());
+        assert_eq!(restored.choice(9, "video"), Always);
+        assert_eq!(restored.choice(10, "song"), Always);
+        assert_eq!(restored.choice(11, "next"), Follow);
+        restored.choose(10, "song", "video", Follow);
+        assert!(restored.saved.is_empty());
+        assert_eq!(restored.choice(10, "song"), Follow);
+    }
+
+    #[test]
+    fn resetting_the_song_also_clears_its_saved_video_alias() {
+        let mut prefs = SongQuality::default();
+        prefs.choose(1, "song", "video", SongChoice::Always);
+        prefs.choose(2, "other", "other", SongChoice::Always);
+        let mut prefs = SongQuality::load(&prefs.encode());
+        prefs.choose(3, "song", "song", SongChoice::Follow);
+        assert_eq!(prefs.choice(4, "video"), SongChoice::Follow);
+        assert_eq!(prefs.choice(4, "other"), SongChoice::Always);
+    }
+
+    #[test]
+    fn only_lossless_can_replace_dolby_when_requested() {
+        let mut joc = info("E-AC-3", Some(768));
+        joc.atmos = true;
+        let dolby = Shared::new(0, 0, None, stream::Format::Aac, Some(joc), false);
+        let flac = playing("FLAC", None, 0, 0);
+        let aac = playing("AAC", Some(320), 0, 0);
+        let bed = playing("E-AC-3", Some(769), 0, 0);
+        assert!(!bed.preferred_over(&aac, UpgradeMode::Better));
+        assert!(!bed.preferred_over(&flac, UpgradeMode::Better));
+        assert!(dolby.preferred_over(&bed, UpgradeMode::Better));
+        assert!(!flac.preferred_over(&dolby, UpgradeMode::Better));
+        assert!(flac.preferred_over(&dolby, UpgradeMode::Lossless));
+        assert!(!aac.preferred_over(&dolby, UpgradeMode::Lossless));
+        assert!(!dolby.preferred_over(&flac, UpgradeMode::Lossless));
+        assert!(dolby.preferred_over(&flac, UpgradeMode::Better));
+        assert!(!flac.preferred_over(&flac, UpgradeMode::Lossless));
+        assert!(!publish_upgrade(false, &flac, Some(&dolby), UpgradeMode::Lossless));
+        assert!(publish_upgrade(true, &flac, Some(&dolby), UpgradeMode::Lossless));
+        assert!(!dolby.preferred_over(&flac, UpgradeMode::DolbyFallback));
+        assert!(dolby.preferred_over(&aac, UpgradeMode::DolbyFallback));
+        assert!(!aac.preferred_over(&dolby, UpgradeMode::DolbyFallback));
+    }
+
+    fn info(codec: &str, bitrate_kbps: Option<u32>) -> hires::Info {
+        hires::Info {
+            source: "Addon".into(),
+            host: "example".into(),
+            codec: codec.into(),
+            quality: String::new(),
+            bitrate_kbps,
+            sample_rate: None,
+            bit_depth: None,
+            channels: None,
+            atmos: false,
+            size: 1,
+            duration_ms: 1,
+        }
+    }
+
+    fn playing(codec: &str, bitrate: Option<u32>, total: u64, duration_ms: u64) -> std::sync::Arc<Shared> {
+        Shared::new(total, duration_ms, None, stream::Format::Aac, Some(info(codec, bitrate)), false)
+    }
+
+    #[test]
+    fn overlapping_attempts_share_one_indicator_and_stale_ones_are_ignored() {
+        let mut progress = UpgradeProgress::default();
+        let (a, show) = progress.begin(7);
+        assert!(matches!(show, Some(UpgradeEvent::Show)));
+        let (b, show) = progress.begin(7);
+        assert!(show.is_none());
+        // a succeeded, but b still prepares: no hide yet, and the success is kept.
+        assert!(progress.end(7, a, true).is_none());
+        assert!(matches!(progress.end(7, b, false), Some(UpgradeEvent::Hide { upgraded: true })));
+        // A new generation resets the aggregate; an old attempt's end is ignored.
+        let (c, show) = progress.begin(8);
+        assert!(matches!(show, Some(UpgradeEvent::Show)));
+        assert!(progress.end(7, c, false).is_none());
+        assert!(matches!(progress.end(8, c, false), Some(UpgradeEvent::Hide { upgraded: false })));
+    }
+
+    #[test]
+    fn a_seek_landing_during_handoff_positioning_is_followed() {
+        let status = crate::audio::AudioStatus::default();
+        status.set_position(30_000);
+        let mut seeks = Vec::new();
+        let mut seek = |at| {
+            seeks.push(at);
+            if seeks.len() == 1 {
+                // The listener seeks to 100 s while the first seek is in flight.
+                status.set_position(100_000);
+                status.seek_revision.fetch_add(1, Ordering::Release);
+            }
+            Ok(())
+        };
+        let (target, revision) = position_handoff(&status, true, 0, &mut seek).unwrap();
+        assert_eq!(target, Duration::from_secs(100));
+        assert_eq!(revision, 1);
+        assert_eq!(seeks, [Duration::from_secs(30), Duration::from_secs(100)]);
+    }
+
+    #[test]
+    fn a_rewind_to_zero_during_handoff_repositions_the_decoder() {
+        let status = crate::audio::AudioStatus::default();
+        status.set_position(30_000);
+        let mut decoder_at = Duration::from_secs(30);
+        let mut seeks = Vec::new();
+        let mut seek = |at| {
+            seeks.push(at);
+            decoder_at = at;
+            if seeks.len() == 1 {
+                // The listener goes back to the start while the 30 s seek is in flight.
+                status.set_position(0);
+                status.seek_revision.fetch_add(1, Ordering::Release);
+            }
+            Ok(())
+        };
+        let (target, revision) = position_handoff(&status, true, 0, &mut seek).unwrap();
+        // The retry seeks the already-moved decoder back to zero instead of skipping it.
+        assert_eq!(seeks, [Duration::from_secs(30), Duration::ZERO]);
+        assert_eq!(decoder_at, Duration::ZERO);
+        assert_eq!(target, Duration::ZERO);
+        assert_eq!(revision, 1);
+    }
+
+    #[test]
+    fn a_listener_who_keeps_seeking_rejects_the_handoff_instead_of_looping() {
+        let status = crate::audio::AudioStatus::default();
+        status.set_position(10_000);
+        let mut calls = 0;
+        let mut seek = |_at| {
+            calls += 1;
+            status.set_position(status.position().as_millis() as u64 + 1_000);
+            status.seek_revision.fetch_add(1, Ordering::Release);
+            Ok(())
+        };
+        assert!(position_handoff(&status, true, 0, &mut seek).is_err());
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn a_non_seekable_decoder_rejects_a_landed_seek_but_takes_natural_advance() {
+        let status = crate::audio::AudioStatus::default();
+        status.set_position(2_000);
+        let (target, revision) = position_handoff(&status, false, 0, &mut |_| panic!("must not seek")).unwrap();
+        assert_eq!(target, Duration::from_secs(2));
+        assert_eq!(revision, 0);
+
+        status.seek_revision.fetch_add(1, Ordering::Release);
+        assert!(position_handoff(&status, false, 0, &mut |_| panic!("must not seek")).is_err());
+    }
+
+    #[test]
+    fn a_paused_stream_hands_off_where_it_stopped() {
+        let status = crate::audio::AudioStatus::default();
+        status.set_position(42_000);
+        let mut sought = None;
+        let (target, _) = position_handoff(&status, true, 0, &mut |at| {
+            sought = Some(at);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(target, Duration::from_secs(42));
+        assert_eq!(sought, Some(Duration::from_secs(42)));
+    }
+
+    #[test]
+    fn a_manual_ask_without_a_verified_copy_still_closes_itself() {
+        let mut progress = UpgradeProgress::default();
+        let (a, _) = progress.begin(3);
+        assert!(matches!(progress.end(3, a, false), Some(UpgradeEvent::Hide { upgraded: false })));
+        // Nothing held: the hint closes a manual ask that never got that far.
+        assert!(matches!(progress.hint(3), Some(UpgradeEvent::Hide { upgraded: false })));
+        // A live attempt is not cleared by a stale manual ask.
+        let (_b, _) = progress.begin(3);
+        assert!(progress.hint(3).is_none());
+    }
+
+    #[test]
+    fn a_committed_upgrade_publishes_only_if_it_is_still_the_best() {
+        let active = playing("AAC", Some(192), 0, 0);
+        let better = playing("FLAC", None, 0, 0);
+        let worse = playing("MP3", Some(128), 0, 0);
+        assert!(publish_upgrade(true, &better, Some(&active), UpgradeMode::Better));
+        assert!(!publish_upgrade(false, &better, Some(&active), UpgradeMode::Better));
+        assert!(!publish_upgrade(true, &worse, Some(&active), UpgradeMode::Better));
+        assert!(!publish_upgrade(true, &better, None, UpgradeMode::Better));
+        // A same-rung copy is not published over the one already playing.
+        assert!(!publish_upgrade(true, &playing("FLAC", None, 0, 0), Some(&better), UpgradeMode::Better));
+    }
+
+    #[test]
+    fn progress_events_follow_the_aggregate_in_order() {
+        let state = Arc::new(std::sync::Mutex::new(UpgradeProgress::default()));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let a = begin_upgrade(&state, &tx, &wake, 4);
+        assert!(matches!(rx.try_recv().unwrap(), Resp::UpgradingQuality { generation: 4, active: true, upgraded: false }));
+        let b = begin_upgrade(&state, &tx, &wake, 4);
+        // One attempt ending doesn't hide the indicator another still holds.
+        assert!(rx.try_recv().is_err());
+        drop(a);
+        assert!(rx.try_recv().is_err());
+        drop(b);
+        assert!(matches!(rx.try_recv().unwrap(), Resp::UpgradingQuality { generation: 4, active: false, upgraded: false }));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_late_attempt_from_the_old_song_cannot_reset_the_new_one() {
+        let mut progress = UpgradeProgress::default();
+        // The new song begins.
+        let (new, show) = progress.begin(9);
+        assert!(matches!(show, Some(UpgradeEvent::Show)));
+        // A late hint and begin from the old song change nothing.
+        assert!(progress.hint(8).is_none());
+        let (_old, show) = progress.begin(8);
+        assert!(show.is_none());
+        // The new attempt still completes into exactly one Hide.
+        assert!(matches!(progress.end(9, new, true), Some(UpgradeEvent::Hide { upgraded: true })));
     }
 }

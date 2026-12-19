@@ -1321,6 +1321,7 @@ impl App {
         backend.set_hires_source(&hires_on.join("\n"));
         let prefer_atmos = get("prefer_atmos").is_some_and(|v| v == "1");
         backend.set_prefer_atmos(prefer_atmos);
+        backend.load_lossless_songs(&get("lossless_songs").unwrap_or_default());
         let show_nerd_stats = get("show_nerd_stats").is_some_and(|v| v == "1");
         // The fork's own default: start every song from YouTube at once and swap the
         // hi-res copy in when a source answers. A save that turned it off ("0") keeps it off.
@@ -3329,6 +3330,7 @@ impl eframe::App for App {
         storage.set_string("hires_source", hires_source);
         storage.set_string("hires_disabled", hires_disabled);
         storage.set_string("prefer_atmos", b(self.prefer_atmos));
+        storage.set_string("lossless_songs", self.backend.lossless_songs());
         storage.set_string("show_nerd_stats", b(self.show_nerd_stats));
         storage.set_string("disable_direct_stream", b(self.disable_direct_stream));
         storage.set_string("jiosaavn", b(self.jiosaavn));

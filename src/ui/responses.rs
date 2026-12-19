@@ -924,8 +924,11 @@ impl App {
                 // The stream that answered may already have been skipped past.
                 if generation == self.generation {
                     self.audio_info = Some((generation, info));
-                    self.upgrading_quality = false;
-                    self.upgrade_asked = false;
+                    // A verified upgrade's handoff publishes its quality here; the
+                    // progress event that follows says whether any attempt is left.
+                    if self.upgrading_quality {
+                        self.upgrade_asked = false;
+                    }
                 }
             }
             Resp::StreamStats { generation, stats } => {
@@ -933,14 +936,18 @@ impl App {
                     self.stream_stats = Some((generation, stats));
                 }
             }
-            Resp::UpgradingQuality { generation, active } => {
-                if generation == self.generation {
-                    self.upgrading_quality = active;
-                    // The player's "Upgrade quality" ends here one way or the other: a
-                    // stream would have announced itself first, so this one had nothing.
-                    if !active && std::mem::take(&mut self.upgrade_asked) && self.audio_info.is_none() {
-                        self.toast("None of your hi-res sources has a copy of this song.");
-                    }
+            Resp::SongQualityNotice { generation, revision, message } => {
+                if generation == self.generation && revision == self.audio.status.quality_revision.load(std::sync::atomic::Ordering::Acquire) {
+                    self.toast(message);
+                }
+            }
+            Resp::UpgradingQuality { generation, active, upgraded } => {
+                if generation == self.generation
+                    && note_upgrade(&mut self.upgrading_quality, &mut self.upgrade_asked, active, upgraded)
+                {
+                    // Only a manual ask speaks; a background search that found
+                    // nothing stays silent.
+                    self.toast(tr!("player-quality-missing"));
                 }
             }
             Resp::ServerQueue(q) => self.adopt_server_queue(q),
@@ -1512,6 +1519,21 @@ pub(super) fn drop_banned_shelves(shelves: Vec<crate::model::Shelf>, banned: &[S
         .collect()
 }
 
+/// Apply an upgrade-progress event. Returns whether the listener should be told
+/// nothing was found: only a manual ask that never upgraded speaks, and only once.
+fn note_upgrade(upgrading: &mut bool, asked: &mut bool, active: bool, upgraded: bool) -> bool {
+    *upgrading = active;
+    if active {
+        return false;
+    }
+    if upgraded {
+        *asked = false;
+        false
+    } else {
+        std::mem::take(asked)
+    }
+}
+
 /// When a song failed because of the account (Premium-only, or needs signing in),
 /// the message to show instead of skipping: the rest of an album like that fails the
 /// same way.
@@ -1568,6 +1590,31 @@ fn keep_suggested_target(target: &Target, show_podcasts: bool, hide_explicit: bo
         Target::Playlist(id) if crate::ytm::list_id(id) != id => show_podcasts,
         Target::Song(t) => !hide_explicit || !t.explicit,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod upgrade_progress_tests {
+    use super::note_upgrade;
+
+    #[test]
+    fn an_upgrade_event_only_speaks_when_a_manual_ask_found_nothing() {
+        let (mut upgrading, mut asked) = (false, false);
+        // A background search that found nothing: silent.
+        assert!(!note_upgrade(&mut upgrading, &mut asked, false, false));
+        assert!(!upgrading);
+        // A verified copy being prepared shows; the handoff ends it as a success.
+        assert!(!note_upgrade(&mut upgrading, &mut asked, true, false));
+        assert!(upgrading);
+        asked = true;
+        assert!(!note_upgrade(&mut upgrading, &mut asked, false, true));
+        assert!(!upgrading && !asked);
+        // A manual ask that never found a copy says so once.
+        asked = true;
+        assert!(note_upgrade(&mut upgrading, &mut asked, false, false));
+        assert!(!asked);
+        // And a duplicate end from the same ask doesn't say it twice.
+        assert!(!note_upgrade(&mut upgrading, &mut asked, false, false));
     }
 }
 
