@@ -540,6 +540,9 @@ pub struct Mini {
     wanted: Option<bool>,
     /// When the current layout appeared, for its fade-in.
     shown_at: f64,
+    /// The window is hidden while the pill turns back into the full window, so the frame
+    /// Windows gives it again never shows at the pill's size. Shown when the switch ends.
+    cloaked: bool,
     /// The scale the size limits were last sent at: winit keeps them in pixels.
     limits_scale: Option<f32>,
     screens: Screens,
@@ -619,6 +622,7 @@ impl Mini {
             switch: None,
             wanted: None,
             shown_at: f64::NEG_INFINITY,
+            cloaked: false,
             limits_scale: None,
             screens: SYSTEM,
             restored_max: None,
@@ -711,7 +715,9 @@ impl Mini {
             return;
         }
         let shape = region(rect.translate(-ctx.content_rect().min.to_vec2()), radius, ctx.pixels_per_point());
-        if self.shape == Some(shape) || crate::fullscreen::set_window_shape(Some(shape)) {
+        // Applied again if the window lost its region, and not counted as applied before
+        // the window handle is known.
+        if (self.shape == Some(shape) && crate::fullscreen::window_shaped()) || crate::fullscreen::set_window_shape(Some(shape)) {
             self.shape = Some(shape);
             self.shape_retry = None;
         } else {
@@ -958,6 +964,11 @@ impl Mini {
             }
         }
         self.keep_shape(ctx, now, !minimized && !maximized);
+        // Whichever way a switch ended, or if none is left, the window is shown again.
+        if self.cloaked && self.switch.is_none() {
+            self.cloaked = false;
+            crate::fullscreen::set_cloaked(false);
+        }
         let Some(sw) = &mut self.switch else { return };
         ctx.request_repaint_after(Duration::from_millis(16));
         let waited = now - sw.since;
@@ -991,6 +1002,11 @@ impl Mini {
                     }
                     self.switch = None;
                     self.shown_at = now;
+                    // Shown again with the fade-in's first frame.
+                    if self.cloaked {
+                        self.cloaked = false;
+                        crate::fullscreen::set_cloaked(false);
+                    }
                     return;
                 }
                 None
@@ -1096,6 +1112,11 @@ impl Mini {
         let frame = if to_mini && pill_now() { Vec2::ZERO } else { full_frame };
         if pill_now() {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(!to_mini && !titlebar::custom()));
+            // Hidden first: the frame comes back at once, the size a frame or two later.
+            if !to_mini {
+                self.cloaked = true;
+                crate::fullscreen::set_cloaked(true);
+            }
             self.shape = None;
             self.shape_retry = None;
             crate::fullscreen::set_window_shape(None);
