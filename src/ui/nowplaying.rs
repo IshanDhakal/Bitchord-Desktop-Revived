@@ -1788,6 +1788,13 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         if widgets::menu_action(ui, Some(icon::RADIO), tr!("player-start-radio")) {
             app.actions.push(Action::Radio(track.clone()));
         }
+        // The playlist row the song was played from, when it can come out of your own
+        // playlist: the playing song's own row, not one of its other copies.
+        if let Some(row) = app.queue.current_row().filter(|r| r.video == track.id && app.own_row(r).is_some())
+            && widgets::menu_action(ui, Some(icon::LIST_MINUS), tr!("ui-remove-playlist"))
+        {
+            app.actions.push(Action::RemoveQueuedFromPlaylist(row));
+        }
         // Quality toggle at the bottom: revert when hi-res is playing, upgrade when not.
         let hires_playing = app.audio_info.as_ref().is_some_and(|(_, i)| i.lossless() || i.atmos);
         // The upgrade button shows whenever an upgrade could come from somewhere —

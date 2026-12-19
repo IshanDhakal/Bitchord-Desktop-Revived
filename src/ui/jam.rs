@@ -108,6 +108,8 @@ pub struct Session {
 
 struct Stash {
     tracks: Vec<crate::model::Track>,
+    /// Each song's playlist row, as the queue kept it: the stashed queue comes back with them.
+    rows: Vec<Option<std::sync::Arc<super::queue::Row>>>,
     index: usize,
     position: Duration,
     was_playing: bool,
@@ -252,6 +254,7 @@ fn stash_player(app: &mut App) {
     let index = app.queue.index.unwrap_or(0).min(app.queue.tracks.len() - 1);
     app.jam.stash = Some(Stash {
         tracks: app.queue.tracks.clone(),
+        rows: app.queue.rows_snapshot(),
         index,
         position: app.resume_at.unwrap_or_else(|| app.audio.status.position()),
         was_playing: app.playing(),
@@ -265,7 +268,7 @@ fn restore_stash(app: &mut App, stash: Stash) {
     app.queue_source = None;
     app.queue.fill = None;
     app.play_pending = None;
-    app.queue.tracks = stash.tracks;
+    app.queue.resumes(stash.tracks, stash.rows);
     app.queue.index = Some(stash.index);
     if stash.was_playing {
         app.play_current_at(stash.position, true);
@@ -664,7 +667,7 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
             app.queue.fill = None;
             app.play_pending = None;
             app.queue_pending.clear();
-            app.queue.tracks = party.queue[i..].iter().take(1 + MAX_UPCOMING).cloned().collect();
+            app.queue.becomes(party.queue[i..].iter().take(1 + MAX_UPCOMING).cloned().collect());
             app.queue.index = Some(0);
         }
         app.jam.loaded = None;
@@ -695,7 +698,7 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
     };
     if let Some((from, to, at, remade)) = take {
         log::debug!("jam: taking the room's {} songs from its {}", to - from, if remade { "new order" } else { "list" });
-        app.queue.tracks.splice(at.., party.queue[from..to].iter().cloned());
+        app.queue.take_over(at, party.queue[from..to].iter().cloned().collect());
         if remade {
             // The party's order is the room's now; a playlist still loading can't add over it.
             app.queue.fill = None;

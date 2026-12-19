@@ -11,7 +11,7 @@ use crate::link::Link;
 use crate::lyrics::Lyrics;
 use crate::model::Track;
 
-use super::queue::QueueFill;
+use super::queue::{Entry, QueueFill};
 use super::{App, MixFrom, PlayingAs, Repeat, Session, Sleep, StagedNext, Watched, lyric_prefs, widgets};
 
 /// Where in the blend the two songs trade places: the outgoing one holds its level for
@@ -306,18 +306,19 @@ impl App {
     }
 
     /// `fill`: the queue is a playlist still coming in, and its other songs follow.
-    pub(super) fn play_list_filling(&mut self, tracks: Vec<Track>, start: usize, fill: Option<QueueFill>) {
+    pub(super) fn play_list_filling(&mut self, tracks: Vec<impl Into<Entry>>, start: usize, fill: Option<QueueFill>) {
+        let tracks: Vec<Entry> = tracks.into_iter().map(Into::into).collect();
         // Every list this player didn't pick itself — an opened episode, a link's
         // playlist, an answer from the backend — lands here, so a phone showing
         // takes the list here: the row picked goes over as picked, and the
         // phone's own shuffle and explicit rules govern it.
         if self.steered().is_some() {
             let start = start.min(tracks.len().saturating_sub(1));
-            self.play_remote(tracks, start, fill);
+            self.play_remote(tracks.into_iter().map(|e| e.track).collect(), start, fill);
             return;
         }
         // A song opened from a link, say: the next one that isn't explicit plays, if any.
-        let hidden = tracks.get(start).is_some_and(|t| self.hide_explicit && t.explicit);
+        let hidden = tracks.get(start).is_some_and(|e| self.hide_explicit && e.track.explicit);
         // Shuffle stays on for the next list (#376), but not in someone else's party, whose
         // shuffle is the host's.
         let played = if self.jam.follows() { self.queue.replace(tracks, start, fill) } else { self.queue.replace_keeping_shuffle(tracks, start, fill) };

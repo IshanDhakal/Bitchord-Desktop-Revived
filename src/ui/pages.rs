@@ -340,7 +340,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
             row_drag::grip(ui, drag, drag_list, i, t);
             let o = RowOpts {
                 selected: selecting.then(|| sel.rows.contains(&i)),
-                remove: own.then_some(i),
+                remove: own.then_some(widgets::PlaylistRemove::PageRow(i)),
                 ..rows.opts(liked, t, number(i, t), show_album)
             };
             if arrive::item(ui, g, k, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {

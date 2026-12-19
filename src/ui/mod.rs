@@ -207,6 +207,8 @@ pub enum Action {
     AddToPlaylist(Vec<Track>),
     /// Rows (indices into the open playlist) to take out of it.
     RemoveFromPlaylist(Vec<usize>),
+    /// The playlist row a queued song was played from, to take out of that playlist.
+    RemoveQueuedFromPlaylist(std::sync::Arc<queue::Row>),
     Download(Track),
     /// Download an album or playlist (fetched whole when the songs are `None`), or a
     /// selection (no target), by its name.

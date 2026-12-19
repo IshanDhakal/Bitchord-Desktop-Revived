@@ -700,6 +700,9 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                     }
                 })
                 .collect();
+            // The edit reorders the songs straight in the queue, so their playlist rows
+            // are taken out first and put back on their own songs after it.
+            let rows = app.queue.rows_snapshot();
             if !apply_upcoming_edit(
                 &mut app.queue.tracks,
                 cur_idx,
@@ -710,6 +713,7 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 app.connect.host.force_resync();
                 return;
             }
+            app.queue.rows_followed(rows);
             app.connect.host.invalidate_published_window();
             // The edit is the new order: shuffle is off by it, and a playlist still
             // loading behind must not shuffle its pages into that order.

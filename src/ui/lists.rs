@@ -115,6 +115,8 @@ pub struct Page {
     /// The songs left after the edits made here: they go to the queue too when it's
     /// filling from this load.
     pub tracks: Vec<Track>,
+    /// Each one's playlist entry id (`setVideoId`), as `Collection::set_ids`.
+    pub set_ids: Vec<Option<String>>,
     /// They were added to the kept copy (one being replaced takes them when complete).
     pub kept: bool,
     pub done: Option<Done>,
@@ -226,7 +228,7 @@ impl Lists {
                     (tracks, set_ids) = tracks.into_iter().zip(set_ids).filter(|(t, _)| !o.c.tracks.iter().any(|x| x.id == t.id)).unzip();
                 }
                 o.c.tracks.extend(tracks.iter().cloned());
-                o.c.set_ids.extend(set_ids);
+                o.c.set_ids.extend(set_ids.iter().cloned());
                 log::debug!("list {id}: load {load} page, {sent} sent, {} added, {} total, more={more}", tracks.len(), o.c.tracks.len());
                 true
             }
@@ -236,7 +238,7 @@ impl Lists {
             }
         };
         let done = if more { None } else { self.done(id, keep) };
-        Some(Page { tracks, kept, done })
+        Some(Page { tracks, set_ids, kept, done })
     }
 
     /// A load ended: load it again if it changed meanwhile.

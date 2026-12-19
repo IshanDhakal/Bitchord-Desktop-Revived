@@ -1130,9 +1130,18 @@ fn menu_action_star(ui: &mut Ui, liked: bool, label: &str) -> bool {
     })
 }
 
-/// `remove`: the song's row in the open playlist, when it's yours and the song can come out.
+/// Where `Remove from playlist` in a song menu takes the song out from.
+#[derive(Clone)]
+pub enum PlaylistRemove {
+    /// A row on the open playlist's page.
+    PageRow(usize),
+    /// The row a queued song was played from.
+    Queued(std::sync::Arc<super::queue::Row>),
+}
+
+/// `remove`: the song's row in your own playlist, when it's yours and the song can come out.
 /// `album`: a song card's album, from its menu, where the card's own text doesn't name it.
-pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<usize>, acts: &mut Vec<Action>) {
+pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<&PlaylistRemove>, acts: &mut Vec<Action>) {
     ui.set_width(226.0);
     ui.add_space(3.0);
     song_actions(ui, t, liked, remove, acts, true);
@@ -1170,7 +1179,7 @@ pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remov
 /// `like`: the Like row — off in now playing's ⋯ menu, where the star already sits
 /// under the cover and a rating doesn't belong. The Dislike button is gone: the
 /// app's loop and queue tools are the right way to steer what plays next.
-pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, acts: &mut Vec<Action>, like: bool) {
+pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<&PlaylistRemove>, acts: &mut Vec<Action>, like: bool) {
     // A local song has no YouTube side: its file is the song. Where the file lives, and
     // taking it out of the list, are what's to do with it here; the likes, playlists,
     // links and downloads of the catalog don't apply to it.
@@ -1194,10 +1203,13 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, 
     if menu_action(ui, Some(icon::LIST_PLUS), tr!("ui-add-playlist")) {
         acts.push(Action::AddToPlaylist(vec![t.clone()]));
     }
-    if let Some(i) = remove
+    if let Some(remove) = remove
         && menu_action(ui, Some(icon::LIST_MINUS), tr!("ui-remove-playlist"))
     {
-        acts.push(Action::RemoveFromPlaylist(vec![i]));
+        acts.push(match remove {
+            PlaylistRemove::PageRow(i) => Action::RemoveFromPlaylist(vec![*i]),
+            PlaylistRemove::Queued(row) => Action::RemoveQueuedFromPlaylist(row.clone()),
+        });
     }
     match crate::downloads::file_for(t) {
         Some(path) => {
@@ -1421,8 +1433,8 @@ pub struct RowOpts {
     pub pick: bool,
     /// Selecting songs: a checkbox leads the row; `Some(true)` when this one is picked.
     pub selected: Option<bool>,
-    /// The row's index in your own open playlist, so its menu can take it out.
-    pub remove: Option<usize>,
+    /// The row in your own playlist, so its menu can take it out.
+    pub remove: Option<PlaylistRemove>,
     /// Queue rows: the length makes way for the remove ✕ while the row is hovered
     /// (the drawer and now playing draw it over the length's place).
     pub hide_duration_hover: bool,
@@ -1605,9 +1617,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     let more_rect = Rect::from_center_size(pos2(rect.right() - 20.0, cy), Vec2::splat(30.0));
     let more = more_button(ui, more_rect, base.id.with("more"), "Song options");
-    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, None, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), acts));
     // Right-click anywhere on the row opens the same menu.
-    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, None, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), acts));
     resp
 }
 

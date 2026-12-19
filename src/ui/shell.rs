@@ -2111,6 +2111,11 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
         let width = ui.max_rect().width() - bar_inset;
         ui.allocate_ui(vec2(width, 0.0), |ui| {
             let accent = app.accent_color();
+            // Songs played from your own playlist can come out of it, by their row.
+            let (editing, deleting) = (app.editing(), app.deleting().map(str::to_owned));
+            let lists = &app.lists;
+            let known: Vec<Option<std::sync::Arc<super::queue::Row>>> = (0..app.queue.tracks.len()).map(|i| app.queue.row(i)).collect();
+            let own = |i: usize| known.get(i).cloned().flatten().filter(|r| editing && super::collections::own_row_in(lists, deleting.as_deref(), r).is_some());
             let (queue, liked, acts, has_current, drag) = (&app.queue.tracks, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag);
             // Songs can be dragged into another order, those played too, as in YouTube
             // Music's queue, and songs dragged in from other lists land where they're let
@@ -2124,7 +2129,8 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                 if movable && !current {
                     row_drag::grip(ui, drag, list, i, t);
                 }
-                let o = widgets::RowOpts { current, hide_duration_hover: !current, ..rows.opts(liked, t, None, false) };
+                let remove = own(i).map(widgets::PlaylistRemove::Queued);
+                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, ..rows.opts(liked, t, None, false) };
                 let resp = widgets::track_row(ui, t, &o, acts);
                 if resp.clicked() {
                     // The playing row pauses/resumes instead of doing nothing.

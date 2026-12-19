@@ -141,7 +141,7 @@ impl App {
                 steer.volume_pending = None;
             }
         }
-        self.queue.tracks = remote.song.clone().into_iter().chain(remote.up_next.iter().map(|(_, s)| s.clone())).collect();
+        self.queue.becomes(remote.song.clone().into_iter().chain(remote.up_next.iter().map(|(_, s)| s.clone())).collect());
         self.queue.index = remote.song.is_some().then_some(0);
         self.queue.repeat = match remote.repeat {
             // The phone's three modes, all of them this player has: 0 off, 1

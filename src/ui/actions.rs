@@ -81,7 +81,7 @@ impl App {
                     Page::Artist(id) => Some(Target::Artist(id.clone())),
                     _ => None,
                 };
-                self.play_list_filling(tracks, i, fill);
+                self.play_list_filling(self.listed(tracks), i, fill);
             }
             Action::TogglePlay => self.toggle(),
             Action::TransferPick(t) => transfer::use_pick(self, t),
@@ -322,17 +322,13 @@ impl App {
                     self.toast("YouTube Music didn't say where these songs are in the playlist. Reload it and try again.");
                     return;
                 }
-                let items: Vec<(String, String)> = rows.iter().map(|&i| (c.tracks[i].id.clone(), c.set_ids[i].clone().unwrap_or_default())).collect();
-                let playlist = c.id.clone();
-                let taken = lists::taken(c, &rows);
-                // Optimistic: drop the rows now. YouTube Music is told once the Undo is gone,
-                // and the playlist reloads when it confirms.
-                c.remove_rows(&rows);
-                log::debug!("list {playlist}: removing {} entries", items.len());
-                self.lists.edits.remove(&playlist, items.iter().map(|(_, set)| set.clone()));
-                self.selection.clear();
-                let seq = self.start_removal(&playlist, &taken);
-                self.toast_undo("Removed from playlist", Undo::Removal { id: playlist, rows: taken, seq });
+                self.remove_playlist_rows(c.id.clone(), &rows);
+            }
+            // The row a queued song was played from; one gone meanwhile stays gone.
+            Action::RemoveQueuedFromPlaylist(row) => {
+                if let Some(i) = self.own_row(&row) {
+                    self.remove_playlist_rows(row.playlist.clone(), &[i]);
+                }
             }
             Action::NewPlaylist(tracks) => {
                 if self.logged_in { self.dialog = Some(Dialog::NewPlaylist { title: String::new(), tracks }); }
@@ -429,6 +425,24 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Take `rows` (each with its `setVideoId`) out of kept playlist `playlist`.
+    fn remove_playlist_rows(&mut self, playlist: String, rows: &[usize]) {
+        let Some(c) = self.lists.collection_mut(&playlist) else { return };
+        let items: Vec<(String, String)> = rows.iter().map(|&i| (c.tracks[i].id.clone(), c.set_ids[i].clone().unwrap_or_default())).collect();
+        let taken = lists::taken(c, rows);
+        // Optimistic: drop the rows now. YouTube Music is told once the Undo is gone,
+        // and the playlist reloads when it confirms.
+        c.remove_rows(rows);
+        log::debug!("list {playlist}: removing {} entries", items.len());
+        self.lists.edits.remove(&playlist, items.iter().map(|(_, set)| set.clone()));
+        // Picks are by row number, and only the open playlist's rows were picked.
+        if self.page_list() == Some(playlist.as_str()) {
+            self.selection.clear();
+        }
+        let seq = self.start_removal(&playlist, &taken);
+        self.toast_undo("Removed from playlist", Undo::Removal { id: playlist, rows: taken, seq });
     }
 
     /// An album's or playlist's songs after the current one (`next`), in their order, or at
