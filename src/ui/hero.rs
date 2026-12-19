@@ -892,8 +892,11 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
     if on_gacha {
+        // the drum's cards at 240; the backdrop at 1200 — the reel swaps its focus a
+        // slot at a time while it rolls, and each swap must find its art in already
         for t in app.hero.gacha.candidates.iter() {
             widgets::preload_cover(ui.ctx(), &t.thumbs, 240);
+            widgets::preload_cover(ui.ctx(), &t.thumbs, 1200);
         }
     }
 
@@ -1019,28 +1022,31 @@ fn paint_stage(
     let u = slide.map(|(_, _, u)| u).unwrap_or(1.0);
     let forward = slide.map(|(_, f, _)| f).unwrap_or(true);
 
-    // the quiet underlay while the feed is loading (Mochy's white-06 wash on black)
-    // — cover cards only, and it fades with the art: a foot of flat base colour
-    // hanging past the fade read as the stage never quite leaving, and the gacha's
-    // card wears the app's own background, so there is no stage colour to hold
-    if !matches!(incoming, Some(CardKind::Gacha)) {
-        ui.painter().rect_filled(bleed, 0.0, theme::with_alpha(theme::bg(), shell));
-    }
-    if card_thumbs(incoming).is_empty() && !matches!(incoming, Some(CardKind::Gacha)) {
+    // the quiet underlay while the feed is loading (Mochy's white-06 wash on
+    // black) — it fades with the art: a foot of flat base colour hanging past the
+    // fade read as the stage never quite leaving. The gacha holds the same base now
+    // its backdrop is a cover too — the wash stands behind the reel until the
+    // focused art resolves, and alone when the drum has nothing to show
+    ui.painter().rect_filled(bleed, 0.0, theme::with_alpha(theme::bg(), shell));
+    if card_thumbs(incoming).is_empty() {
         super::shell::vgradient(ui.painter(), bleed, theme::with_alpha(Color32::WHITE, 0.06 * shell), Color32::TRANSPARENT);
     }
 
     // the outgoing card: full, drifting away and growing (a sixteenth of the width
-    // against the wipe, a fifth of growth, both on the scroll's own zoom). Paging to
-    // the gacha wipes the page's own background in, and the gacha never fills the stage
-    // with art: the outgoing cover leaves as the wipe runs, or it shows through behind
-    // the reel and then vanishes in one frame when the slide ends.
+    // against the wipe, a fifth of growth, both on the scroll's own zoom) — the
+    // gacha's drum leaves over its own focused cover now, so every card's stage
+    // goes out the same way
     if let Some(out) = outgoing {
         let drift = if forward { -1.0 } else { 1.0 } * bleed.width() * 0.16 * u;
-        let fade = if matches!(incoming, Some(CardKind::Gacha)) { 1.0 - u } else { 1.0 };
         match out {
-            CardKind::Gacha => paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, shell * fade, now),
-            _ => paint_cover_stage(ui, bleed, card_thumbs(Some(out)), vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, veil, shell * fade, now),
+            CardKind::Gacha => {
+                // the same drum state: the backdrop and the reel over it leave together
+                if let Some(t) = focused_candidate(gacha) {
+                    paint_cover_stage(ui, bleed, &t.thumbs, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, veil, shell, now);
+                }
+                paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, shell, now);
+            }
+            _ => paint_cover_stage(ui, bleed, card_thumbs(Some(out)), vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, veil, shell, now),
         }
     }
     // the incoming card: wiped through the feather — its line sweeps from the far
@@ -1055,7 +1061,15 @@ fn paint_stage(
             (edge, end)
         });
         match inn {
-            CardKind::Gacha => paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, shell, now),
+            CardKind::Gacha => {
+                // the backdrop behind the drum: the focused cover's own art, wiped in
+                // with the reel and moving with it — while a roll runs the reel walks
+                // the drum a slot at a time, and the stage walks with it
+                if let Some(t) = focused_candidate(gacha) {
+                    paint_cover_stage(ui, bleed, &t.thumbs, vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, veil, shell, now);
+                }
+                paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, shell, now);
+            }
             _ => paint_cover_stage(ui, bleed, card_thumbs(Some(inn)), vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, veil, shell, now),
         }
     }
@@ -1267,11 +1281,26 @@ fn focused_cover(rect: Rect, drift: Vec2, zoom: f32) -> Rect {
     Rect::from_center_size(c + (pos2(x, y) - c) * zoom + drift, Vec2::splat(focus))
 }
 
+/// The candidate the drum's focus holds — the slot the arrow points at. `reel.round()`
+/// wrapped onto the drum: the reel's own `last_slot` kick counts that same rounding,
+/// and `reel_distance` puts it nearest zero, the slot the drum draws last, on top.
+/// `None` when the drum has nothing drawn. The backdrop takes it, so while a roll
+/// runs it walks the drum a slot at a time with the reel.
+fn focused_candidate(gacha: &Gacha) -> Option<&Track> {
+    let count = gacha.candidates.len();
+    if count == 0 {
+        return None;
+    }
+    let at = (gacha.reel.round() as i32).rem_euclid(count as i32) as usize;
+    gacha.candidates.get(at)
+}
+
 /// The gacha's card at the stage (Mochy's `paint_gacha_field` and
-/// `paint_gacha_reel`): the drum of covers over the app's own background, the frosted
-/// band over the drum's lower half, and the accent pointer beside the focused cover —
-/// moved by the slide and wiped in through `edge` (the drum's pieces wear the ramp at
-/// their own centre; the field's light carries it per vertex).
+/// `paint_gacha_reel`): the drum of covers over the focused cover's own art (painted
+/// ahead of this by `paint_stage`, following the reel), the frosted band over the
+/// drum's lower half, and the accent pointer beside the focused cover — moved by the
+/// slide and wiped in through `edge` (the drum's pieces wear the ramp at their own
+/// centre; the field's light carries it per vertex).
 #[allow(clippy::too_many_arguments)]
 fn paint_gacha_stage(ui: &Ui, accent: Color32, gacha: &Gacha, rect: Rect, drift: Vec2, zoom: f32, edge: Option<(f32, f32)>, shell: f32, now: f64) {
     let c = rect.center();
@@ -1314,16 +1343,15 @@ fn paint_gacha_stage(ui: &Ui, accent: Color32, gacha: &Gacha, rect: Rect, drift:
         }
     }
 
-    // the lower frosted band over the reel, and the top and bottom shading (Mochy's
-    // blur band stands on a live backdrop; the field behind is the app's own now, so
-    // the frost is the backdrop deepening — the pieces under it keep their rim)
+    // the lower frosted band over the reel (Mochy's blur band stands on a live
+    // backdrop): the drum's lower slots hang over the backdrop's art now, and the
+    // band is their floor. The top and bottom ramps that shaded the app's own
+    // background are gone — over art they would bury it, and the stage's own scrim
+    // and foot melt, painted over both kinds of card, carry the words' contrast the
+    // way every other page's do
     let band_h = rect.height() * 0.48;
     let band = Rect::from_min_size(pos2(rect.left(), rect.bottom() - band_h), vec2(rect.width(), band_h));
     band_vgradient(ui.painter(), band, theme::with_alpha(Color32::BLACK, 0.0), theme::with_alpha(Color32::BLACK, 0.38 * shell * wipe(band.center().x)));
-    let top_h = rect.height() * 0.44;
-    band_vgradient(ui.painter(), Rect::from_min_size(rect.left_top(), vec2(rect.width(), top_h)), theme::with_alpha(Color32::BLACK, 0.84 * shell * wipe(rect.left_top().x)), theme::with_alpha(Color32::BLACK, 0.0));
-    let bot_y = rect.top() + rect.height() * 0.56;
-    band_vgradient(ui.painter(), Rect::from_min_max(pos2(rect.left(), bot_y), rect.right_bottom()), theme::with_alpha(Color32::BLACK, 0.0), theme::with_alpha(Color32::BLACK, shell * wipe(rect.center().x)));
 
     // the accent pointer beside the focused card, kicking on every slot tick and
     // popping when the win lands — the accent everything else takes (the like
@@ -1374,8 +1402,8 @@ fn paint_cover_op(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, op: f32) {
 }
 
 /// The light behind the drum (Mochy's `paint_gacha_field`, its coral field left to
-/// the reference: the card wears the app's own background here, and the light follows
-/// the theme's accent) — a breathing glow behind the focused cover that rushes with
+/// the reference: the light follows the theme's accent) — a breathing glow over the
+/// focused cover's art, the gacha's own character on the backdrop, that rushes with
 /// the reel and flares and rings when a roll lands.
 #[allow(clippy::too_many_arguments)]
 fn paint_field(ui: &Ui, accent: Color32, rect: Rect, map: impl Fn(Pos2) -> Pos2, wipe: impl Fn(f32) -> f32, shell: f32, speed: f32, burst: f32, t: f32) {
@@ -2086,5 +2114,29 @@ mod tests {
         assert!((reel_distance(4, 0.0, 5) - 1.0).abs() < 1e-4);
         assert!((reel_distance(0, 4.0, 5) + 1.0).abs() < 1e-4);
         assert!((reel_distance(2, 2.4, 5) - 0.4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_focused_candidate_is_the_slot_the_drum_holds_on_top() {
+        let pool: Vec<Track> = (0..6).map(|i| track(&format!("s{i}"))).collect();
+        let mut gacha = Gacha::default();
+        gacha.ensure_candidates(&pool);
+        let count = gacha.candidates.len();
+        // mid-roll and at rest: the focused slot sits nearest the reel by
+        // `reel_distance` — the one the drum draws on top and the pointer names
+        for reel in [0.0_f32, 1.4, 2.5, 7.7, 12.0] {
+            gacha.reel = reel;
+            let focused = focused_candidate(&gacha).expect("a focused candidate");
+            let at = gacha.candidates.iter().position(|t| t.id == focused.id).expect("from the drum's own draw");
+            for (i, _) in gacha.candidates.iter().enumerate() {
+                assert!(
+                    reel_distance(at, reel, count).abs() <= reel_distance(i, reel, count).abs(),
+                    "the focused slot must sit nearest the reel"
+                );
+            }
+        }
+        // an empty drum has no focus: the app's own background stands in behind it
+        gacha.candidates.clear();
+        assert!(focused_candidate(&gacha).is_none());
     }
 }
