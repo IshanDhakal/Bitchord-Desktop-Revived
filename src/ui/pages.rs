@@ -93,7 +93,6 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
         // Room to scroll the last rows clear of the player's frosted strip.
         ui.add_space(96.0);
     });
-    app.page_scrolled = out.state.clamped_offset().y;
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
     if page == Page::Home {

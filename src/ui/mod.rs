@@ -1021,8 +1021,6 @@ pub struct App {
     forgetting: Option<(String, f64)>,
     /// Smooth scrolling: wheel distance still to be scrolled, or a touchpad coast.
     wheel: wheel::Glide,
-    /// Where the page is scrolled to: the top row shades itself once art moves under it.
-    page_scrolled: f32,
 
     // now playing
     np_open: bool,
@@ -1698,7 +1696,6 @@ impl App {
             forget_held: false,
             forgetting: None,
             wheel: wheel::Glide::default(),
-            page_scrolled: 0.0,
             np_open: false,
             np_tab: if get("np_art").is_some_and(|v| v == "1") { NpTab::Art } else { NpTab::Lyrics },
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
