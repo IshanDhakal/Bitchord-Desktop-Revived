@@ -1965,7 +1965,8 @@ impl Backend {
                     let message: &str = if save { "status-library-saved" } else { "status-library-removed" };
                     match target {
                         Target::Song(t) => {
-                            ytm::save_song(api, &t.id, save).await?;
+                            let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+                            ytm::save_song(api, &account, &t.id, save).await?;
                             Resp::PlaylistChanged { id: ytm::LIBRARY_SONGS.to_owned(), message, seq: None }
                         }
                         Target::Album(id) => {

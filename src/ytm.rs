@@ -2234,7 +2234,7 @@ fn parse_library_toggle(menu: &Value) -> Option<LibraryToggle> {
 
 /// Save a song to the library (Library › Songs), or remove it, by the toggle its row's menu
 /// carried. Already as asked: nothing to do.
-pub async fn save_song(api: &Api, video_id: &str, save: bool) -> anyhow::Result<()> {
+pub async fn save_song(api: &Api, account: &Session, video_id: &str, save: bool) -> anyhow::Result<()> {
     let epoch = api.epoch();
     let known = {
         let current = library_epoch();
@@ -2250,7 +2250,7 @@ pub async fn save_song(api: &Api, video_id: &str, save: bool) -> anyhow::Result<
         // Not listed signed in yet (a song from before a restart): its menu in the player.
         None => {
             let body = json!({"videoId": video_id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true});
-            let v = api.call_signed_in("next", body).await?;
+            let v = api.call_signed_in_as(account, "next", body).await?;
             panel_menus(&v)
                 .find_map(|(id, menu)| (id == video_id).then(|| parse_library_toggle(menu)).flatten())
                 .ok_or_else(|| anyhow::anyhow!("YouTube Music offers no Save to library for this song"))?
@@ -2258,7 +2258,7 @@ pub async fn save_song(api: &Api, video_id: &str, save: bool) -> anyhow::Result<
     };
     if toggle.saved != save {
         let token = if save { &toggle.add } else { &toggle.remove };
-        let v = api.call_signed_in("feedback", json!({ "feedbackTokens": [token] })).await?;
+        let v = api.call_signed_in_as(account, "feedback", json!({ "feedbackTokens": [token] })).await?;
         anyhow::ensure!(v["feedbackResponses"][0]["isProcessed"] == true, "YouTube Music didn't take the change");
     }
     // Only under the same account/channel: signing out or switching channel meanwhile
