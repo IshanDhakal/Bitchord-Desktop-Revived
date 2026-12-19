@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build the AppImage: one file holding the app, its menu entry and icon. Like the
-# tarballs it runs on the system's own libraries (GTK, WebKitGTK, ALSA, …), so it needs
-# what they need. The appimage.txt marker selects manual AppImage update notices.
+# tarballs it runs on the system's own libraries (GTK, WebKitGTK and GStreamer's good
+# plugins, ALSA, …), so it needs what they need. The appimage.txt marker selects manual
+# AppImage update notices.
 #
 #   linux/appimage.sh <binary> <version> <out dir>
 #
