@@ -52,6 +52,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(32);
 /// a slow resolve costs only the path that could afford it, rather than being cut off
 /// and the song believed not to exist.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(45);
+/// A 404 whose body never arrives is a stall, not an answer: give up on it
+/// long before the request timeout so the row can still open its own URL.
+const NOT_FOUND_BODY_BOUND: Duration = Duration::from_secs(2);
 /// A 429 is waited out, not surfaced (the Android app's back-off): `Retry-After` is
 /// honored when sent. The generated wait doubles from half a second up to the cap;
 /// the playback deadline still bounds how long a track can wait.
@@ -1729,7 +1732,12 @@ async fn get_json(http: &reqwest::Client, url: &str, timeout: Duration, quiet_un
             let code = response.status();
             let retry_after_hdr = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|s| retry_after(s, std::time::SystemTime::now()));
             if code == reqwest::StatusCode::NOT_FOUND {
-                let body = response.text().await.unwrap_or_default();
+                // The search row's own URL is still worth opening; don't wait
+                // the request out on a body the server never sends.
+                let body = match tokio::time::timeout(NOT_FOUND_BODY_BOUND, response.text()).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(_)) | Err(_) => String::new(),
+                };
                 if let Some(preparing) = parse_in_progress(code, retry_after_hdr, &body) {
                     return Err(preparing.into());
                 }
@@ -2133,6 +2141,30 @@ mod tests {
         // Cancellation of the request must leave its server-supplied delay intact.
         assert!(tokio::time::timeout(Duration::from_secs(1), get_json(&http, &base, REQUEST_TIMEOUT, &quiet)).await.is_err());
         assert!(quiet.lock().await.unwrap() >= started + Duration::from_secs(60));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_404_body_is_a_plain_miss() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request = String::new();
+            if reader.read_line(&mut request).await.unwrap_or(0) == 0 { return; }
+            let mut header = String::new();
+            while reader.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" { header.clear(); }
+            // Headers promise a body that never arrives.
+            socket.write_all(b"HTTP/1.1 404 Test\r\nContent-Length: 128\r\n\r\n").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let quiet = tokio::sync::Mutex::new(Some(tokio::time::Instant::now()));
+        let started = tokio::time::Instant::now();
+        let err = get_json(&http, &base, REQUEST_TIMEOUT, &quiet).await.unwrap_err();
+        assert_eq!(err.to_string(), "not found");
+        assert!(started.elapsed() < Duration::from_secs(5), "a stalled body must not be waited out");
         server.abort();
     }
 
