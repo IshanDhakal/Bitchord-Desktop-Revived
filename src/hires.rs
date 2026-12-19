@@ -918,7 +918,7 @@ async fn find_notified(http: &reqwest::Client, sources: &[Arc<Client>], track: &
         if let Some(notify) = &on_verified {
             notify(&s.info);
         }
-        if s.info.atmos || (!upgrade && !atmos) {
+        if s.info.atmos || (!upgrade && !atmos && !plain_dolby(&s)) {
             log::info!("hi-res: \"{}\" plays {} ({})", track.title, s.info.badge(), s.info.host);
             return Some(s);
         }
@@ -1059,7 +1059,10 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
                     }
                     // An addon can return Dolby even to a stereo request.
                     // Keep looking for a lossless row on that upgrade pass.
-                    let done = if atmos { s.info.atmos } else { !upgrade };
+                    // A plain Dolby bed is a fallback, not the answer: at startup
+                    // keep scanning the remaining rows for a lossless copy, and
+                    // hold this one upstream for when none turns up.
+                    let done = if atmos { s.info.atmos } else { !upgrade && !plain_dolby(&s) };
                     let lossless = s.info.lossless() || s.info.atmos;
                     if (done || upgrade || !sent_lossless) && found.send(FindEvent::Ready(Box::new(s))).is_err() {
                         return;
@@ -1114,6 +1117,13 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
             }
         }
     }
+}
+
+/// A decoded Dolby bed that is neither JOC nor lossless: playable at startup, but
+/// only as the fallback — the scan keeps looking for a preferred copy and holds
+/// this one for when none turns up.
+fn plain_dolby(s: &Stream) -> bool {
+    s.info.dolby() && !s.info.atmos && !s.info.lossless()
 }
 
 /// A decoded Dolby bed can play as a last resort at startup. It can't win
@@ -3162,6 +3172,33 @@ mod tests {
         let labelled = Info { quality: "LOSSLESS".into(), bit_depth: Some(24), ..test_info("MP3", Some(320)) };
         assert!(!labelled.lossless());
         assert_eq!(labelled.rung(), 0);
+    }
+
+    #[test]
+    fn a_plain_dolby_bed_is_a_fallback_not_the_answer() {
+        // The composition both early returns gate on: a Dolby bed that is neither
+        // JOC nor lossless keeps the stereo startup scan going, while a verified
+        // Atmos rendition and any lossless copy stay the answer they were.
+        let stream = |info: Info| Stream {
+            url: "https://example.invalid/x".into(),
+            size: 1,
+            duration_ms: 1,
+            format: Format::Pcm { rate: 48_000, channels: 2 },
+            info,
+            data: None,
+            segments: None,
+            selection: Selection {
+                client: Arc::new(Client::new("http://127.0.0.1:9/").unwrap()),
+                candidate: candidate(&serde_json::json!({"id":"x","title":"Test Song"})).unwrap(),
+                atmos: false,
+                revision: 0,
+                refreshed: false,
+            },
+        };
+        assert!(plain_dolby(&stream(test_info("E-AC-3", None))));
+        assert!(!plain_dolby(&stream(Info { atmos: true, ..test_info("EAC3", None) })));
+        assert!(!plain_dolby(&stream(test_info("FLAC", None))));
+        assert!(!plain_dolby(&stream(test_info("MP3", Some(320)))));
     }
 
     #[test]
