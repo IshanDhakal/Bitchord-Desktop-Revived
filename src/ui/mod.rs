@@ -2680,7 +2680,7 @@ impl eframe::App for App {
         if let Some(on) = self.mini.take_request() {
             self.set_mini(ctx, on, now);
         }
-        self.mini.tick(ctx, now);
+        self.mini.tick(ctx, now, self.fullscreen);
         recognize::tick(self, ctx);
         self.tray_window(ctx, frame);
         #[cfg(target_os = "macos")]
