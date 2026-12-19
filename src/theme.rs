@@ -72,6 +72,11 @@ pub fn on_fill(fill: Color32) -> Color32 {
     if contrast(dark, fill) > contrast(Color32::WHITE, fill) { dark } else { Color32::WHITE }
 }
 
+/// Perceptual brightness of a colour, 0–255: whether a tick reads better dark on it.
+pub fn luma(c: Color32) -> f32 {
+    0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
+}
+
 /// Least important text: counts, hints, placeholders.
 pub fn text_faint() -> Color32 {
     if light() { TEXT_FAINT_LIGHT } else { TEXT_FAINT }
