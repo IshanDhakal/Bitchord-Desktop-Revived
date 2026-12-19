@@ -1067,7 +1067,10 @@ impl SongQuality {
         if choice == SongChoice::Always {
             self.saved.insert(id.to_owned(), song.clone());
             self.saved.insert(listed.to_owned(), song);
-        } else {
+        } else if choice == SongChoice::Follow {
+            // Only resetting drops the pair: a one-play is for this generation
+            // alone, so the saved map must outlive it — and its own failure —
+            // for the next play to still use the saved pick.
             self.saved.retain(|key, value| key != listed && *value != song);
         }
     }
@@ -5240,6 +5243,16 @@ mod upgrade_tests {
         restored.choose(10, "song", "video", Follow);
         assert!(restored.saved.is_empty());
         assert_eq!(restored.choice(10, "song"), Follow);
+        // A one-play is this play only: the saved pair survives it — and a
+        // failed one-play clearing the override — so the next generation
+        // still plays it.
+        restored.choose(11, "song", "video", Always);
+        restored.choose(11, "song", "video", Once);
+        assert_eq!(restored.choice(11, "song"), Once);
+        restored.once = None; // the failure path clears the override, never the map
+        assert_eq!(restored.choice(11, "song"), Always);
+        assert_eq!(restored.choice(12, "song"), Always);
+        assert_eq!(restored.choice(12, "video"), Always);
     }
 
     #[test]
