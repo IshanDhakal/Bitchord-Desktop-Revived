@@ -3637,6 +3637,10 @@ impl Backend {
         // Startup is the last source before a playback error. A saved preference
         // shouldn't make a Dolby-only song unplayable.
         if found.is_none() && prefer_atmos && !atmos && matches!(lookup, hires::Lookup::Startup) {
+            // The stereo pass can spend its whole window waiting on one slow addon,
+            // so the retry needs a budget of its own: an inherited deadline would
+            // already be past, and a Dolby-only song would stay unplayable.
+            let deadline = tokio::time::Instant::now() + budget;
             found = hires::find(&http, sources, track, true, deadline, lookup).await;
         }
         let Some(found) = found else {
