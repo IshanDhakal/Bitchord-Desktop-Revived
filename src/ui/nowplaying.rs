@@ -1747,7 +1747,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
     if compact {
         super::titlebar::notch_highlight(ui, rect, h, resp.is_pointer_button_down_on() || open);
         if resp.has_focus() {
-            ui.painter().rect_stroke(rect, 7.0, egui::Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, super::titlebar::button_radius(), egui::Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
         }
     } else {
         ui.painter().circle_filled(rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));

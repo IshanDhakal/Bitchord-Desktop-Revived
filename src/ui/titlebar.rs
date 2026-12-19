@@ -29,7 +29,14 @@ const NOTCH_PAD_EDGE: f32 = 3.0;
 const NOTCH_PAD_IN: f32 = 8.0;
 /// The curve where the notch meets the window's top edge, and its rounded bottom corner.
 const NOTCH_FLARE: f32 = 8.0;
-const NOTCH_CURVE: f32 = 14.0;
+/// The notch's rounded bottom corner, as round as the theme's corners.
+fn notch_curve() -> u8 {
+    theme::corner(14.0) as u8
+}
+/// A button's corners in a notch, as round as the theme's corners.
+pub fn button_radius() -> f32 {
+    theme::corner(7.0)
+}
 /// Between the window buttons and what a page puts in the notch: a thin line.
 const NOTCH_SEP: f32 = 7.0;
 const BUTTONS_W: f32 = 3.0 * NOTCH_BUTTON.x + 2.0 * NOTCH_GAP;
@@ -281,7 +288,7 @@ pub fn notch_shown(ctx: &egui::Context) -> bool {
 /// The fill behind a highlighted button in a notch.
 pub fn notch_highlight(ui: &Ui, r: Rect, h: f32, down: bool) {
     if h > 0.0 {
-        ui.painter().rect_filled(r, 7.0, theme::glass(if down { 0.20 } else { 0.14 } * h));
+        ui.painter().rect_filled(r, button_radius(), theme::glass(if down { 0.20 } else { 0.14 } * h));
     }
 }
 
@@ -292,7 +299,7 @@ pub fn notch_button(ui: &mut Ui, glyph: char, size: f32, name: &str, on: bool) -
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || on, 0.12);
     notch_highlight(ui, r, h, resp.is_pointer_button_down_on());
     if resp.has_focus() {
-        ui.painter().rect_stroke(r, 7.0, Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(r, button_radius(), Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
     }
     super::widgets::icon_at(ui, r.center(), glyph, size, theme::lerp_color(theme::text_dim(), theme::text(), h));
     resp
@@ -306,8 +313,8 @@ fn notch_fill() -> Color32 {
 /// A notch: `body` and the curve where it meets the window's top edge, beside it.
 fn paint_notch(painter: &egui::Painter, body: Rect, side: Side, fill: Color32) {
     let corner = match side {
-        Side::End => egui::CornerRadius { sw: NOTCH_CURVE as u8, ..Default::default() },
-        Side::Start => egui::CornerRadius { se: NOTCH_CURVE as u8, ..Default::default() },
+        Side::End => egui::CornerRadius { sw: notch_curve(), ..Default::default() },
+        Side::Start => egui::CornerRadius { se: notch_curve(), ..Default::default() },
     };
     painter.rect_filled(body, corner, fill);
     // The curve: the corner between the notch's side and the window's top, less a
@@ -490,7 +497,7 @@ pub fn window_buttons(ctx: &egui::Context) {
             let resp = super::widgets::named(resp, name);
             paint_button(ui, r, kind, &resp);
             if resp.has_focus() {
-                ui.painter().rect_stroke(r, 7.0, Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(r, button_radius(), Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
             }
             if resp.clicked() {
                 ctx.send_viewport_cmd(match kind {
@@ -520,7 +527,7 @@ fn paint_button(ui: &Ui, r: Rect, kind: Kind, resp: &egui::Response) {
         // Windows' own close red, and a darker one while held.
         let red = if down { Color32::from_rgb(0xB8, 0x0F, 0x1D) } else { Color32::from_rgb(0xE8, 0x11, 0x23) };
         if h > 0.0 {
-            p.rect_filled(r, 7.0, red.gamma_multiply(h));
+            p.rect_filled(r, button_radius(), red.gamma_multiply(h));
         }
         theme::lerp_color(theme::text_dim(), Color32::WHITE, h)
     } else {
