@@ -1454,7 +1454,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         if vresp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                app.audio.set_volume((vol + scroll * super::volume_wheel::PER_PX).clamp(0.0, 1.0));
+                app.audio.set_volume((vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
             }
         }
         if vresp.clicked() {
@@ -2282,7 +2282,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         let zresp = ui.interact(zone, ui.scope_id().with("card-vol"), Sense::hover());
         let scroll = if !locked && zresp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
         if scroll != 0.0 {
-            let vol = (app.audio.volume() + scroll * super::volume_wheel::PER_PX).clamp(0.0, 1.0);
+            let vol = (app.audio.volume() + scroll * app.volume_per_px()).clamp(0.0, 1.0);
             app.audio.set_volume(vol);
             app.mini.volume_at = now + 1.2;
         }

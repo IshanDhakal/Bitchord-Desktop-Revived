@@ -724,7 +724,8 @@ impl App {
             self.seek_to(Duration::from_secs_f32(at.max(0.0)));
         }
         if vol_up || vol_down {
-            let v = (self.audio.volume() + if vol_up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
+            let step = self.volume_step as f32 / 100.0;
+            let v = (self.audio.volume() + if vol_up { step } else { -step }).clamp(0.0, 1.0);
             self.audio.set_volume(v);
         }
         // M, like the player bar's speaker: the volume it was at comes back on unmute.
