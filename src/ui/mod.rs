@@ -3333,7 +3333,12 @@ impl eframe::App for App {
         storage.set_string("hires_source", hires_source);
         storage.set_string("hires_disabled", hires_disabled);
         storage.set_string("prefer_atmos", b(self.prefer_atmos));
-        storage.set_string("lossless_songs", self.backend.lossless_songs());
+        // A test run mustn't rewrite the listener's per-song picks; a background
+        // run that opted back in with YTM_SAVE_SESSION still saves them.
+        let test_run = std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none();
+        if !test_run {
+            storage.set_string("lossless_songs", self.backend.lossless_songs());
+        }
         storage.set_string("show_nerd_stats", b(self.show_nerd_stats));
         storage.set_string("disable_direct_stream", b(self.disable_direct_stream));
         storage.set_string("jiosaavn", b(self.jiosaavn));
@@ -3375,7 +3380,6 @@ impl eframe::App for App {
         self.keybinds.bindings.save(storage);
         // Background test runs leave the user's real "last song" alone unless asked, and
         // where long tracks were left.
-        let test_run = std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none();
         if let Some(s) = self.session_json().filter(|_| !test_run) {
             storage.set_string(SESSION_KEY, s);
         }
