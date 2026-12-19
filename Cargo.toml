@@ -80,6 +80,9 @@ rustfft = "6.4"
 # The spectrum's ring (audio/spectrum.rs): the device thread hands its samples to the
 # analyzer without blocking, allocating or waiting on a lock.
 rtrb = "0.4"
+# Capture's resample to the fingerprint's 16 kHz, band-limited so nothing above folds
+# in as false peaks (recognize/mod.rs); rodio's own resampler leaves the highs.
+rubato = "5.1.0"
 crc32fast = "1.5.2"
 uuid = { version = "1.27", features = ["v4"] }
 sha1 = "0.10.7"
