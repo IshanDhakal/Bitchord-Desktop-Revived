@@ -1077,6 +1077,7 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
             Some(Thumb { url: t["url"].as_str()?.to_owned(), width: t["width"].as_u64().unwrap_or(0) as u32, height: t["height"].as_u64().unwrap_or(0) as u32 })
         }).collect(),
         subscribers,
+        monthly_audience: text(&h["monthlyListenerCount"]).and_then(|t| count(&t)),
         subscribed: sub["subscribed"].as_bool().unwrap_or(false),
         channel_id: sub["channelId"].as_str().map(str::to_owned),
         asked: std::time::Instant::now(),
@@ -1775,6 +1776,7 @@ fn parse_upload_artist(v: &Value, id: &str) -> Option<(ArtistPage, Option<String
         banner: Vec::new(),
         avatar: Vec::new(),
         subscribers: None,
+        monthly_audience: None,
         subscribed: false,
         channel_id: None,
         asked: std::time::Instant::now(),
@@ -3685,6 +3687,18 @@ mod tests {
     }
 
     #[test]
+    fn artist_numbers() {
+        let v = json!({"header": {"musicImmersiveHeaderRenderer": {
+            "title": {"runs": [{"text": "Daft Punk"}]},
+            "subscriptionButton": {"subscribeButtonRenderer": {"subscriberCountText": {"runs": [{"text": "7.23M"}]}}},
+            "monthlyListenerCount": {"runs": [{"text": "68.5M monthly audience"}]}
+        }}});
+        let page = parse_artist(&v, "UCa").unwrap();
+        assert_eq!(page.subscribers, Some(7_230_000));
+        assert_eq!(page.monthly_audience, Some(68_500_000));
+    }
+
+    #[test]
     fn artist_subscription() {
         let page = |button: Value| json!({"header": {"musicImmersiveHeaderRenderer": {"title": {"runs": [{"text": "Alex G"}]}, "subscriptionButton": button}}});
         let followed = parse_artist(&page(json!({"subscribeButtonRenderer": {"subscribed": true, "channelId": "UCx"}})), "UCa").unwrap();
@@ -3694,6 +3708,7 @@ mod tests {
         let none = parse_artist(&page(Value::Null), "UCa").unwrap();
         assert!(!none.subscribed);
         assert_eq!(none.channel_id, None);
+        assert_eq!(none.monthly_audience, None);
 
         // Asked signed in, answered signed out: whether it's followed isn't known.
         let signed_out = json!({"responseContext": {"serviceTrackingParams": [{"params": [{"key": "logged_in", "value": "0"}]}]}});

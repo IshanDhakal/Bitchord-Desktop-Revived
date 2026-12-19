@@ -1723,8 +1723,15 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             ui.painter().text(base - vec2(0.0, 44.0), Align2::LEFT_BOTTOM, &name, theme::bold(58.0), Color32::WHITE);
         }
     }
-    if let Some(s) = a.subscribers {
-        ui.painter().text(base - vec2(0.0, 18.0), Align2::LEFT_BOTTOM, tr!("status-subscribers", count = s, shown = crate::i18n::count(s)), theme::regular(14.0), theme::text_dim());
+    let numbers: Vec<String> = [
+        a.subscribers.map(|s| tr!("status-subscribers", count = s, shown = crate::i18n::count(s))),
+        a.monthly_audience.map(|m| tr!("status-monthly-audience", count = m, shown = crate::i18n::count(m))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !numbers.is_empty() {
+        ui.painter().text(base - vec2(0.0, 18.0), Align2::LEFT_BOTTOM, numbers.join(" • "), theme::regular(14.0), theme::text_dim());
     }
     // The radio, pinned to the image's bottom-right edge where the website keeps its
     // corner button. The About card stacks above it, ending short of it.

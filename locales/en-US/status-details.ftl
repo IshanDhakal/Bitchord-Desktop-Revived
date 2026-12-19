@@ -28,5 +28,9 @@ status-subscribers = { $count ->
     [one] { $shown } subscriber
    *[other] { $shown } subscribers
 }
+status-monthly-audience = { $count ->
+    [one] { $shown } monthly listener
+   *[other] { $shown } monthly listeners
+}
 discord-view-artist = View artist
 discord-view-album = View album
