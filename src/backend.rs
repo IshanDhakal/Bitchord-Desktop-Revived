@@ -56,11 +56,11 @@ pub enum Req {
     Explore(Vec<String>),
     /// A Moods & genres category, by its browse params.
     Mood(String),
-    Search(String),
+    Search { query: String, ask: u64 },
     /// A search sent signed out even when signed in (the Spotify import's Search buttons).
-    SearchSignedOut(String),
+    SearchSignedOut { query: String, ask: u64 },
     /// A search of only your library or only your uploads.
-    SearchIn { query: String, scope: ytm::Scope },
+    SearchIn { query: String, scope: ytm::Scope, ask: u64 },
     /// The next page of a filtered search, by the token of the section it belongs to.
     SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String },
     /// Suggestions for a query; `round` comes back with them, so stale ones can be dropped.
@@ -205,7 +205,7 @@ impl Req {
             Req::ArtistVideos(_) => "Finding live shows and videos",
             Req::Explore(_) => "Loading new",
             Req::Mood(_) => "Loading the category",
-            Req::Search(_) | Req::SearchSignedOut(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => tr!("settings-search"),
+            Req::Search { .. } | Req::SearchSignedOut { .. } | Req::SearchIn { .. } | Req::SearchMore { .. } => tr!("settings-search"),
             Req::Suggest { .. } => "Suggest",
             Req::ForgetSearch(_) => "Removing the search",
             Req::Album { .. } => "Loading album",
@@ -295,6 +295,8 @@ pub enum SearchSection {
 
 pub struct SearchResults {
     pub query: String,
+    /// The search request that asked for it; older answers are dropped by the UI.
+    pub ask: u64,
     /// All of YouTube Music, or just your library or your uploads.
     pub scope: ytm::Scope,
     pub tracks: Vec<Track>,
@@ -1365,11 +1367,12 @@ impl Backend {
         if scope.as_ref().is_some_and(|s| *s != self.listening_scope()) {
             return;
         }
-        let task = self.rt.spawn(ytm::REQUEST_EPOCH.scope(epoch, async move {
+        let library_order = ytm::library_request_order();
+        let task = self.rt.spawn(ytm::REQUEST_EPOCH.scope(epoch, ytm::REQUEST_ORDER.scope(library_order, async move {
             let r = this.handle(req, account).await;
             log::debug!("{what}: done in {:?}", t0.elapsed());
             r
-        }));
+        })));
         let this = self.clone();
         self.rt.spawn(async move {
             // A panic in a handler (or a library it calls) fails just this request,
@@ -1495,9 +1498,9 @@ impl Backend {
                 }
                 Req::Explore(preferred_artists) => self.explore(&preferred_artists, me).await?,
                 Req::Mood(params) => Resp::Mood(ytm::mood(api, &params, me).await?),
-                Req::Search(query) => self.search(query, me).await?,
-                Req::SearchSignedOut(query) => self.search(query, false).await?,
-                Req::SearchIn { query, scope } => Resp::SearchIn(Self::search_in(ytm::search_in(api, &query, scope).await?, query, scope)),
+                Req::Search { query, ask } => self.search(query, me, ask).await?,
+                Req::SearchSignedOut { query, ask } => self.search(query, false, ask).await?,
+                Req::SearchIn { query, scope, ask } => Resp::SearchIn(Self::search_in(ytm::search_in(api, &query, scope).await?, query, scope, ask)),
                 Req::SearchMore { query, scope, section, token } => {
                     let page = ytm::search_more(api, &token, me).await?;
                     Resp::SearchMore { query, scope, section, token, tracks: page.tracks, continuation: page.continuation }
@@ -2178,7 +2181,7 @@ impl Backend {
 
     /// Songs, videos, albums, artists and playlists for a search, asked at once (podcast
     /// shows and episodes too when those are shown). Only the songs must arrive.
-    async fn search(&self, query: String, me: bool) -> anyhow::Result<Resp> {
+    async fn search(&self, query: String, me: bool, ask: u64) -> anyhow::Result<Resp> {
         let api = &*self.api;
         let podcasts = async {
             if !ytm::podcasts() {
@@ -2198,6 +2201,7 @@ impl Backend {
         );
         let (t, v) = (t?, v.unwrap_or_default());
         Ok(Resp::Search(SearchResults {
+            ask,
             scope: ytm::Scope::Everywhere,
             tracks: t.tracks,
             tracks_more: t.continuation,
@@ -2218,10 +2222,11 @@ impl Backend {
 
     /// A search of your library or uploads, laid out as the search page shows any search:
     /// songs apart from videos, and the pages it found by kind.
-    fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> SearchResults {
+    fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope, ask: u64) -> SearchResults {
         let (videos, tracks) = found.tracks.into_iter().partition(|t| t.video);
         let mut r = SearchResults {
             query,
+            ask,
             scope,
             tracks,
             tracks_more: None,

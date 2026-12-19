@@ -64,7 +64,11 @@ refresh
 # captcha (#625). And desktop-file-utils: browsers find the app for `bitchord://` links
 # in its MIME cache.
 missing=$(ldd "$lib/bitchord" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
-command -v update-desktop-database >/dev/null || missing="${missing}desktop-file-utils "
+nodesktop=
+if ! command -v update-desktop-database >/dev/null; then
+    nodesktop=1
+    missing="${missing}desktop-file-utils "
+fi
 # (Loaded at run time, so ldd doesn't list them. ldconfig is in /sbin, off a user's PATH on Debian.)
 ldconfig=$(command -v ldconfig || echo /sbin/ldconfig)
 appindicator=$("$ldconfig" -p 2>/dev/null | grep -c 'libayatana-appindicator3\|libappindicator3' || true)
@@ -96,9 +100,16 @@ if [ -n "$missing" ]; then
         [ -z "$nox11" ] || layer="$layer libxkbcommon-x11"
         [ "$appindicator" != 0 ] || layer="$layer libayatana-appindicator-gtk3"
         [ -z "$nogst" ] || layer="$layer gstreamer1-plugins-good.$(uname -m)"
-        echo "On this system they're added with rpm-ostree, then a restart:"
-        echo "  rpm-ostree install$layer"
-        echo "(The others come from webkit2gtk4.1, gtk3, alsa-lib and desktop-file-utils.)"
+        [ -z "$nodesktop" ] || layer="$layer desktop-file-utils"
+        if [ -z "$layer" ]; then
+            echo "On this system the missing libraries come from webkit2gtk4.1, gtk3 and alsa-lib."
+            echo "Add those with rpm-ostree, then restart:"
+            echo "  rpm-ostree install webkit2gtk4.1 gtk3 alsa-lib"
+        else
+            echo "On this system they're added with rpm-ostree, then a restart:"
+            echo "  rpm-ostree install$layer"
+            echo "(The others come from webkit2gtk4.1, gtk3 and alsa-lib.)"
+        fi
     elif command -v apt-get >/dev/null; then
         $sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libasound2 libxkbcommon-x11-0 gstreamer1.0-plugins-good desktop-file-utils || installed=0
     elif command -v dnf >/dev/null; then

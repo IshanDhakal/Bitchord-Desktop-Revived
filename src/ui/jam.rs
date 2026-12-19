@@ -268,8 +268,8 @@ fn restore_stash(app: &mut App, stash: Stash) {
     if stash.index >= stash.tracks.len() {
         return;
     }
-    app.queue_source = None;
     app.queue_list = stash.list;
+    app.queue_source = app.queue_list.as_ref().and_then(|l| l.target());
     app.queue.fill = None;
     app.play_pending = None;
     app.queue.resumes(stash.tracks, stash.rows);

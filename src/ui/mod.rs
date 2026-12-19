@@ -532,7 +532,9 @@ pub struct App {
     /// The play generation Last.fm last heard about, and whether it was scrobbled.
     scrobble: Option<(u64, bool)>,
     /// Generation started by a timestamped link, which is a new play, not a counted resume.
-    scrobble_link_generation: Option<u64>,
+    /// Generation of a play that still owes its scrobble even when it starts past half:
+    /// a new play (`report`) or a timestamped link.
+    scrobble_unscrobbled_generation: Option<u64>,
     /// Last session's song, restored paused: Play starts it from here.
     resume_at: Option<Duration>,
     /// That song came from another device's queue, so playing it here is a new play.
@@ -646,6 +648,8 @@ pub struct App {
     search: Option<SearchResults>,
     /// Where a search looks: all of YouTube Music, or just your library or your uploads.
     search_scope: crate::ytm::Scope,
+    /// The newest search request id (or lookup barrier); older answers are dropped.
+    search_ask: u64,
     /// A search's Show all, and the search it was opened on: its full song or video list,
     /// loading more as it's scrolled. Back closes it; another search starts without it.
     search_all: Option<(String, crate::ytm::Scope, crate::backend::SearchSection)>,
@@ -1395,7 +1399,7 @@ impl App {
             lastfm_busy: Default::default(),
             lastfm_result: Default::default(),
             scrobble: None,
-            scrobble_link_generation: None,
+            scrobble_unscrobbled_generation: None,
             resume_at: None,
             resume_counts: false,
             resume_as_song: false,
@@ -1453,6 +1457,7 @@ impl App {
             mood: None,
             search: None,
             search_scope: Default::default(),
+            search_ask: 0,
             search_all: None,
             lists: Lists::default(),
             sorts: sorts::ListSorts::default(),
@@ -2018,7 +2023,10 @@ impl App {
             // The empty search is the page's landing state: nothing to ask for.
             Page::Search(q) if !q.trim().is_empty() && self.search.as_ref().is_none_or(|s| &s.query != q || s.scope != self.search_scope) => match self.search_scope {
                 crate::ytm::Scope::Everywhere => Some(self.search_req(q)),
-                scope => Some(Req::SearchIn { query: q.clone(), scope }),
+                scope => {
+                    let ask = self.next_search_ask();
+                    Some(Req::SearchIn { query: q.clone(), scope, ask })
+                }
             },
             Page::Album(id) | Page::Playlist(id) => {
                 self.visit_list(id, matches!(self.page, Page::Album(_)));
@@ -2092,9 +2100,20 @@ impl App {
         self.loads
     }
 
+    /// The next id for a search answer the page still wants.
+    fn next_search_ask(&mut self) -> u64 {
+        self.search_ask += 1;
+        self.search_ask
+    }
+
     /// The request for a search of everything: the Spotify import's own query goes signed out.
-    fn search_req(&self, q: &str) -> Req {
-        if self.xfer.signed_out_query.as_deref() == Some(q) { Req::SearchSignedOut(q.to_owned()) } else { Req::Search(q.to_owned()) }
+    fn search_req(&mut self, q: &str) -> Req {
+        let ask = self.next_search_ask();
+        if self.xfer.signed_out_query.as_deref() == Some(q) {
+            Req::SearchSignedOut { query: q.to_owned(), ask }
+        } else {
+            Req::Search { query: q.to_owned(), ask }
+        }
     }
 
     /// Ask for Home (`params`: a mood's): Home waits for this one now.

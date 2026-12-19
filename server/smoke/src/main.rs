@@ -346,6 +346,9 @@ async fn main() -> R {
 
     if base().starts_with("ws://") {
         step!("stats count rooms, joins and live listeners", async {
+            // `/stats` is cached for 20 s and no earlier step asks for it; wait out any
+            // snapshot a previous run left so the baseline includes this run's rooms.
+            tokio::time::sleep(Duration::from_secs(21)).await;
             let before = stats().await?;
             let code = new_code();
             let mut h = connect(&code, true, "Host").await?;

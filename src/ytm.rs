@@ -2142,13 +2142,27 @@ struct LibraryToggle {
 /// The toggles of the songs listed so far, by video id, for the account signed in now. A
 /// song whose menu carries none (an upload, an episode, anything signed out) can't be saved,
 /// and its menu offers no Save to library, as music.youtube.com's doesn't.
-type LibraryToggleEntry = (u64, LibraryToggle);
+struct LibraryToggleEntry {
+    epoch: u64,
+    toggle: LibraryToggle,
+    /// Latest confirmed edit order; list answers requested earlier don't replace it.
+    edited: u64,
+}
 static LIBRARY_TOGGLES: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<String, LibraryToggleEntry>>> = std::sync::LazyLock::new(Default::default);
 static LIBRARY_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Monotonic order of confirmed library edits; a request snapshots it when it starts.
+static LIBRARY_EDIT_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 tokio::task_local! {
     /// The API epoch a backend request was started under.
     pub static REQUEST_EPOCH: u64;
+    /// The library edit order when a backend request was started.
+    pub static REQUEST_ORDER: u64;
+}
+
+/// Snapshot of the library edit order for a request starting now.
+pub fn library_request_order() -> u64 {
+    LIBRARY_EDIT_ORDER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Notes the current account/channel epoch for the library toggle cache.
@@ -2168,7 +2182,7 @@ fn library_toggles() -> std::sync::RwLockWriteGuard<'static, std::collections::H
 /// can't be saved, or no list has shown it signed in.
 pub fn in_library(video_id: &str) -> Option<bool> {
     let epoch = library_epoch();
-    LIBRARY_TOGGLES.read().unwrap_or_else(|e| e.into_inner()).get(video_id).filter(|(e, _)| *e == epoch).map(|(_, t)| t.saved)
+    LIBRARY_TOGGLES.read().unwrap_or_else(|e| e.into_inner()).get(video_id).filter(|e| e.epoch == epoch).map(|e| e.toggle.saved)
 }
 
 /// Forget every toggle: they're the account's, and another one (or none) is signed in.
@@ -2184,9 +2198,19 @@ fn note_library_toggle(video_id: &str, menu: &Value) {
     {
         return;
     }
-    if let Some(t) = parse_library_toggle(menu) {
-        library_toggles().insert(video_id.to_owned(), (library_epoch(), t));
-    }
+    let Some(t) = parse_library_toggle(menu) else { return };
+    let order = REQUEST_ORDER
+        .try_with(|o| *o)
+        .unwrap_or_else(|_| LIBRARY_EDIT_ORDER.load(std::sync::atomic::Ordering::Relaxed));
+    let current = library_epoch();
+    let mut map = library_toggles();
+    let edited = match map.get(video_id).filter(|e| e.epoch == current) {
+        // A list answer requested before a confirmed edit can't put the old state back.
+        Some(e) if order < e.edited => return,
+        Some(e) => e.edited,
+        None => 0,
+    };
+    map.insert(video_id.to_owned(), LibraryToggleEntry { epoch: current, toggle: t, edited });
 }
 
 /// A song menu's Save to library toggle. YouTube Music marks it with a bookmark now
@@ -2218,10 +2242,10 @@ pub async fn save_song(api: &Api, video_id: &str, save: bool) -> anyhow::Result<
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(video_id)
-            .filter(|(e, _)| *e == current && *e == epoch)
-            .map(|(_, t)| t.clone())
+            .filter(|e| e.epoch == current && e.epoch == epoch)
+            .map(|e| e.toggle.clone())
     };
-    let toggle = match known {
+    let mut toggle = match known {
         Some(t) => t,
         // Not listed signed in yet (a song from before a restart): its menu in the player.
         None => {
@@ -2237,13 +2261,18 @@ pub async fn save_song(api: &Api, video_id: &str, save: bool) -> anyhow::Result<
         let v = api.call_signed_in("feedback", json!({ "feedbackTokens": [token] })).await?;
         anyhow::ensure!(v["feedbackResponses"][0]["isProcessed"] == true, "YouTube Music didn't take the change");
     }
-    // Only a toggle still kept, under the same account/channel: signing out or switching
-    // channel meanwhile forgot them or moved to another epoch.
-    if api.epoch() == epoch
-        && let Some((entry_epoch, t)) = library_toggles().get_mut(video_id)
-        && *entry_epoch == library_epoch()
-    {
-        t.saved = save;
+    // Only under the same account/channel: signing out or switching channel meanwhile
+    // forgot the cache or moved to another epoch.
+    if api.epoch() == epoch && library_epoch() == epoch {
+        let edited = LIBRARY_EDIT_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        toggle.saved = save;
+        let mut map = library_toggles();
+        if let Some(entry) = map.get_mut(video_id).filter(|e| e.epoch == epoch) {
+            entry.toggle = toggle;
+            entry.edited = edited;
+        } else {
+            map.insert(video_id.to_owned(), LibraryToggleEntry { epoch, toggle, edited });
+        }
     }
     Ok(())
 }

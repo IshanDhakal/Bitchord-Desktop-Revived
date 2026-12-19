@@ -62,6 +62,9 @@ impl App {
                 self.queue_list = None;
                 self.play_list(tracks, 0);
             }
+            // In a locked party the only permitted list play is the room's current song:
+            // that's a pause/resume toggle, not a queue replacement.
+            Action::PlayRows(entries, i, _) if self.jam.locked() && entries.get(i).is_some_and(|e| self.playing_song().is(&e.track.id)) => self.toggle(),
             Action::PlayRows(entries, i, unshuffle) => {
                 let tracks: Vec<Track> = entries.iter().map(|e| e.track.clone()).collect();
                 let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {

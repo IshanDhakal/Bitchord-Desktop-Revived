@@ -870,6 +870,8 @@ pub struct View {
     /// under it, then goes back to the current line.
     menu_open: bool,
     menu_held: bool,
+    /// Wall time the copy menu held the scroll animations still, so they resume from it.
+    scroll_hold: f64,
     glow: Glow,
     /// Scratch for the words' glyph quads, so a frame doesn't allocate a Vec per word.
     glyphs: Vec<GlyphQuad>,
@@ -1084,6 +1086,7 @@ impl View {
 
         // Clock: the extension shows lyrics this far ahead of the media time.
         let t = f.t + if richsync { RICHSYNC_OFFSET } else { LINE_OFFSET };
+        let frame_dt = if self.last_wall == 0.0 { 0.0 } else { (f.now - self.last_wall).max(0.0) };
         let jumped = (t - self.last_t - (f.now - self.last_wall)).abs() > TIME_JUMP || self.last_wall == 0.0;
         self.last_t = t;
         self.last_wall = f.now;
@@ -1141,6 +1144,10 @@ impl View {
         let mut new_lyric = jumped || (self.was_user && !user);
         self.was_user = user;
         let held = self.menu_open;
+        if held {
+            self.scroll_hold += frame_dt;
+        }
+        let scroll_now = f.now - self.scroll_hold;
         new_lyric |= self.menu_held && !held;
         self.menu_held = held;
         for i in 0..lines_n {
@@ -1283,12 +1290,12 @@ impl View {
             if !self.scroll_set {
                 self.scroll_top = top;
                 self.scroll_set = true;
-                self.light_scroll.snap(top, f.now);
+                self.light_scroll.snap(top, scroll_now);
             } else if (top - self.scroll_top).abs() > 2.0 {
-                self.scrolls.push(ScrollAnim { start: f.now, delta: top - self.scroll_top, active: last });
+                self.scrolls.push(ScrollAnim { start: scroll_now, delta: top - self.scroll_top, active: last });
                 // The light renderer's one spring: the duration the active line's own
                 // move takes there (it staggers nothing).
-                self.light_scroll.set(top, f.now, scroll_duration(0, top - self.scroll_top), 0.0);
+                self.light_scroll.set(top, scroll_now, scroll_duration(0, top - self.scroll_top), 0.0);
                 self.scroll_top = top;
             }
             self.last_scroll = active.clone();
@@ -1308,7 +1315,7 @@ impl View {
         if !single && drag.drag_stopped() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::End, .. }))) {
             self.coast = ui.input(|i| i.pointer.velocity().y).clamp(-6000.0, 6000.0);
         }
-        if !single && self.coast != 0.0 {
+        if !single && !held && self.coast != 0.0 {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
             wheel += self.coast * dt;
             // Slowing to a stop in about a second, like a scroll area's coast.
@@ -1323,12 +1330,12 @@ impl View {
             self.user_until = f.now + USER_SCROLL_RESUME;
             self.scrolls.clear();
             // The reader's hand is on the sheet: the light renderer follows it exactly.
-            self.light_scroll.snap(self.scroll_top, f.now);
+            self.light_scroll.snap(self.scroll_top, scroll_now);
         }
         let user = f.now < self.user_until;
 
         // Scroll animations: per line, eased from where it was.
-        self.scrolls.retain(|a| f.now - a.start < 2.0);
+        self.scrolls.retain(|a| scroll_now - a.start < 2.0);
         animating |= !self.scrolls.is_empty();
         for s in &mut self.shifts {
             s.retain(|a| f.now - a.start < DECO_ENTRY);
@@ -1340,8 +1347,8 @@ impl View {
         // for older computers — whole words, a clipped sweep, one eased scroll.
         if f.light {
             let layout = self.layout.as_mut().unwrap();
-            let (seek, moving, copied, menu_open) = light_paint(ui, &f, &cfg, layout, &mut self.states, &mut self.glow, &self.light_scroll, t, active_line, credits_focused, user, atlas_gen);
-            animating |= moving || self.light_scroll.moving(f.now) || f.playing;
+            let (seek, moving, copied, menu_open) = light_paint(ui, &f, &cfg, layout, &mut self.states, &mut self.glow, &self.light_scroll, scroll_now, t, active_line, credits_focused, user, atlas_gen);
+            animating |= moving || self.light_scroll.moving(scroll_now) || f.playing;
             self.menu_open = menu_open;
             return Out { seek, animating, user_scrolling: user, active_h: 0.0, copied };
         }
@@ -1366,7 +1373,7 @@ impl View {
             for a in &self.scrolls {
                 let rel = i as isize - a.active as isize;
                 let d = scroll_duration(rel, a.delta);
-                let p = ((f.now - a.start) / d).clamp(0.0, 1.0) as f32;
+                let p = ((scroll_now - a.start) / d).clamp(0.0, 1.0) as f32;
                 dy += a.delta * (1.0 - SCROLL_EASE.at(p));
             }
             if let Some(shifts) = self.shifts.get(i) {
@@ -1898,6 +1905,7 @@ fn light_paint(
     states: &[LineState],
     glow: &mut Glow,
     scroll: &Trans,
+    scroll_now: f64,
     t: f64,
     active_line: Option<usize>,
     credits_focused: bool,
@@ -1908,7 +1916,7 @@ fn light_paint(
     let rect = f.rect;
     let painter = ui.painter_at(rect);
     let first_shape = ctx.graphics(|g| g.get(painter.layer_id()).map_or(ShapeIdx(0), |l| l.next_idx()));
-    let origin_y = rect.top() - scroll.value(f.now) + layout.pad_top;
+    let origin_y = rect.top() - scroll.value(scroll_now) + layout.pad_top;
     let x0 = rect.left() + cfg.pad.0;
     let line_w = rect.width() - cfg.pad.0 - cfg.pad.1;
     let ppp = ctx.pixels_per_point();

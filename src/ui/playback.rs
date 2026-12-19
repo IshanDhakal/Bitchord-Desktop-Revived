@@ -768,7 +768,7 @@ impl App {
         self.resume_at = None;
         self.resume_counts = false;
         self.generation = self.alloc_generation();
-        self.scrobble_link_generation = linked.is_some().then_some(self.generation);
+        self.scrobble_unscrobbled_generation = (report || linked.is_some()).then_some(self.generation);
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         self.audio_info = None;
         // The new song's stream stats arrive with its own decoder; a background

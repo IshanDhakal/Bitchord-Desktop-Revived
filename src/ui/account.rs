@@ -203,8 +203,8 @@ pub(super) fn valid_google_cookie_header(header: &str) -> bool {
         if part.is_empty() {
             continue;
         }
-        let Some((name, value)) = part.split_once('=') else { return false };
-        if name.trim().is_empty() || value.trim().is_empty() {
+        let Some((name, _value)) = part.split_once('=') else { return false };
+        if name.trim().is_empty() {
             return false;
         }
         any = true;
@@ -238,6 +238,7 @@ mod tests {
     #[test]
     fn google_cookie_header_requires_name_value_pairs() {
         assert!(valid_google_cookie_header("SAPISID=abc; SID=xyz"));
+        assert!(valid_google_cookie_header("SAPISID=auth; SID=session; optional="));
         assert!(!valid_google_cookie_header("rawsecretvaluewithoutanequals"));
         assert!(!valid_google_cookie_header("SAPISID=abc; broken"));
         assert!(!valid_google_cookie_header("=value"));

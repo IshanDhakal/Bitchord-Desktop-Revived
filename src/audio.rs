@@ -3016,6 +3016,8 @@ struct Bridge {
     raw: bool,
     /// Master gain is zero: the room is silenced rather than only its input.
     muted: Arc<AtomicBool>,
+    /// This frame's `muted`, set when the frame is pulled.
+    muted_frame: bool,
     /// The visualizer's tap: everything this bridge hands the device, analysed for drawing.
     tap: spectrum::Tap,
 }
@@ -3031,7 +3033,7 @@ impl Bridge {
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
         let mut tap = status.spectrum.attach();
         tap.format(rate, channels);
-        Self { inner: Some(source), slot, channels, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, limiter, bit_perfect: status.active_bit_perfect.clone(), raw: status.active_bit_perfect.load(Ordering::Relaxed), muted: status.master_muted.clone(), tap }
+        Self { inner: Some(source), slot, channels, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, limiter, bit_perfect: status.active_bit_perfect.clone(), raw: status.active_bit_perfect.load(Ordering::Relaxed), muted: status.master_muted.clone(), muted_frame: status.master_muted.load(Ordering::Relaxed), tap }
     }
 }
 
@@ -3053,17 +3055,19 @@ impl Iterator for Bridge {
                 self.reverb.reset();
             }
             let muted = self.muted.load(Ordering::Relaxed);
-            if muted {
-                self.reverb.reset();
-                self.frame.fill(0.0);
-            }
-            if !self.raw && !muted {
-                for (c, s) in self.frame.iter_mut().enumerate() {
-                    *s = self.eq.process(*s, c);
-                }
-                // The room adds to the music's peaks.
-                if self.reverb.process(&mut self.frame) {
-                    self.limiter.boost();
+            self.muted_frame = muted;
+            if !self.raw {
+                if muted {
+                    self.reverb.reset();
+                    self.frame.fill(0.0);
+                } else {
+                    for (c, s) in self.frame.iter_mut().enumerate() {
+                        *s = self.eq.process(*s, c);
+                    }
+                    // The room adds to the music's peaks.
+                    if self.reverb.process(&mut self.frame) {
+                        self.limiter.boost();
+                    }
                 }
             }
             // Unheard, the tap costs one atomic load a frame; heard, it is what the visualizer
@@ -3072,10 +3076,11 @@ impl Iterator for Bridge {
         }
         let out = if self.raw {
             self.frame.get(channel).copied().unwrap_or(0.0)
-        } else if self.muted.load(Ordering::Relaxed) {
-            0.0
         } else {
-            self.limiter.process(self.frame.get(channel).copied().unwrap_or(0.0), channel)
+            // The limiter keeps its interleaved delay state moving even while muted, so
+            // unmuting doesn't replay pre-mute audio or swap the channels.
+            let out = self.limiter.process(self.frame.get(channel).copied().unwrap_or(0.0), channel);
+            if self.muted_frame { 0.0 } else { out }
         };
         self.tap.push(channel as u16, out);
         Some(out)

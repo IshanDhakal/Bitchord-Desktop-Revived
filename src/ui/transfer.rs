@@ -75,6 +75,16 @@ fn spotify_thumbs(art: &Option<String>) -> Vec<Thumb> {
 }
 
 /// The Spotify logo: a green rounded square with its three arcs.
+/// Open a signed-out catalog lookup: reset the scope, drop cached results and bump the
+/// search id so an account search still in flight cannot replace this one.
+fn open_signed_out_search(app: &mut App, query: String) {
+    app.xfer.signed_out_query = Some(query.clone());
+    app.search = None;
+    app.search_scope = crate::ytm::Scope::Everywhere;
+    app.search_ask += 1;
+    app.actions.push(Action::Go(Page::Search(query)));
+}
+
 fn badge(ui: &Ui, rect: Rect) {
     ui.painter().rect_filled(rect, rect.width() * 0.27, SPOTIFY);
     let s = rect.width() / 24.0;
@@ -1135,9 +1145,7 @@ fn review(app: &mut App, ui: &mut Ui) {
         // The search page picks for this song until it's left.
         app.xfer.picking = Some(at);
         app.xfer.pick = None;
-        app.xfer.signed_out_query = Some(query.clone());
-        app.search = None;
-        app.actions.push(Action::Go(Page::Search(query)));
+        open_signed_out_search(app, query.clone());
         return;
     }
     if let Some(k) = focus_to {
@@ -1383,9 +1391,7 @@ fn done(app: &mut App, ui: &mut Ui) {
         app.toast(tr!("transfer-list-copied"));
     }
     if let Some(q) = search {
-        app.xfer.signed_out_query = Some(q.clone());
-        app.search = None;
-        app.actions.push(Action::Go(Page::Search(q)));
+        open_signed_out_search(app, q);
     }
     if open {
         match (dest, first_playlist) {

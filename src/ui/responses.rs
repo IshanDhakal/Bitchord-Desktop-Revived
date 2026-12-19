@@ -370,10 +370,17 @@ impl App {
                 }
             }
             Resp::SearchIn(r) => {
-                self.search = Some(r);
-                self.loading = false;
+                if r.ask == self.search_ask {
+                    self.search = Some(r);
+                    self.loading = false;
+                }
             }
             Resp::Search(r) => {
+                // An account search that was still on its way when a transfer lookup opened
+                // the page must not replace the signed-out results.
+                if r.ask != self.search_ask {
+                    return;
+                }
                 if self.smoke.as_ref() == Some(&r.query) {
                     self.smoke = None;
                     if !r.tracks.is_empty() {

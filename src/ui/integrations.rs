@@ -371,11 +371,10 @@ impl App {
         let http = self.backend.http();
         let due = dur >= Duration::from_secs(30) && pos >= (dur / 2).min(Duration::from_secs(240));
         if self.scrobble.is_none_or(|(g, _)| g != self.generation) {
-            // A play that starts past the mark (last session's song picked up, a long track
-            // where it was left) was counted when it got there before; a new timestamped
-            // link play starting past it still owes its scrobble.
-            let from_link = self.scrobble_link_generation == Some(self.generation);
-            self.scrobble = Some((self.generation, due && !from_link));
+            // A play that starts past the mark was counted when it got there before,
+            // unless this generation is a new play or a timestamped link.
+            let unscrobbled = self.scrobble_unscrobbled_generation == Some(self.generation);
+            self.scrobble = Some((self.generation, due && !unscrobbled));
             let p = play.clone();
             self.backend.spawn(async move { crate::lastfm::now_playing(&http, &p).await });
             return;
