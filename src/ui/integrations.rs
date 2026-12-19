@@ -603,7 +603,6 @@ impl App {
                         self.tray_single_click(ctx, frame, &mut assumed_playing);
                     }
                     self.tray_click = Some(at);
-                    ctx.request_repaint_after(interval.saturating_sub(at.elapsed()));
                 }
                 crate::tray::Cmd::Show => self.bring_back(ctx, is_wayland(frame)),
                 crate::tray::Cmd::PlayPause => {
@@ -635,17 +634,11 @@ impl App {
                 }
             }
         }
-        if let Some(at) = self.tray_click {
-            let interval = crate::tray::double_click_time();
-            if at.elapsed() >= interval {
-                self.tray_click = None;
-                self.tray_single_click(ctx, frame, &mut assumed_playing);
-            } else {
-                // An immediate repaint (the tray's own wake) can suppress an earlier
-                // one-shot request, so every pass with a click pending re-arms the
-                // remaining interval from the click's own stamp.
-                ctx.request_repaint_after(interval.saturating_sub(at.elapsed()));
-            }
+        if let Some(at) = self.tray_click
+            && tray_click_due(ctx, at, crate::tray::double_click_time())
+        {
+            self.tray_click = None;
+            self.tray_single_click(ctx, frame, &mut assumed_playing);
         }
     }
 
@@ -917,4 +910,58 @@ impl App {
 pub(super) fn is_wayland(frame: &eframe::Frame) -> bool {
     use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     frame.display_handle().is_ok_and(|h| matches!(h.as_raw(), RawDisplayHandle::Wayland(_)))
+}
+
+/// Whether a tray click made `at` has waited out `wait` (the double-click time). Until
+/// then it asks for a repaint when it will have, on every pass: one asked for in the pass
+/// the tray's wake runs gets lost, as egui only passes on a delay shorter than the one
+/// already due, and a paused app in the tray has nothing else to wake it (#661).
+fn tray_click_due(ctx: &egui::Context, at: std::time::Instant, wait: std::time::Duration) -> bool {
+    let left = wait.saturating_sub(at.elapsed());
+    if !left.is_zero() {
+        ctx.request_repaint_after(left);
+    }
+    left.is_zero()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The repaint delays egui asks the window for after the tray's wake, once an idle app
+    /// (paused, in the tray) runs `pass` in the pass that sees the click and the ones after.
+    fn asked_after_tray_wake(pass: impl Fn(&egui::Context, usize)) -> Vec<std::time::Duration> {
+        use std::sync::{Arc, Mutex};
+        let ctx = egui::Context::default();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a = asked.clone();
+        ctx.set_request_repaint_callback(move |info| a.lock().unwrap().push(info.delay));
+        let run = |n| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| pass(ui.ctx(), n));
+            out.textures_delta.clear();
+        };
+        // Settle until nothing asks for a repaint any more.
+        for _ in 0..20 {
+            asked.lock().unwrap().clear();
+            run(usize::MAX);
+            if asked.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        assert!(asked.lock().unwrap().is_empty(), "never idle");
+        ctx.request_repaint();
+        for n in 0..3 {
+            run(n);
+        }
+        asked.lock().unwrap().clone()
+    }
+
+    /// A tray click waits out the double-click time before it plays or pauses, and the
+    /// app has to be woken then even when nothing else repaints (paused, in the tray) (#661).
+    #[test]
+    fn a_waiting_tray_click_wakes_the_app_when_it_is_due() {
+        let (at, wait) = (std::time::Instant::now(), std::time::Duration::from_secs(60));
+        let asked = asked_after_tray_wake(|ctx, n| assert!(n == usize::MAX || !tray_click_due(ctx, at, wait)));
+        assert!(asked.iter().any(|d| !d.is_zero() && *d <= wait), "asked: {asked:?}");
+    }
 }
