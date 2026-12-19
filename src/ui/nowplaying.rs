@@ -1611,7 +1611,6 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let mut view = std::mem::take(&mut app.lyric_view);
     let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None } } else { view.show(ui, frame) };
     app.lyric_view = view;
-    copied_toast(app, out.copied);
     if let Some(s) = out.seek {
         app.actions.push(Action::Seek(s as f32));
     }
@@ -1659,6 +1658,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
             app.lyric_view.resume();
         }
     }
+    copied_toast(app, out.copied);
 }
 
 fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {

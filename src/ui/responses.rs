@@ -309,6 +309,7 @@ impl App {
             Action::Open(crate::model::Target::Song(t)) | Action::Radio(t) => song(t),
             Action::Open(target) | Action::PlayCollection(target, _) => card(target),
             Action::Play(tracks, i) => tracks.get(*i).and_then(song),
+            Action::PlayRows(entries, i, _) => entries.get(*i).map(|e| &e.track).and_then(song),
             _ => None,
         }
     }
@@ -540,6 +541,7 @@ impl App {
                 }
                 self.all_downloaded.clear();
                 if let Some(list) = &mut self.downloads
+                    && crate::downloads::path(&id).is_none()
                     && let Some(i) = list.iter().position(|t| t.id == id)
                 {
                     list.remove(i);
@@ -1277,6 +1279,9 @@ impl App {
     /// stream refused is the backup stream's to offer first.
     fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
         if generation == self.generation {
+            if super::connect::handle_local_play_error(self, generation) {
+                return;
+            }
             if offer_backup_at.is_some_and(|at| self.offer_backup_stream(at)) {
                 return;
             }

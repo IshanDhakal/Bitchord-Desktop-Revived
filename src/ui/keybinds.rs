@@ -221,11 +221,23 @@ impl Bindings {
     /// The saved combinations, or the defaults when nothing readable is stored.
     pub fn load(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let mut out = Self::default();
+        let mut settings_saved = false;
         for (i, cmd) in Cmd::ALL.into_iter().enumerate() {
             if let Some(v) = get(cmd.key())
                 && parse_combo(&v).is_some()
             {
+                if cmd == Cmd::OpenSettings {
+                    settings_saved = true;
+                }
                 out.combos[i] = v;
+            }
+        }
+        // Don't add the new Settings default over a binding the user already saved
+        // for another command (e.g. Next on Ctrl+Comma).
+        if !settings_saved {
+            let combo = out.get(Cmd::OpenSettings).to_owned();
+            if !combo.is_empty() && out.used_by(&combo, Cmd::OpenSettings).is_some() {
+                out.set(Cmd::OpenSettings, String::new());
             }
         }
         out
@@ -261,21 +273,24 @@ mod tests {
                 taken = bindings.take_once(Cmd::OpenSettings, ctx);
                 // Taken with it: nothing later in the frame sees the key again.
                 assert!(!bindings.take_once(Cmd::OpenSettings, ctx));
-            });
+            }).textures_delta.clear();
             assert_eq!(taken, opens, "with {modifiers:?}");
         }
         // An unfocused window's keys aren't ours either.
         let ctx = egui::Context::default();
         let mut taken = false;
-        ctx.run_ui(egui::RawInput { events: vec![press(egui::Modifiers::CTRL)], ..Default::default() }, |ctx| {
+        ctx.run_ui(egui::RawInput { events: vec![press(egui::Modifiers::CTRL)], focused: false, ..Default::default() }, |ctx| {
             taken = bindings.take_once(Cmd::OpenSettings, ctx);
-        });
+        }).textures_delta.clear();
         assert!(!taken);
         // Holding the key (an auto-repeat) doesn't open Settings again.
         let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput { events: vec![press(egui::Modifiers::CTRL)], focused: true, ..Default::default() }, |ctx| {
+            assert!(bindings.take_once(Cmd::OpenSettings, ctx));
+        }).textures_delta.clear();
         ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::Comma, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::CTRL }], focused: true, ..Default::default() }, |ctx| {
             assert!(!bindings.take_once(Cmd::OpenSettings, ctx));
-        });
+        }).textures_delta.clear();
     }
 }
 

@@ -76,7 +76,7 @@ impl Prefs {
             if order.iter().any(|(q, _)| q == p) {
                 continue;
             }
-            let at = if *p == Provider::OriginalRetimed {
+            let mut at = if *p == Provider::OriginalRetimed {
                 order.iter().position(|(q, _)| q.sync() == SyncKind::Unsynced).unwrap_or(order.len())
             } else {
                 Provider::ALL[..di]
@@ -86,6 +86,11 @@ impl Prefs {
                     .or_else(|| Provider::ALL[di + 1..].iter().find_map(|next| order.iter().position(|(q, _)| q == next)))
                     .unwrap_or(order.len())
             };
+            if *p != Provider::OriginalRetimed && p.sync() == SyncKind::Unsynced {
+                if let Some(retimed) = order.iter().position(|(q, _)| *q == Provider::OriginalRetimed) {
+                    at = at.max(retimed + 1);
+                }
+            }
             order.insert(at, (*p, true));
         }
         let num = |k: &str| get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);

@@ -372,8 +372,10 @@ impl App {
         let due = dur >= Duration::from_secs(30) && pos >= (dur / 2).min(Duration::from_secs(240));
         if self.scrobble.is_none_or(|(g, _)| g != self.generation) {
             // A play that starts past the mark (last session's song picked up, a long track
-            // where it was left) was counted when it got there before.
-            self.scrobble = Some((self.generation, due));
+            // where it was left) was counted when it got there before; a new timestamped
+            // link play starting past it still owes its scrobble.
+            let from_link = self.scrobble_link_generation == Some(self.generation);
+            self.scrobble = Some((self.generation, due && !from_link));
             let p = play.clone();
             self.backend.spawn(async move { crate::lastfm::now_playing(&http, &p).await });
             return;
@@ -691,6 +693,7 @@ impl App {
                 }
                 app.np_open = false;
                 app.go(page);
+                app.show_window(ctx);
             };
             let nav_settings = |app: &mut Self, tab: super::pages::SettingsTab| {
                 nav_page(app, super::Page::Settings);
@@ -755,6 +758,7 @@ impl App {
                         self.go(super::Page::Search(q));
                     }
                     self.search_refocus = true;
+                    self.show_window(ctx);
                 }
                 Cmd::Home => nav_page(self, super::Page::Home),
                 Cmd::Explore => nav_page(self, super::Page::New),
@@ -782,16 +786,19 @@ impl App {
                         if self.fullscreen && !self.np_open {
                             self.set_fullscreen(ctx, false);
                         }
+                        self.show_window(ctx);
                     }
                 }
                 Cmd::Lyrics => {
                     if !self.mini.busy() && self.current().is_some() {
                         self.toggle_lyrics();
+                        self.show_window(ctx);
                     }
                 }
                 Cmd::Queue => {
                     if !self.mini.busy() {
                         self.toggle_queue();
+                        self.show_window(ctx);
                     }
                 }
                 Cmd::FullScreenPlayer => {

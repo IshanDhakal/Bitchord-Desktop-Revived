@@ -72,6 +72,17 @@ impl QueueList {
             Target::Song(_) => None,
         }
     }
+
+    /// The collection source this queue list plays from, if it is one.
+    pub fn target(&self) -> Option<crate::model::Target> {
+        use crate::model::Target;
+        match self {
+            Self::Album(id) => Some(Target::Album(id.clone())),
+            Self::Playlist(id) => Some(Target::Playlist(id.clone())),
+            Self::Artist(id) => Some(Target::Artist(id.clone())),
+            _ => None,
+        }
+    }
 }
 
 /// Whether a click on the song playing, in the list `page` shows (`None`: not a list),
@@ -246,8 +257,13 @@ impl Queue {
     /// After a change made straight to `tracks`, put each row of `before` back on its
     /// song, by the video id every row carries; a song that left takes its row with it.
     pub fn rows_followed(&mut self, before: Vec<Option<Arc<Row>>>) {
-        let mut left = before;
-        self.rows = self.tracks.iter().map(|t| left.iter().position(|r| r.as_ref().is_some_and(|r| r.video == t.id)).map(|at| left.swap_remove(at)).flatten()).collect();
+        // Match each song to the next unused row for its video id, in order: an
+        // unchanged edit keeps every row where it was, and duplicate copies never swap.
+        let mut left: std::collections::HashMap<String, std::collections::VecDeque<Arc<Row>>> = std::collections::HashMap::new();
+        for r in before.into_iter().flatten() {
+            left.entry(r.video.clone()).or_default().push_back(r);
+        }
+        self.rows = self.tracks.iter().map(|t| left.get_mut(&t.id).and_then(|q| q.pop_front())).collect();
     }
 
     /// The playlist row song `i` was played from, when it's still that song there: Remove
@@ -378,6 +394,15 @@ impl Queue {
         }
     }
 
+    /// Notes that this queue started shuffled from `original` (the unshuffled order):
+    /// the shuffle toggle shows on and can restore that order.
+    pub fn set_shuffled_order(&mut self, original: Vec<Track>) {
+        self.shuffle_original = Some(original);
+        if let Some(fill) = &mut self.fill {
+            fill.shuffled = true;
+        }
+    }
+
     /// Shuffle off without restoring the original order — the tail keeps the order it
     /// has now, which a phone's Up next edit has just defined. A playlist still filling
     /// must not shuffle its next pages in behind that order, so its flag goes too.
@@ -420,6 +445,19 @@ impl Queue {
     /// Whether the tail is shuffled now (and clicking the button would restore the order).
     pub fn shuffled(&self) -> bool {
         self.shuffle_original.is_some()
+    }
+
+    /// Sets the shuffle flag without reordering `tracks` (used when mirroring a remote phone's
+    /// shuffle state whose reordered queue arrives separately as a `Queue` frame).
+    pub fn set_shuffle_flag(&mut self, on: bool) {
+        if on {
+            if self.shuffle_original.is_none() {
+                let start = self.index.map_or(0, |i| i + 1).min(self.tracks.len());
+                self.shuffle_original = Some(self.tracks[start..].to_vec());
+            }
+        } else {
+            self.shuffle_off();
+        }
     }
 
     /// Play `t` after the current song: true when nothing was playing, so it starts now.
@@ -490,7 +528,7 @@ impl Queue {
         if self.tracks.len() <= usize::from(keep.is_some()) && self.fill.is_none() {
             return None;
         }
-        let keep_row = self.index.and_then(|i| self.rows.get(i).cloned().flatten());
+        let keep_row = self.index.and_then(|i| self.rows.get(i).cloned());
         let before = self.save();
         self.tracks = keep.into_iter().collect();
         self.rows = keep_row.into_iter().collect();
@@ -1326,7 +1364,7 @@ mod tests {
         // A song added by hand has no row.
         q.enqueue(track("z"));
         assert_eq!(row(&q, 2), None);
-        assert_eq!(q.current_row().map(|r| r.set_id), Some("s2".into()));
+        assert_eq!(q.current_row().map(|r| r.set_id.clone()), Some("s2".into()));
 
         // Shuffled and back in order, the rows are where they were.
         let mut q = Queue::new(Repeat::Off);

@@ -371,6 +371,16 @@ impl App {
 
     /// `fill`: the queue is a playlist still coming in, and its other songs follow.
     pub(super) fn play_list_filling(&mut self, tracks: Vec<impl Into<Entry>>, start: usize, fill: Option<QueueFill>) {
+        self.play_list_filling_marked(tracks, start, fill, None);
+    }
+
+    /// Like `play_list_filling`, for a list deliberately shuffled before playing:
+    /// `original` is its unshuffled song order.
+    pub(super) fn play_list_shuffled(&mut self, tracks: Vec<Entry>, start: usize, fill: Option<QueueFill>, original: Vec<Track>) {
+        self.play_list_filling_marked(tracks, start, fill, Some(original));
+    }
+
+    fn play_list_filling_marked(&mut self, tracks: Vec<impl Into<Entry>>, start: usize, fill: Option<QueueFill>, shuffled_original: Option<Vec<Track>>) {
         let tracks: Vec<Entry> = tracks.into_iter().map(Into::into).collect();
         // Every list this player didn't pick itself — an opened episode, a link's
         // playlist, an answer from the backend — lands here, so a phone showing
@@ -386,6 +396,9 @@ impl App {
         // Shuffle stays on for the next list (#376), but not in someone else's party, whose
         // shuffle is the host's.
         let played = if self.jam.follows() { self.queue.replace(tracks, start, fill) } else { self.queue.replace_keeping_shuffle(tracks, start, fill) };
+        if played && let Some(original) = shuffled_original {
+            self.queue.set_shuffled_order(original);
+        }
         if hidden {
             self.toast(if played { tr!("status-explicit-skipped") } else { tr!("status-no-clean-tracks") });
         }
@@ -426,6 +439,7 @@ impl App {
         }
         self.queue.adopt(s.queue, s.index, s.unshuffled);
         self.queue_list = s.list;
+        self.queue_source = self.queue_list.as_ref().and_then(|l| l.target());
         let shown = s.playing_as.clone().unwrap_or_else(|| track.clone());
         self.playing_as = s.playing_as.map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         let dur = shown.duration.map_or(s.duration_ms, |d| d as u64 * 1000);
@@ -754,6 +768,7 @@ impl App {
         self.resume_at = None;
         self.resume_counts = false;
         self.generation = self.alloc_generation();
+        self.scrobble_link_generation = linked.is_some().then_some(self.generation);
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         self.audio_info = None;
         // The new song's stream stats arrive with its own decoder; a background
@@ -1287,7 +1302,17 @@ impl App {
     pub(super) fn next(&mut self) {
         // A phone is steered: the skip goes there, this computer's queue waits aside.
         if self.steered().is_some() {
-            self.connect.link.remote_command(serde_json::json!({ "action": "next" }));
+            if let Some(peer) = self.connect.remote_peer_id().map(str::to_owned) {
+                self.connect.manager.send(
+                    &peer,
+                    crate::connect::SessionMessage::Control(crate::connect::ConnectControl {
+                        action: "next".to_owned(),
+                        ..crate::connect::ConnectControl::default()
+                    }),
+                );
+            } else {
+                self.connect.link.remote_command(serde_json::json!({ "action": "next" }));
+            }
             return;
         }
         if self.jam.locked() {
@@ -1301,7 +1326,17 @@ impl App {
 
     pub(super) fn prev(&mut self) {
         if self.steered().is_some() {
-            self.connect.link.remote_command(serde_json::json!({ "action": "previous" }));
+            if let Some(peer) = self.connect.remote_peer_id().map(str::to_owned) {
+                self.connect.manager.send(
+                    &peer,
+                    crate::connect::SessionMessage::Control(crate::connect::ConnectControl {
+                        action: "previous".to_owned(),
+                        ..crate::connect::ConnectControl::default()
+                    }),
+                );
+            } else {
+                self.connect.link.remote_command(serde_json::json!({ "action": "previous" }));
+            }
             return;
         }
         if self.jam.locked() {
@@ -1318,7 +1353,18 @@ impl App {
 
     pub(super) fn seek_to(&mut self, at: Duration) {
         if self.steered().is_some() {
-            self.connect.link.remote_command(serde_json::json!({ "action": "seek", "position": at.as_millis() as i64 }));
+            if let Some(peer) = self.connect.remote_peer_id().map(str::to_owned) {
+                self.connect.manager.send(
+                    &peer,
+                    crate::connect::SessionMessage::Control(crate::connect::ConnectControl {
+                        action: "seek".to_owned(),
+                        position_ms: Some(at.as_millis() as i64),
+                        ..crate::connect::ConnectControl::default()
+                    }),
+                );
+            } else {
+                self.connect.link.remote_command(serde_json::json!({ "action": "seek", "position": at.as_millis() as i64 }));
+            }
             return;
         }
         self.seek_wheel_seeked(at.as_secs_f32());
@@ -1350,8 +1396,21 @@ impl App {
     /// only then (a locked jam's rejoin that resumes nothing accepted nothing).
     pub(super) fn toggle_from(&mut self, playing: bool) -> bool {
         // While steering, play and pause are the phone's.
-        if self.steered().is_some() {
-            self.connect.link.remote_command(serde_json::json!({ "action": "toggle" }));
+        if let Some(remote) = self.steered() {
+            if remote.kind == "bitchord" {
+                let want_play = !self.connect.effective_remote_playing(&remote.id, remote.playing);
+                self.connect.note_remote_play_intent(&remote.id, want_play);
+                let action = if want_play { "play" } else { "pause" };
+                self.connect.manager.send(
+                    &remote.id,
+                    crate::connect::SessionMessage::Control(crate::connect::ConnectControl {
+                        action: action.to_owned(),
+                        ..crate::connect::ConnectControl::default()
+                    }),
+                );
+            } else {
+                self.connect.link.remote_command(serde_json::json!({ "action": "toggle" }));
+            }
             return true;
         }
         if self.queue.index.is_none() {
@@ -1388,7 +1447,18 @@ impl App {
         // The steered phone shuffles its own queue, and the button shows its answer.
         if let Some(remote) = self.steered() {
             let on = !remote.shuffle;
-            self.connect.link.remote_command(serde_json::json!({ "action": "shuffle", "value": on }));
+            if let Some(peer) = self.connect.remote_peer_id().map(str::to_owned) {
+                self.connect.manager.send(
+                    &peer,
+                    crate::connect::SessionMessage::Control(crate::connect::ConnectControl {
+                        action: "shuffle".to_owned(),
+                        shuffle: Some(on),
+                        ..crate::connect::ConnectControl::default()
+                    }),
+                );
+            } else {
+                self.connect.link.remote_command(serde_json::json!({ "action": "shuffle", "value": on }));
+            }
             return;
         }
         if self.jam.locked() {
@@ -1412,13 +1482,29 @@ impl App {
     /// mirrored queue would only be undone by the next frame's answer.
     pub(super) fn repeat_toggle(&mut self) {
         if let Some(remote) = self.steered() {
-            // The phone's cycle, the mirror of the button's: 0 off, 2 all, 1 the one song.
-            let next = match remote.repeat {
-                0 => 2,
-                2 => 1,
-                _ => 0,
-            };
-            self.connect.link.remote_command(serde_json::json!({ "action": "repeat", "value": next }));
+            if let Some(peer) = self.connect.remote_peer_id().map(str::to_owned) {
+                let next = match remote.repeat {
+                    0 => crate::connect::REPEAT_ALL,
+                    2 => crate::connect::REPEAT_ONE,
+                    _ => crate::connect::REPEAT_OFF,
+                };
+                self.connect.manager.send(
+                    &peer,
+                    crate::connect::SessionMessage::Control(crate::connect::ConnectControl {
+                        action: "repeat".to_owned(),
+                        repeat: Some(next.to_owned()),
+                        ..crate::connect::ConnectControl::default()
+                    }),
+                );
+            } else {
+                // The phone's cycle, the mirror of the button's: 0 off, 2 all, 1 the one song.
+                let next = match remote.repeat {
+                    0 => 2,
+                    2 => 1,
+                    _ => 0,
+                };
+                self.connect.link.remote_command(serde_json::json!({ "action": "repeat", "value": next }));
+            }
             return;
         }
         self.queue.repeat = match self.queue.repeat {

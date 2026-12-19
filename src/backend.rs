@@ -1025,10 +1025,10 @@ fn note_new_playlist(made: &NewPlaylists, id: &str) {
 /// YouTube's servers learn of it one by one, and one that has it can be followed by one
 /// that doesn't yet (#641). While it's new, a load answered that way asks again, `wait`
 /// apart; other errors fail at once.
-async fn load_new_playlist<T, F: std::future::Future<Output = anyhow::Result<T>>>(made: &NewPlaylists, id: &str, wait: std::time::Duration, mut load: impl FnMut() -> F) -> anyhow::Result<T> {
+async fn load_new_playlist<T, F: std::future::Future<Output = anyhow::Result<T>>>(made: &NewPlaylists, id: &str, wait: std::time::Duration, clock: impl Fn() -> std::time::Instant, mut load: impl FnMut() -> F) -> anyhow::Result<T> {
     loop {
         match load().await {
-            Err(e) if e.downcast_ref::<ytm::NoPlaylist>().is_some() && made.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(m, at)| m == id && at.elapsed() < NEW_PLAYLIST_FOR) => {
+            Err(e) if e.downcast_ref::<ytm::NoPlaylist>().is_some() && made.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(m, at)| m == id && clock().saturating_duration_since(*at) < NEW_PLAYLIST_FOR) => {
                 log::debug!("new playlist {id} not there yet: {e:#}");
                 tokio::time::sleep(wait).await;
             }
@@ -1365,11 +1365,11 @@ impl Backend {
         if scope.as_ref().is_some_and(|s| *s != self.listening_scope()) {
             return;
         }
-        let task = self.rt.spawn(async move {
+        let task = self.rt.spawn(ytm::REQUEST_EPOCH.scope(epoch, async move {
             let r = this.handle(req, account).await;
             log::debug!("{what}: done in {:?}", t0.elapsed());
             r
-        });
+        }));
         let this = self.clone();
         self.rt.spawn(async move {
             // A panic in a handler (or a library it calls) fails just this request,
@@ -1512,7 +1512,7 @@ impl Backend {
                 }
                 Req::Album { id, load } => Resp::Collection { load, c: ytm::album(api, &id).await?, more: false },
                 Req::Playlist { id, load, stream: false } => {
-                    let c = load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), || ytm::playlist(api, &id, me, None)).await?;
+                    let c = load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), std::time::Instant::now, || ytm::playlist(api, &id, me, None)).await?;
                     Resp::Collection { load, c, more: false }
                 }
                 Req::Playlist { id, load, stream: true } => self.stream_playlist(id, load, me).await?,
@@ -2436,13 +2436,32 @@ impl Backend {
         None
     }
 
+    /// Cookie names safe to log: only recognised Google auth names from `name=value` pairs.
+    fn cookie_names_for_log(cookie: &str) -> Vec<&str> {
+        const KNOWN: &[&str] = &[
+            "SAPISID", "__Secure-3PAPISID", "SID", "__Secure-1PSID", "__Secure-3PSID",
+            "__Secure-1PSIDTS", "__Secure-3PSIDTS", "HSID", "SSID", "APISID", "LOGIN_INFO",
+            "SAPISIDHASH", "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC", "PREF", "AEC",
+            "NID", "SOCS", "__Secure-ENID", "CONSENT",
+        ];
+        cookie
+            .split(';')
+            .filter_map(|kv| {
+                let (name, value) = kv.trim().split_once('=')?;
+                let (name, value) = (name.trim(), value.trim());
+                (!name.is_empty() && !value.is_empty() && KNOWN.contains(&name)).then_some(name)
+            })
+            .take(40)
+            .collect()
+    }
+
     /// Sign in with the youtube.com cookies the Google sign-in window hands over.
     async fn set_cookie(&self, cookie: &str) -> anyhow::Result<()> {
         let cookie = cookie.trim();
         anyhow::ensure!(!cookie.is_empty(), "no youtube.com cookies found");
         let session = self.api.session_from_cookie(cookie).await.inspect_err(|e| {
             // Names only, never values: enough to see whether SAPISID etc. arrived.
-            let names: Vec<&str> = cookie.split(';').filter_map(|kv| kv.trim().split('=').next()).take(40).collect();
+            let names = Self::cookie_names_for_log(cookie);
             log::warn!("cookie sign-in rejected: {e:#}; cookie names: {names:?}");
         })?;
         self.api.sign_in(session);
@@ -4064,7 +4083,7 @@ impl Backend {
     /// Send a playlist's first page right away, then each next page as it arrives
     /// (YouTube takes about half a second per page of 100). The last one is returned.
     async fn stream_playlist(&self, id: String, load: u64, me: bool) -> anyhow::Result<Resp> {
-        let (c, mut token, limit) = load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), || ytm::playlist_start(&self.api, &id, me, None)).await?;
+        let (c, mut token, limit) = load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), std::time::Instant::now, || ytm::playlist_start(&self.api, &id, me, None)).await?;
         let mut have = c.tracks.len();
         let mut resp = Resp::Collection { load, c, more: token.is_some() && have < limit };
         while let Some(t) = token.take().filter(|_| have < limit) {
@@ -4511,6 +4530,20 @@ mod resolve_tests {
 }
 
 #[cfg(test)]
+mod cookie_log_tests {
+    use super::Backend;
+
+    #[test]
+    fn cookie_log_names_omit_malformed_values() {
+        assert!(Backend::cookie_names_for_log("rawsecretvaluewithoutanequals").is_empty());
+        assert_eq!(
+            Backend::cookie_names_for_log("SAPISID=abc; junk; SID=xyz; NOT_REAL=1"),
+            vec!["SAPISID", "SID"]
+        );
+    }
+}
+
+#[cfg(test)]
 mod new_playlist_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -4521,7 +4554,7 @@ mod new_playlist_tests {
     fn load(made: &NewPlaylists, id: &str, fails: usize, wait: Duration) -> (anyhow::Result<()>, usize) {
         let calls = AtomicUsize::new(0);
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        let r = rt.block_on(load_new_playlist(made, id, wait, || async {
+        let r = rt.block_on(load_new_playlist(made, id, wait, std::time::Instant::now, || async {
             if calls.fetch_add(1, Relaxed) < fails { Err(ytm::NoPlaylist.into()) } else { Ok(()) }
         }));
         (r, calls.load(Relaxed))
@@ -4540,9 +4573,18 @@ mod new_playlist_tests {
 
     #[test]
     fn a_playlist_that_never_comes_fails_once_it_is_no_longer_new() {
-        let (r, calls) = load(&made(&[("PLnew", NEW_PLAYLIST_FOR - Duration::from_millis(200))]), "PLnew", usize::MAX, Duration::from_millis(20));
+        let start = std::time::Instant::now();
+        let made = made(&[("PLnew", Duration::ZERO)]);
+        let calls = AtomicUsize::new(0);
+        // A controlled clock advances 4 s per attempt: expiry happens after 3 tries.
+        let clock = || start + Duration::from_secs(4 * calls.load(Relaxed) as u64);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let r: anyhow::Result<()> = rt.block_on(load_new_playlist(&made, "PLnew", Duration::ZERO, clock, || async {
+            calls.fetch_add(1, Relaxed);
+            Err(ytm::NoPlaylist.into())
+        }));
         assert!(r.is_err());
-        assert!(calls > 2 && calls < 20, "{calls}");
+        assert_eq!(calls.load(Relaxed), 3);
     }
 
     #[test]
@@ -4568,7 +4610,7 @@ mod new_playlist_tests {
     fn a_playlist_just_made_fails_at_once_on_any_other_error() {
         let calls = AtomicUsize::new(0);
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        let r: anyhow::Result<()> = rt.block_on(load_new_playlist(&made(&[("PLnew", Duration::ZERO)]), "PLnew", Duration::ZERO, || async {
+        let r: anyhow::Result<()> = rt.block_on(load_new_playlist(&made(&[("PLnew", Duration::ZERO)]), "PLnew", Duration::ZERO, std::time::Instant::now, || async {
             calls.fetch_add(1, Relaxed);
             anyhow::bail!("Your YouTube sign-in has expired")
         }));

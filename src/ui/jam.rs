@@ -110,6 +110,8 @@ struct Stash {
     tracks: Vec<crate::model::Track>,
     /// Each song's playlist row, as the queue kept it: the stashed queue comes back with them.
     rows: Vec<Option<std::sync::Arc<super::queue::Row>>>,
+    /// The list the stashed queue played from, so clicking its playing song still pauses.
+    list: Option<super::queue::QueueList>,
     index: usize,
     position: Duration,
     was_playing: bool,
@@ -255,6 +257,7 @@ fn stash_player(app: &mut App) {
     app.jam.stash = Some(Stash {
         tracks: app.queue.tracks.clone(),
         rows: app.queue.rows_snapshot(),
+        list: app.queue_list.clone(),
         index,
         position: app.resume_at.unwrap_or_else(|| app.audio.status.position()),
         was_playing: app.playing(),
@@ -266,7 +269,7 @@ fn restore_stash(app: &mut App, stash: Stash) {
         return;
     }
     app.queue_source = None;
-    app.queue_list = None;
+    app.queue_list = stash.list;
     app.queue.fill = None;
     app.play_pending = None;
     app.queue.resumes(stash.tracks, stash.rows);
@@ -819,6 +822,7 @@ pub fn refused(app: &App, a: &Action) -> bool {
     match a {
         // The song already playing is a pause, and pausing is ours to do here.
         Action::Play(tracks, i) => !tracks.get(*i).is_some_and(|t| app.current_id() == Some(t.id.as_str())),
+        Action::PlayRows(entries, i, _) => !entries.get(*i).is_some_and(|e| app.current_id() == Some(e.track.id.as_str())),
         Action::PlayCollection(..)
         | Action::QueueCollection(..)
         | Action::PlayFound(_)

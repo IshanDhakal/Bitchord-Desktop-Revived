@@ -1946,12 +1946,21 @@ async fn write_as(api: &Api, account: &Session, endpoint: &str, body: Value) -> 
     Ok(value)
 }
 
+/// A write that must not be replayed after a gateway timeout: it may already have run.
+async fn write_no_replay(api: &Api, endpoint: &str, body: Value) -> anyhow::Result<Value> {
+    let value = api.call_signed_in_no_replay(endpoint, body).await?;
+    if value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")) {
+        anyhow::bail!("YouTube Music rejected the change");
+    }
+    Ok(value)
+}
+
 pub async fn create_playlist(api: &Api, title: &str, video_id: Option<&str>) -> anyhow::Result<String> {
     let mut body = json!({"title": title, "description": "", "privacyStatus": "PRIVATE"});
     if let Some(id) = video_id {
         body["videoIds"] = json!([id]);
     }
-    let value = write(api, "playlist/create", body).await?;
+    let value = write_no_replay(api, "playlist/create", body).await?;
     value["playlistId"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("YouTube Music did not return a playlist"))
 }
 
@@ -1959,7 +1968,7 @@ pub async fn create_playlist(api: &Api, title: &str, video_id: Option<&str>) -> 
 pub async fn create_playlist_with(api: &Api, title: &str, video_ids: &[String]) -> anyhow::Result<String> {
     // YouTube Music errors out on titles containing these.
     let title: String = title.chars().filter(|c| !matches!(c, '<' | '>')).collect();
-    let value = write(api, "playlist/create", json!({"title": title, "description": "", "privacyStatus": "PRIVATE", "videoIds": video_ids})).await?;
+    let value = write_no_replay(api, "playlist/create", json!({"title": title, "description": "", "privacyStatus": "PRIVATE", "videoIds": video_ids})).await?;
     value["playlistId"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("YouTube Music did not return a playlist"))
 }
 
@@ -1990,7 +1999,12 @@ pub async fn add_videos_as(api: &Api, account: &Session, playlist_id: &str, vide
         Duplicates::Add => "DEDUPE_OPTION_SKIP",
     };
     let actions: Vec<Value> = video_ids.iter().map(|v| json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": v, "dedupeOption": option})).collect();
-    let value = api.call_signed_in_as(account, "browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
+    let body = json!({"playlistId": playlist_id, "actions": actions});
+    let value = match duplicates {
+        // Add skips duplicate suppression: a replay could add every song twice.
+        Duplicates::Add => api.call_signed_in_as_no_replay(account, "browse/edit_playlist", body).await?,
+        _ => api.call_signed_in_as(account, "browse/edit_playlist", body).await?,
+    };
     if duplicates == Duplicates::Ask && asks_about_duplicates(&value) {
         return Ok(false);
     }
@@ -2128,16 +2142,33 @@ struct LibraryToggle {
 /// The toggles of the songs listed so far, by video id, for the account signed in now. A
 /// song whose menu carries none (an upload, an episode, anything signed out) can't be saved,
 /// and its menu offers no Save to library, as music.youtube.com's doesn't.
-static LIBRARY_TOGGLES: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<String, LibraryToggle>>> = std::sync::LazyLock::new(Default::default);
+type LibraryToggleEntry = (u64, LibraryToggle);
+static LIBRARY_TOGGLES: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<String, LibraryToggleEntry>>> = std::sync::LazyLock::new(Default::default);
+static LIBRARY_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn library_toggles() -> std::sync::RwLockWriteGuard<'static, std::collections::HashMap<String, LibraryToggle>> {
+tokio::task_local! {
+    /// The API epoch a backend request was started under.
+    pub static REQUEST_EPOCH: u64;
+}
+
+/// Notes the current account/channel epoch for the library toggle cache.
+pub fn set_library_epoch(epoch: u64) {
+    LIBRARY_CACHE_EPOCH.store(epoch, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn library_epoch() -> u64 {
+    LIBRARY_CACHE_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn library_toggles() -> std::sync::RwLockWriteGuard<'static, std::collections::HashMap<String, LibraryToggleEntry>> {
     LIBRARY_TOGGLES.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether the song is in the library, as the last list that showed it said; `None`: it
 /// can't be saved, or no list has shown it signed in.
 pub fn in_library(video_id: &str) -> Option<bool> {
-    LIBRARY_TOGGLES.read().unwrap_or_else(|e| e.into_inner()).get(video_id).map(|t| t.saved)
+    let epoch = library_epoch();
+    LIBRARY_TOGGLES.read().unwrap_or_else(|e| e.into_inner()).get(video_id).filter(|(e, _)| *e == epoch).map(|(_, t)| t.saved)
 }
 
 /// Forget every toggle: they're the account's, and another one (or none) is signed in.
@@ -2148,8 +2179,13 @@ pub fn forget_library_toggles() {
 /// Keep a song row's toggle, if its menu carries one. One without leaves what an earlier
 /// list said: a signed-out answer carries none.
 fn note_library_toggle(video_id: &str, menu: &Value) {
+    if let Ok(epoch) = REQUEST_EPOCH.try_with(|e| *e)
+        && epoch != library_epoch()
+    {
+        return;
+    }
     if let Some(t) = parse_library_toggle(menu) {
-        library_toggles().insert(video_id.to_owned(), t);
+        library_toggles().insert(video_id.to_owned(), (library_epoch(), t));
     }
 }
 
@@ -2175,7 +2211,16 @@ fn parse_library_toggle(menu: &Value) -> Option<LibraryToggle> {
 /// Save a song to the library (Library › Songs), or remove it, by the toggle its row's menu
 /// carried. Already as asked: nothing to do.
 pub async fn save_song(api: &Api, video_id: &str, save: bool) -> anyhow::Result<()> {
-    let known = LIBRARY_TOGGLES.read().unwrap_or_else(|e| e.into_inner()).get(video_id).cloned();
+    let epoch = api.epoch();
+    let known = {
+        let current = library_epoch();
+        LIBRARY_TOGGLES
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(video_id)
+            .filter(|(e, _)| *e == current && *e == epoch)
+            .map(|(_, t)| t.clone())
+    };
     let toggle = match known {
         Some(t) => t,
         // Not listed signed in yet (a song from before a restart): its menu in the player.
@@ -2192,8 +2237,12 @@ pub async fn save_song(api: &Api, video_id: &str, save: bool) -> anyhow::Result<
         let v = api.call_signed_in("feedback", json!({ "feedbackTokens": [token] })).await?;
         anyhow::ensure!(v["feedbackResponses"][0]["isProcessed"] == true, "YouTube Music didn't take the change");
     }
-    // Only a toggle still kept: signing out or switching channel meanwhile forgot them all.
-    if let Some(t) = library_toggles().get_mut(video_id) {
+    // Only a toggle still kept, under the same account/channel: signing out or switching
+    // channel meanwhile forgot them or moved to another epoch.
+    if api.epoch() == epoch
+        && let Some((entry_epoch, t)) = library_toggles().get_mut(video_id)
+        && *entry_epoch == library_epoch()
+    {
         t.saved = save;
     }
     Ok(())

@@ -177,6 +177,11 @@ impl Reverb {
         r
     }
 
+    /// Drops any stored tail, so the next pass starts clean.
+    pub fn reset(&mut self) {
+        self.sides = None;
+    }
+
     fn read(&mut self, bits: u32) {
         self.bits = bits;
         self.want = (bits & 0xff).min(100) as f32 / 100.0 * MAX_WET;

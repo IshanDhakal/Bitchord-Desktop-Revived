@@ -116,6 +116,7 @@ impl Api {
         let saved = self.file.parent().is_some_and(|dir| s.save(dir));
         *slot = Some(Arc::new(s));
         self.epoch.fetch_add(1, Relaxed);
+        crate::ytm::set_library_epoch(self.epoch());
         saved
     }
 
@@ -127,6 +128,7 @@ impl Api {
         }
         *slot = None;
         self.epoch.fetch_add(1, Relaxed);
+        crate::ytm::set_library_epoch(self.epoch());
     }
 
     /// Whether a signed-in request came back signed out since the last call: Google
@@ -309,7 +311,7 @@ impl Api {
         let account = if auth { self.account() } else { None };
         match self.call_once(endpoint, &mut body, account.as_deref(), false).await {
             Err(e) if account.is_none() && is_retryable(&e) => self.retry_anonymous(endpoint, &mut body, e).await,
-            Err(e) if account.is_some() && is_signed_in_retryable(&e) => self.retry_signed_in(endpoint, &mut body, account.as_deref(), e).await,
+            Err(e) if account.is_some() && is_signed_in_retryable(&e) => self.retry_signed_in(endpoint, &mut body, account.as_deref(), e, true).await,
             r => r,
         }
     }
@@ -363,9 +365,26 @@ impl Api {
         Ok(serde_json::from_str(&text)?)
     }
 
-    async fn call_as(&self, endpoint: &str, mut body: Value, account: &Session) -> anyhow::Result<Value> {
+    /// Like [`call_signed_in`], but a 502/503/504 is not retried: for writes a replay could duplicate.
+    pub async fn call_signed_in_no_replay(&self, endpoint: &str, body: Value) -> anyhow::Result<Value> {
+        let account = self.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+        self.call_as_impl(endpoint, body, &account, false).await
+    }
+
+    /// Like [`call_signed_in_as`], without replaying on 502/503/504.
+    pub async fn call_signed_in_as_no_replay(&self, account: &Session, endpoint: &str, body: Value) -> anyhow::Result<Value> {
+        self.call_as_impl(endpoint, body, account, false).await
+    }
+
+    async fn call_as(&self, endpoint: &str, body: Value, account: &Session) -> anyhow::Result<Value> {
+        self.call_as_impl(endpoint, body, account, true).await
+    }
+
+    async fn call_as_impl(&self, endpoint: &str, mut body: Value, account: &Session, retry_unavailable: bool) -> anyhow::Result<Value> {
         match self.call_once(endpoint, &mut body, Some(account), false).await {
-            Err(e) if is_signed_in_retryable(&e) => self.retry_signed_in(endpoint, &mut body, Some(account), e).await,
+            Err(e) if is_refused(&e) || (retry_unavailable && is_server_unavailable(&e)) => {
+                self.retry_signed_in(endpoint, &mut body, Some(account), e, retry_unavailable).await
+            }
             r => r,
         }
     }
@@ -380,7 +399,9 @@ impl Api {
         // Not switched unless it's kept: the next launch would be on the old channel.
         anyhow::ensure!(self.file.parent().is_some_and(|dir| next.save(dir)), tr!("backend-channel-not-saved"));
         *slot = Some(Arc::new(next));
-        Ok(self.epoch.fetch_add(1, Relaxed) + 1)
+        let next = self.epoch.fetch_add(1, Relaxed) + 1;
+        crate::ytm::set_library_epoch(next);
+        Ok(next)
     }
 
     /// YouTube refuses the odd anonymous request (403) too, at random: the same one goes
@@ -410,13 +431,13 @@ impl Api {
     /// as yt-dlp retries; longer only if they're all being refused (`refused`). The same
     /// goes for a 502, 503 or 504 (the service briefly unavailable), which isn't a refusal
     /// and counts for nothing there.
-    async fn retry_signed_in(&self, endpoint: &str, body: &mut Value, account: Option<&Session>, e: anyhow::Error) -> anyhow::Result<Value> {
+    async fn retry_signed_in(&self, endpoint: &str, body: &mut Value, account: Option<&Session>, e: anyhow::Error, retry_unavailable: bool) -> anyhow::Result<Value> {
         let mut last = e;
         for wait in [700, 2_000, 4_000] {
             log::debug!("{endpoint}: {last:#}; trying again");
             tokio::time::sleep(Duration::from_millis(wait + crate::unix_ms() % 300)).await;
             match self.call_once(endpoint, body, account, false).await {
-                Err(e) if is_signed_in_retryable(&e) => last = e,
+                Err(e) if is_refused(&e) || (retry_unavailable && is_server_unavailable(&e)) => last = e,
                 r => return r,
             }
         }

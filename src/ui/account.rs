@@ -195,6 +195,23 @@ pub(super) fn normalize_cookie_header(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Whether a Google cookie header is made of real `name=value` pairs.
+pub(super) fn valid_google_cookie_header(header: &str) -> bool {
+    let mut any = false;
+    for part in header.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = part.split_once('=') else { return false };
+        if name.trim().is_empty() || value.trim().is_empty() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// Accept either a raw `sp_dc` value or a `sp_dc=...` / full `Cookie:` header snippet.
 pub(super) fn normalize_spotify_sp_dc(raw: &str) -> String {
     let header = normalize_cookie_header(raw);
@@ -209,13 +226,21 @@ pub(super) fn normalize_spotify_sp_dc(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_cookie_header, normalize_spotify_sp_dc};
+    use super::{normalize_cookie_header, normalize_spotify_sp_dc, valid_google_cookie_header};
 
     #[test]
     fn cookie_header_strips_optional_header_prefix() {
         assert_eq!(normalize_cookie_header("  SAPISID=abc; SID=xyz  "), "SAPISID=abc; SID=xyz");
         assert_eq!(normalize_cookie_header("Cookie: SAPISID=abc; SID=xyz"), "SAPISID=abc; SID=xyz");
         assert_eq!(normalize_cookie_header("cookie:  SAPISID=abc "), "SAPISID=abc");
+    }
+
+    #[test]
+    fn google_cookie_header_requires_name_value_pairs() {
+        assert!(valid_google_cookie_header("SAPISID=abc; SID=xyz"));
+        assert!(!valid_google_cookie_header("rawsecretvaluewithoutanequals"));
+        assert!(!valid_google_cookie_header("SAPISID=abc; broken"));
+        assert!(!valid_google_cookie_header("=value"));
     }
 
     #[test]

@@ -201,9 +201,12 @@ impl App {
         // Each song its row first, then the shuffle: the rows travel with their songs.
         let mut entries = self.listed(tracks);
         if shuffled {
+            let original: Vec<_> = entries.iter().map(|e| e.track.clone()).collect();
             shuffle(&mut entries);
+            self.play_list_shuffled(entries, 0, fill, original);
+        } else {
+            self.play_list_filling(entries, 0, fill);
         }
-        self.play_list_filling(entries, 0, fill);
     }
 
     /// `tracks` to play, from the playlist the queue now plays from: each knows its row
@@ -319,7 +322,7 @@ impl App {
         // this screen — and never into the mirror, which the next frame would
         // only throw away.
         if self.steered().is_some() {
-            match self.steer_fill_page(id, load, &tracks, more) {
+            match self.steer_fill_page(id, load, &tracks, &set_ids, more) {
                 super::steer::SteerPage::Saved => return,
                 super::steer::SteerPage::Remote => {
                     self.connect.link.remote_play_async(tracks, 0, 0.0, "queue");

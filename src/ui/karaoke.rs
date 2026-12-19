@@ -3919,6 +3919,7 @@ mod tests {
                     glow_boost: 0.0,
                     light: false,
                     soft: true,
+                    copy_menu: false,
                 };
                 view.show(ui, f);
             });

@@ -314,6 +314,8 @@ pub struct AudioStatus {
     lock_volume_pref: AtomicBool,
     /// Effective volume lock state.
     active_volume_locked: AtomicBool,
+    /// True while the output gain is zero, so reverb tails are silenced too.
+    master_muted: Arc<AtomicBool>,
     /// Live hardware output details for the UI.
     active_output: std::sync::Mutex<ActiveOutput>,
     /// Streams the live mix may pull, so an exclusive teardown can interrupt a stalled
@@ -1579,6 +1581,7 @@ fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
 fn resume_players(output: &mut Output, status: &AudioStatus, player: &Player, fading: &[Fading], sleep_vol: f32) {
     output.sync_slider(status);
     let gain = bar_gain(status, output) * sleep_vol;
+    status.master_muted.store(gain <= 0.0, Ordering::Relaxed);
     for p in std::iter::once(player).chain(fading.iter().map(|f| &f.player)) {
         p.set_volume(gain);
         p.play();
@@ -2679,6 +2682,7 @@ fn sync_norm_gains(status: &AudioStatus, shared: Option<&Shared>, norm: &AtomicU
 
 fn sync_players_volume(player: &Player, fading: &[Fading], status: &AudioStatus, output: &Output, sleep_vol: f32) {
     let v = bar_gain(status, output) * sleep_vol;
+    status.master_muted.store(v <= 0.0, Ordering::Relaxed);
     player.set_volume(v);
     for f in fading {
         f.player.set_volume(v);
@@ -3010,6 +3014,8 @@ struct Bridge {
     bit_perfect: Arc<AtomicBool>,
     /// This frame's `bit_perfect`, set when the frame is pulled.
     raw: bool,
+    /// Master gain is zero: the room is silenced rather than only its input.
+    muted: Arc<AtomicBool>,
     /// The visualizer's tap: everything this bridge hands the device, analysed for drawing.
     tap: spectrum::Tap,
 }
@@ -3025,7 +3031,7 @@ impl Bridge {
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
         let mut tap = status.spectrum.attach();
         tap.format(rate, channels);
-        Self { inner: Some(source), slot, channels, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, limiter, bit_perfect: status.active_bit_perfect.clone(), raw: status.active_bit_perfect.load(Ordering::Relaxed), tap }
+        Self { inner: Some(source), slot, channels, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, limiter, bit_perfect: status.active_bit_perfect.clone(), raw: status.active_bit_perfect.load(Ordering::Relaxed), muted: status.master_muted.clone(), tap }
     }
 }
 
@@ -3041,8 +3047,17 @@ impl Iterator for Bridge {
             // Read once a frame, so the whole frame is treated the same way even if the
             // flag flips between its samples (a flip drops the device, but the last frame
             // it takes shouldn't be half of each).
+            let was_raw = self.raw;
             self.raw = self.bit_perfect.load(Ordering::Relaxed);
-            if !self.raw {
+            if self.raw != was_raw {
+                self.reverb.reset();
+            }
+            let muted = self.muted.load(Ordering::Relaxed);
+            if muted {
+                self.reverb.reset();
+                self.frame.fill(0.0);
+            }
+            if !self.raw && !muted {
                 for (c, s) in self.frame.iter_mut().enumerate() {
                     *s = self.eq.process(*s, c);
                 }
@@ -3057,6 +3072,8 @@ impl Iterator for Bridge {
         }
         let out = if self.raw {
             self.frame.get(channel).copied().unwrap_or(0.0)
+        } else if self.muted.load(Ordering::Relaxed) {
+            0.0
         } else {
             self.limiter.process(self.frame.get(channel).copied().unwrap_or(0.0), channel)
         };
@@ -3167,7 +3184,9 @@ fn run(
         wake();
     }
     let mut player = Player::connect_new(&output.mixer);
-    player.set_volume(bar_gain(&status, &output));
+    let gain = bar_gain(&status, &output);
+    status.master_muted.store(gain <= 0.0, Ordering::Relaxed);
+    player.set_volume(gain);
     // The playing source's fade-out and normalization controls (see `Meter`).
     let mut fade_out = Arc::new(AtomicU32::new(0));
     let mut norm = Arc::new(AtomicU32::new(1f32.to_bits()));
@@ -4217,6 +4236,7 @@ fn run(
         if output.sync_slider(&status) {
             // Normalization is each song's `Meter`'s, not the players'.
             let v = bar_gain(&status, &output) * sleep_vol;
+            status.master_muted.store(v <= 0.0, Ordering::Relaxed);
             player.set_volume(v);
             for f in &fading {
                 f.player.set_volume(v);
@@ -4387,6 +4407,7 @@ fn run(
         if next != sleep_vol {
             sleep_vol = next;
             let v = bar_gain(&status, &output) * sleep_vol;
+            status.master_muted.store(v <= 0.0, Ordering::Relaxed);
             player.set_volume(v);
             for f in &fading {
                 f.player.set_volume(v);

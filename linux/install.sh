@@ -72,6 +72,7 @@ if [ "$appindicator" = 0 ]; then
     missing="${missing}libayatana-appindicator3.so.1 (the tray icon) "
 fi
 if ! "$ldconfig" -p 2>/dev/null | grep -q 'libxkbcommon-x11\.so\.0'; then
+    nox11=1
     missing="${missing}libxkbcommon-x11.so.0 (the window, on X11) "
 fi
 # One of the good plugins, in the plugin folder beside the GStreamer that WebKitGTK
@@ -91,7 +92,8 @@ if [ -n "$missing" ]; then
     if [ -e /run/ostree-booted ] && command -v rpm-ostree >/dev/null; then
         # Fedora Atomic (Silverblue, Kinoite, Bazzite...): dnf can't change the system,
         # packages are layered on it with rpm-ostree, which takes a restart.
-        layer=" libxkbcommon-x11"
+        layer=""
+        [ -z "$nox11" ] || layer="$layer libxkbcommon-x11"
         [ "$appindicator" != 0 ] || layer="$layer libayatana-appindicator-gtk3"
         [ -z "$nogst" ] || layer="$layer gstreamer1-plugins-good.$(uname -m)"
         echo "On this system they're added with rpm-ostree, then a restart:"

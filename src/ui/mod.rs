@@ -103,8 +103,10 @@ pub enum Page {
     Transfer,
     /// Listen together.
     Jam,
-    /// BitChord LAN Connect (remote control from Android).
+    /// Mochy Link device integration.
     Connect,
+    /// BitChord Connect to Phone (v1.11+ encrypted two-way handoff).
+    PhoneConnect,
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -166,6 +168,8 @@ fn shelf_title(key: &str) -> String {
 /// User intents collected while drawing; applied after the frame's UI pass.
 pub enum Action {
     Play(Vec<Track>, usize),
+    /// Like Play, with each song's playlist row carried; `Some(order)` when shuffled.
+    PlayRows(Vec<queue::Entry>, usize, Option<Vec<Track>>),
     /// Start the found songs as the whole queue, even if the first is already playing.
     PlayFound(Vec<Track>),
     PlayCollection(Target, bool),
@@ -527,6 +531,8 @@ pub struct App {
     lastfm_result: Arc<std::sync::Mutex<Option<Result<String, String>>>>,
     /// The play generation Last.fm last heard about, and whether it was scrobbled.
     scrobble: Option<(u64, bool)>,
+    /// Generation started by a timestamped link, which is a new play, not a counted resume.
+    scrobble_link_generation: Option<u64>,
     /// Last session's song, restored paused: Play starts it from here.
     resume_at: Option<Duration>,
     /// That song came from another device's queue, so playing it here is a new play.
@@ -1389,6 +1395,7 @@ impl App {
             lastfm_busy: Default::default(),
             lastfm_result: Default::default(),
             scrobble: None,
+            scrobble_link_generation: None,
             resume_at: None,
             resume_counts: false,
             resume_as_song: false,
@@ -1790,6 +1797,10 @@ impl App {
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
             Ok("connect") => app.go(Page::Connect),
+            Ok("phone") | Ok("phone-connect") => {
+                app.connect.on_open_phone_page();
+                app.go(Page::PhoneConnect);
+            }
             Ok(p) if p.starts_with("album:") => app.go(Page::Album(p[6..].to_owned())),
             Ok(p) if p.starts_with("mood:") => app.go(Page::Mood(p[5..].to_owned())),
             Ok(p) if p.starts_with("artist:") => app.go(Page::Artist(p[7..].to_owned())),
@@ -3352,7 +3363,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        self.connect.host.stop();
+        self.connect.manager.stop();
         self.settle_now();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);

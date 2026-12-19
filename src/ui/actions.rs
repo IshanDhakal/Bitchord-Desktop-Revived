@@ -50,7 +50,7 @@ impl App {
         match a {
             // Clicking the song that's already playing pauses/resumes it, not restart it —
             // unless it's clicked in another list than the queue's, which plays it again from there.
-            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.playing_song().is(&t.id)) && self.resume_at.is_none() && !self.click_replays() => {
+            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.playing_song().is(&t.id)) && self.resume_at.is_none() && (!self.click_replays() || self.jam.locked()) => {
                 self.toggle()
             }
             Action::PlayFound(tracks) => {
@@ -61,6 +61,25 @@ impl App {
                 self.queue_source = None;
                 self.queue_list = None;
                 self.play_list(tracks, 0);
+            }
+            Action::PlayRows(entries, i, unshuffle) => {
+                let tracks: Vec<Track> = entries.iter().map(|e| e.track.clone()).collect();
+                let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
+                    let o = self.opened(id)?;
+                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
+                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
+                });
+                if self.steered().is_some() {
+                    self.play_remote(tracks, i, fill);
+                    return;
+                }
+                self.queue_source = self.page_source();
+                self.queue_list = self.page_queue_list();
+                if let Some(original) = unshuffle {
+                    self.play_list_shuffled(entries, i, fill, original);
+                } else {
+                    self.play_list_filling(entries, i, fill);
+                }
             }
             Action::Play(tracks, i) => {
                 // All of a playlist that's still coming in, in order or shuffled:
@@ -120,7 +139,7 @@ impl App {
             // Autoplay off: a song clicked plays on its own, with no similar songs after
             // it. Its Radio button and Start radio still put a radio behind it.
             Action::Open(Target::Song(t)) if !self.autoplay => {
-                if self.playing_song().is(&t.id) {
+                if self.playing_song().is(&t.id) && (self.playing() || self.buffering) {
                     return;
                 }
                 self.queue_source = None;
@@ -153,7 +172,11 @@ impl App {
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
                 if self.steered().is_some() {
-                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "next");
+                    if self.is_connect_remote() {
+                        self.toast("Queue editing isn't supported while playing on your phone.");
+                    } else {
+                        self.connect.link.remote_play_async(vec![t], 0, 0.0, "next");
+                    }
                     return;
                 }
                 let start = self.queue.play_next(t);
@@ -166,7 +189,11 @@ impl App {
             }
             Action::Enqueue(t) => {
                 if self.steered().is_some() {
-                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "queue");
+                    if self.is_connect_remote() {
+                        self.toast("Queue editing isn't supported while playing on your phone.");
+                    } else {
+                        self.connect.link.remote_play_async(vec![t], 0, 0.0, "queue");
+                    }
                     return;
                 }
                 let start = self.queue.enqueue(t);
@@ -177,8 +204,26 @@ impl App {
             }
             Action::Go(p) => self.go(p),
             Action::QueueJump(i) => {
-                if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
-                    self.connect.link.remote_queue("jump", spot);
+                if let Some(remote) = self.steered() {
+                    if let Some(spot) = steer_spot(&remote, i) {
+                        if let Some(peer) = self.connect.remote_peer_id().map(str::to_owned) {
+                            let id = i
+                                .checked_sub(1)
+                                .and_then(|idx| remote.up_next.get(idx))
+                                .map(|(_, t)| t.id.clone());
+                            self.connect.manager.send(
+                                &peer,
+                                crate::connect::SessionMessage::Control(crate::connect::ConnectControl {
+                                    action: "jump".to_owned(),
+                                    id,
+                                    index: Some(spot as i32),
+                                    ..crate::connect::ConnectControl::default()
+                                }),
+                            );
+                        } else {
+                            self.connect.link.remote_queue("jump", spot);
+                        }
+                    }
                     return;
                 }
                 self.drop_pending_play();
@@ -189,7 +234,11 @@ impl App {
             }
             Action::QueueRemove(i) => {
                 if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
-                    self.connect.link.remote_queue("remove", spot);
+                    if self.is_connect_remote() {
+                        self.toast("Queue editing isn't supported while playing on your phone.");
+                    } else {
+                        self.connect.link.remote_queue("remove", spot);
+                    }
                     return;
                 }
                 if let Some(saved) = self.queue.remove(i) {
@@ -262,7 +311,7 @@ impl App {
                 self.lyric_view.resume();
             }
             Action::Like(t, like) => {
-                if self.steered().is_some() && self.current_id() == Some(t.id.as_str()) {
+                if self.steered().is_some() && !self.is_connect_remote() && self.current_id() == Some(t.id.as_str()) {
                     self.connect.link.remote_command(serde_json::json!({ "action": "like", "value": like }));
                     return;
                 }
@@ -348,7 +397,8 @@ impl App {
                     self.toast("YouTube Music didn't say where these songs are in the playlist. Reload it and try again.");
                     return;
                 }
-                self.remove_playlist_rows(c.id.clone(), &rows);
+                let playlist = c.id.clone();
+                self.remove_playlist_rows(playlist, &rows);
             }
             // The row a queued song was played from; one gone meanwhile stays gone.
             Action::RemoveQueuedFromPlaylist(row) => {

@@ -1136,6 +1136,7 @@ fn review(app: &mut App, ui: &mut Ui) {
         app.xfer.picking = Some(at);
         app.xfer.pick = None;
         app.xfer.signed_out_query = Some(query.clone());
+        app.search = None;
         app.actions.push(Action::Go(Page::Search(query)));
         return;
     }
@@ -1383,6 +1384,7 @@ fn done(app: &mut App, ui: &mut Ui) {
     }
     if let Some(q) = search {
         app.xfer.signed_out_query = Some(q.clone());
+        app.search = None;
         app.actions.push(Action::Go(Page::Search(q)));
     }
     if open {
