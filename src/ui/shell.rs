@@ -2053,13 +2053,15 @@ pub fn queue_resize_handle(app: &mut App, ctx: &egui::Context, panel: Rect, room
 }
 
 pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
+    // Below the window buttons when they're over the drawer's top, not beside them: its
+    // Close next to the window's own was easy to mix up.
+    let top = ui.cursor().min.y;
+    if let Some(b) = super::titlebar::buttons_rect(ui.ctx()).filter(|b| b.left() < ui.max_rect().right() && b.bottom() > top) {
+        ui.add_space(b.bottom() + 8.0 - top);
+    }
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tr!("ui-up-next")).font(theme::bold(20.0)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Left of the window buttons, which sit over the drawer's top right; the
-            // drawer's frame keeps off the window's edge only what its scroll bar needs,
-            // so the row inset in queue_list gives this header its breathing room back.
-            ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 14.0));
             // Left of Close, with more in the queue than the song playing.
             if app.queue.tracks.len() > usize::from(app.queue.index.is_some()) && icon_button(ui, icon::TRASH_2, 15.0, tr!("ui-clear-queue"), false).clicked() {
                 app.actions.push(Action::QueueClear);
