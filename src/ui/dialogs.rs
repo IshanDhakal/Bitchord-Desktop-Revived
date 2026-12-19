@@ -245,7 +245,7 @@ impl App {
                     Dialog::ConfirmDownload { target, title, tracks, count } => {
                         let what = if target.is_some() { format!("\u{201c}{title}\u{201d} has {count} songs") } else { format!("{count} songs are") };
                         let body = format!("{what} not downloaded yet. They download in the background, and the song that's playing goes first.");
-                        ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap().selectable(true));
                         ui.add_space(22.0);
                         let (ok, _, cancel) = dialog_buttons(ui, &format!("Download {count} songs"), None, true, accent);
                         if ok {
@@ -256,7 +256,7 @@ impl App {
                     }
                     Dialog::ConfirmAddDuplicates { playlist_id, playlist_title, tracks, duplicates } => {
                         let body = duplicates_body(playlist_title, duplicates);
-                        ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap().selectable(true));
                         ui.add_space(22.0);
                         // Of several songs, adding just the new ones is the likely answer.
                         let (add, skip, cancel) = if tracks.len() > 1 {
@@ -320,7 +320,7 @@ impl App {
             ui.label(egui::RichText::new("Some songs stop on this network").font(theme::bold(22.0)).color(theme::text()));
             ui.add_space(10.0);
             let body = "YouTube refuses this network's usual stream partway through a song, on a VPN or the like. The backup stream plays through that; it needs a sign-in, and starts each song a little slower.";
-            ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap().selectable(true));
             ui.add_space(22.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -420,7 +420,7 @@ impl App {
                     ui.label(egui::RichText::new(tr!("dialog-no-collaborators")).font(theme::regular(13.5)).color(theme::text_dim()));
                 }
                 for name in &c.collaborators {
-                    ui.label(egui::RichText::new(name).font(theme::regular(14.0)).color(theme::text()));
+                    ui.add(egui::Label::new(egui::RichText::new(name).font(theme::regular(14.0)).color(theme::text())).selectable(true));
                     ui.add_space(4.0);
                 }
             }
@@ -739,7 +739,7 @@ fn confirm(ctx: &egui::Context, heading: &str, body: &str, label: &str, name: &s
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             ui.label(egui::RichText::new(heading).font(theme::bold(22.0)).color(theme::text()));
             ui.add_space(10.0);
-            ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap().selectable(true));
             ui.add_space(22.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
