@@ -1290,13 +1290,16 @@ fn candidate(v: &Value) -> Option<Candidate> {
 }
 
 /// A bitrate the addon states, in kbps: a numeric field (bits per second when it
-/// counts in the millions) or a `… kbps` label. Bit depth and file size are
-/// deliberately not read: neither states how many bits a lossy encode spends.
+/// counts in the millions, for the bare names whose unit is unstated) or a
+/// `… kbps` label. Bit depth and file size are deliberately not read: neither
+/// states how many bits a lossy encode spends.
 fn stated_bitrate_kbps(v: &Value, label: &str) -> Option<u32> {
     ["bitrateKbps", "bitrate_kbps", "audioBitrate", "bitrate", "kbps"].iter().find_map(|key| {
         let value = v.get(*key)?;
         let kbps = value.as_f64().or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
-        (kbps > 0.0).then(|| if kbps > 3000.0 { (kbps / 1000.0) as u32 } else { kbps as u32 })
+        // Only the ambiguous bare names run the magnitude heuristic; a field
+        // that says kbps already is what it says, hi-res range included.
+        (kbps > 0.0).then(|| if matches!(*key, "bitrateKbps" | "bitrate_kbps" | "kbps") || kbps <= 3000.0 { kbps as u32 } else { (kbps / 1000.0) as u32 })
     })
     .or_else(|| number_before(label, "kbps").map(|k| k as u32))
     .filter(|k| *k > 0)
@@ -2838,6 +2841,19 @@ mod tests {
         assert_eq!(number_before("Hi-Res FLAC 24-bit 96 kHz", "bit"), Some(24.0));
         assert_eq!(number_before("320 kbps", "kbps"), Some(320.0));
         assert_eq!(number_before("lossless", "kbps"), None);
+    }
+
+    #[test]
+    fn explicit_kbps_fields_keep_their_magnitude() {
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrateKbps": 4608}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrate_kbps": 9216}), ""), Some(9216));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"kbps": 4608}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrate": 4608000}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"audioBitrate": 4608000}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrate": 320}), ""), Some(320));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrateKbps": 0}), ""), None);
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrateKbps": 4608, "bitrate": 999}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({}), "1411 kbps"), Some(1411));
     }
 
     #[test]
