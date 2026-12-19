@@ -3896,6 +3896,18 @@ impl Backend {
                     revision
                 };
                 this.song_notice(generation, revision, if switched { done } else { tr!("player-format-unavailable") });
+                // The failed lossless search never asked about Atmos, and the recheck
+                // loop stood down while the one-play override held. Give the restored
+                // default its Dolby lookup — a saved preference already had its lossless
+                // answer — unless a newer choice or skip moved past this revision.
+                if !switched && choice == SongChoice::Once
+                    && this.atmos.load(Ordering::Relaxed)
+                    && this.song_quality.lock().unwrap().choice(generation, &track.id) == SongChoice::Follow
+                    && this.audio.status.wanted_gen.load(Ordering::Acquire) == generation
+                    && this.audio.status.quality_revision.load(Ordering::Acquire) == revision
+                {
+                    this.try_upgrade_hires(&track.id, generation, &track, UpgradeRequest::Song(revision)).await;
+                }
             }
         });
     }
