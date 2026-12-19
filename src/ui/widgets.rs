@@ -1079,7 +1079,7 @@ pub fn menu_row(ui: &mut Ui, label: &str, draw: impl FnOnce(&Ui, Pos2, Color32))
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let response = named(response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() {
-        ui.painter().rect_filled(rect, 7.0, theme::glass(0.12));
+        ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.12));
     }
     let color = if response.hovered() { theme::text() } else { theme::text_dim() };
     draw(ui, pos2(rect.right() - 19.0, rect.center().y), color);
@@ -1231,7 +1231,7 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, acts: &mut Vec<Action>) {
             let (r, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
             let resp = named(resp, label).on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.hovered() {
-                ui.painter().rect_filled(r, 7.0, theme::glass(0.12));
+                ui.painter().rect_filled(r, theme::menu_row_radius(), theme::glass(0.12));
             }
             let color = if resp.hovered() { theme::text() } else { theme::text_dim() };
             (r, resp, color)

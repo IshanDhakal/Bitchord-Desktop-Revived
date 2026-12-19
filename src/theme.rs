@@ -424,6 +424,21 @@ pub fn panel_radius() -> u8 {
     crate::preset::active().app.panel_radius.clamp(0.0, 32.0) as u8
 }
 
+/// How far a menu's content sits in from its edge.
+pub const MENU_INSET: i8 = 6;
+
+/// Corner radius of menus, dialogs and tooltips: the preset's panel radius lifted a touch,
+/// but at least 12 so the rows inside still have a curve of their own.
+pub fn menu_radius() -> f32 {
+    (crate::preset::active().app.panel_radius + 2.0).max(12.0).min(20.0)
+}
+
+/// Corner radius of a row or field inside a menu: the menu's less the inset, so the two
+/// curves run parallel instead of the inner one bulging into the corner.
+pub fn menu_row_radius() -> f32 {
+    (menu_radius() - MENU_INSET as f32).max(0.0)
+}
+
 /// Strength of card hover zoom/lift.
 pub fn hover_k() -> f32 {
     crate::preset::active().app.hover.clamp(0.0, 2.5)
@@ -1361,7 +1376,7 @@ fn visuals() -> egui::Visuals {
     v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     let pr = egui::CornerRadius::same(p.app.panel_radius.clamp(0.0, 32.0) as u8);
     v.window_corner_radius = pr;
-    v.menu_corner_radius = pr;
+    v.menu_corner_radius = egui::CornerRadius::same(menu_radius() as u8);
     // egui's own popups (context menus, combo lists) sit on the glass language's hairline
     // and a shadow that starts wide and quiet, not a hard drop.
     v.window_stroke = egui::Stroke::new(1.0, glass(0.10));

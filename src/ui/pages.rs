@@ -5096,7 +5096,7 @@ fn speaker_row(ui: &mut Ui, r: &crate::destination::Receiver, selected: bool, st
     let resp = widgets::named(resp, &r.name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     if h > 0.0 || selected {
-        ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * selected as u8 as f32 + 0.08 * h));
+        ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.05 * selected as u8 as f32 + 0.08 * h));
     }
     let kind = r.best();
     let y = rect.top() + 17.0;
@@ -5128,7 +5128,7 @@ fn hint_row(ui: &mut Ui, mark: char, label: &str, hint: &str) -> egui::Response 
     let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     if h > 0.0 {
-        ui.painter().rect_filled(rect, 8.0, theme::glass(0.08 * h));
+        ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.08 * h));
     }
     let x = rect.left() + 38.0;
     widgets::icon_at(ui, pos2(rect.left() + 20.0, rect.top() + 17.0), mark, 15.0, theme::text_dim());
@@ -5177,7 +5177,7 @@ fn phone_row(ui: &mut Ui, name: &str, detail: &str, picked: bool, reachable: boo
     let resp = widgets::named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     if h > 0.0 || picked {
-        ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * picked as u8 as f32 + 0.08 * h));
+        ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.05 * picked as u8 as f32 + 0.08 * h));
     }
     let fade = if reachable { theme::text() } else { theme::text_faint() };
     super::connect::link_icon(ui, pos2(rect.left() + 20.0, rect.center().y), "phone", 15.0, fade);
@@ -5196,7 +5196,7 @@ fn option_row_marked(ui: &mut Ui, label: &str, mark: Option<char>, selected: boo
     let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     if h > 0.0 || selected {
-        ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * selected as u8 as f32 + 0.08 * h));
+        ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.05 * selected as u8 as f32 + 0.08 * h));
     }
     let font = if selected { theme::semibold(14.0) } else { theme::regular(14.0) };
     let mut x = rect.left() + 12.0;
