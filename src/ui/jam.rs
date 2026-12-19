@@ -266,6 +266,7 @@ fn restore_stash(app: &mut App, stash: Stash) {
         return;
     }
     app.queue_source = None;
+    app.queue_list = None;
     app.queue.fill = None;
     app.play_pending = None;
     app.queue.resumes(stash.tracks, stash.rows);
@@ -664,6 +665,7 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
                 return;
             };
             app.queue_source = None;
+            app.queue_list = None;
             app.queue.fill = None;
             app.play_pending = None;
             app.queue_pending.clear();

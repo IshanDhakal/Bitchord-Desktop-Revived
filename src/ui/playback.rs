@@ -425,6 +425,7 @@ impl App {
             return;
         }
         self.queue.adopt(s.queue, s.index, s.unshuffled);
+        self.queue_list = s.list;
         let shown = s.playing_as.clone().unwrap_or_else(|| track.clone());
         self.playing_as = s.playing_as.map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         let dur = shown.duration.map_or(s.duration_ms, |d| d as u64 * 1000);
@@ -493,6 +494,7 @@ impl App {
         self.playing_as = None;
         self.video_choice = None;
         self.queue_source = None;
+        self.queue_list = None;
         self.listened_at = q.watched_at;
         self.clear_staged();
         self.audio.send(AudioCmd::Stop);
@@ -613,6 +615,7 @@ impl App {
             listened_at: if self.playing() { crate::unix_secs() } else { self.listened_at },
             playing_as,
             unshuffled,
+            list: self.queue_list.clone(),
         })
         .ok()
     }

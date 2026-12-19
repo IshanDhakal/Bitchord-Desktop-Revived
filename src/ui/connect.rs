@@ -656,6 +656,7 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
             // The phone's queue is unrelated to what was playing: the source card that
             // was active belongs to the old queue, and its pill must not toggle this one.
             app.queue_source = None;
+            app.queue_list = None;
             app.played_title = None;
             app.queue.adopt(songs, safe_index, None);
             app.connect.host.invalidate_published_window();

@@ -2144,7 +2144,7 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
 /// scroll bar hugs the edge — so it never crosses the remove ✕ or the ⋯ menu, and a
 /// scrub down it doesn't light the rows' ✕ buttons up as it passes.
 pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
-    let rows = super::pages::Rows::new(app, ui.input(|i| i.time));
+    let rows = super::pages::Rows::new(app, ui.input(|i| i.time)).without_replay();
     if app.queue.tracks.is_empty() {
         ui.label(egui::RichText::new(tr!("ui-empty-queue")).color(theme::text_dim()));
         return;

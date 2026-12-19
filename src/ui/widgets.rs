@@ -1502,6 +1502,8 @@ pub struct RowOpts {
     /// Queue rows: the length makes way for the remove ✕ while the row is hovered
     /// (the drawer and now playing draw it over the length's place).
     pub hide_duration_hover: bool,
+    /// The song playing, in another list than the queue's: a click plays it again from this one, so on hover it shows play, not the bars.
+    pub replays: bool,
 }
 
 /// A song row's height (the queue's drag maths borrows it too).
@@ -1541,6 +1543,8 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     // While selecting, the cover only shows the song (clicks pick) and picked rows are tinted.
     let h = if o.selected.is_some() { 0.0 } else { h };
+    // The playing song, clickable in another list than the queue's, shows play on hover there.
+    let bars = o.current && !(o.replays && h > 0.0);
     if o.selected == Some(true) {
         ui.painter().rect_filled(rect, 8.0, theme::with_alpha(o.accent, 0.14));
     }
@@ -1558,7 +1562,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     if let Some(n) = o.number {
         let slot = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 24.0));
-        if o.current {
+        if bars {
             equalizer(ui, slot.shrink(4.0), o.time, o.playing, o.accent);
         } else if h > 0.5 {
             play_triangle(ui, slot.center(), 6.0, theme::text());
@@ -1579,7 +1583,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
                 acts.push(Action::Play(vec![t.clone()], 0));
             }
         }
-        if o.current {
+        if bars {
             ui.painter().rect_filled(img, tr, theme::shade(0.45));
             equalizer(ui, img.shrink(10.0), o.time, o.playing, Color32::WHITE);
         } else if h > 0.0 {

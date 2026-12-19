@@ -9,7 +9,7 @@ use crate::model::{Target, Track};
 
 use super::steer::steer_spot;
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
-use super::queue::QueueFill;
+use super::queue::{QueueFill, QueueList};
 use super::undo::Undo;
 use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, pages, palette, transfer};
 
@@ -48,8 +48,9 @@ impl App {
         // The first result opened after a search is what Recently Searched remembers.
         self.remember_search_click(&a);
         match a {
-            // Clicking the song that's already playing pauses/resumes it, not restart it.
-            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.playing_song().is(&t.id)) && self.resume_at.is_none() => {
+            // Clicking the song that's already playing pauses/resumes it, not restart it —
+            // unless it's clicked in another list than the queue's, which plays it again from there.
+            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.playing_song().is(&t.id)) && self.resume_at.is_none() && !self.click_replays() => {
                 self.toggle()
             }
             Action::PlayFound(tracks) => {
@@ -58,6 +59,7 @@ impl App {
                     return;
                 }
                 self.queue_source = None;
+                self.queue_list = None;
                 self.play_list(tracks, 0);
             }
             Action::Play(tracks, i) => {
@@ -73,14 +75,8 @@ impl App {
                     return;
                 }
                 // Play buttons and rows live on the page they play from.
-                self.queue_source = match &self.page {
-                    Page::Album(id) => Some(Target::Album(id.clone())),
-                    Page::Playlist(id) => Some(Target::Playlist(id.clone())),
-                    Page::Library(LibTab::Songs) => Some(Target::Playlist(LIKED_MUSIC.into())),
-                    Page::Library(LibTab::Saved) => Some(Target::Playlist(LIBRARY_SONGS.into())),
-                    Page::Artist(id) => Some(Target::Artist(id.clone())),
-                    _ => None,
-                };
+                self.queue_source = self.page_source();
+                self.queue_list = self.page_queue_list();
                 self.play_list_filling(self.listed(tracks), i, fill);
             }
             Action::TogglePlay => self.toggle(),
@@ -118,6 +114,7 @@ impl App {
             // A suggestion is independent of the page behind it.
             Action::Open(Target::Song(t)) if t.episode => {
                 self.queue_source = None;
+                self.queue_list = None;
                 self.play_list(vec![t], 0);
             }
             // Autoplay off: a song clicked plays on its own, with no similar songs after
@@ -127,10 +124,12 @@ impl App {
                     return;
                 }
                 self.queue_source = None;
+                self.queue_list = None;
                 self.play_for_radio(t);
             }
             Action::Open(Target::Song(t)) | Action::Radio(t) => {
                 self.queue_source = None;
+                self.queue_list = None;
                 self.play_for_radio(t.clone());
                 if !self.radio_pending {
                     self.radio_pending = true;
@@ -794,6 +793,35 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
         }
         ctx.request_repaint();
+    }
+
+    /// The collection the page shows, when it's one the queue can be said to play from.
+    fn page_source(&self) -> Option<Target> {
+        match &self.page {
+            Page::Album(id) => Some(Target::Album(id.clone())),
+            Page::Playlist(id) => Some(Target::Playlist(id.clone())),
+            Page::Library(LibTab::Songs) => Some(Target::Playlist(LIKED_MUSIC.into())),
+            Page::Library(LibTab::Saved) => Some(Target::Playlist(LIBRARY_SONGS.into())),
+            Page::Artist(id) => Some(Target::Artist(id.clone())),
+            _ => None,
+        }
+    }
+
+    /// The song list this page shows, for a click on the song playing to pause it or play it
+    /// again from here (see `queue::pauses_in`). `None`: not a list.
+    pub(super) fn page_queue_list(&self) -> Option<QueueList> {
+        match &self.page {
+            Page::Downloads => Some(QueueList::Downloads),
+            Page::Library(LibTab::History) => Some(QueueList::History),
+            Page::Library(LibTab::Uploads) => Some(QueueList::Uploads),
+            _ => self.page_source().as_ref().and_then(QueueList::of),
+        }
+    }
+
+    /// A click on the song playing, in this page's list, plays it again from here and the
+    /// queue becomes this list, rather than pausing it: the queue plays from somewhere else.
+    pub(super) fn click_replays(&self) -> bool {
+        !super::queue::pauses_in(self.page_queue_list().as_ref(), self.queue_list.as_ref(), self.queue.plays_elsewhere())
     }
 }
 

@@ -7,7 +7,7 @@ use crate::backend::{Collection, Req};
 use crate::model::{Card, ShelfKind, Target, Track};
 
 use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start, Taken};
-use super::queue::{Entry, QueueFill, Row};
+use super::queue::{Entry, QueueFill, QueueList, Row};
 use super::{App, Dialog, shuffle};
 
 impl App {
@@ -195,7 +195,9 @@ impl App {
             self.play_remote(remote, 0, fill);
             return;
         }
-        self.queue_source = Some(if is_album { Target::Album(id) } else { Target::Playlist(id) });
+        let target = if is_album { Target::Album(id) } else { Target::Playlist(id) };
+        self.queue_list = QueueList::of(&target);
+        self.queue_source = Some(target);
         // Each song its row first, then the shuffle: the rows travel with their songs.
         let mut entries = self.listed(tracks);
         if shuffled {
