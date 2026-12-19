@@ -58,7 +58,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     ui.set_opacity(0.15 + 0.85 * t);
     let page = app.page.clone();
-    // Each page (each album, each search) keeps its own scroll position.
+    // Each page (each album, each search) has its own scroll area.
     // A search's Show all too, so closing it goes back to where the results were.
     let mut area = egui::ScrollArea::vertical().id_salt(("page", &page, app.search_all_shown())).auto_shrink(false);
     // At the window's right edge: clear of where it resizes the window.
@@ -67,6 +67,15 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     let outer = ui.max_rect();
     let bar_top = super::titlebar::buttons_rect(ui.ctx()).map_or(0.0, |b| b.height());
     area = area.scroll_bar_rect(Rect::from_min_max(pos2(outer.left(), outer.top() + bar_top), outer.max));
+    // A page come back to opens at its top: egui keeps a scroll area's offset by its
+    // id for the whole session, so it would land where it was left. The reset rides
+    // only the frame the page changes — set every frame, it would pin the scroll in
+    // place — and the search's Show all keeps its back-position: it changes the id,
+    // not the page.
+    if app.page_at_top.as_ref() != Some(&page) {
+        app.page_at_top = Some(page.clone());
+        area = area.vertical_scroll_offset(0.0);
+    }
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
     if let Some(y) = super::dev_var("YTM_SCROLL").and_then(|v| v.parse::<f32>().ok()) {
         area = area.vertical_scroll_offset(y);

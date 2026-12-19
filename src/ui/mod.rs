@@ -587,6 +587,9 @@ pub struct App {
     back: Vec<Page>,
     forward: Vec<Page>,
     page_changed: f64,
+    /// The page whose scroll was last opened at its top, so the reset rides only the
+    /// frame a page changes — set every frame, it would pin the scroll in place.
+    page_at_top: Option<Page>,
     loading: bool,
     /// The current page's request failed with nothing cached: show a retry, not a skeleton.
     load_failed: bool,
@@ -1422,6 +1425,7 @@ impl App {
             back: Vec::new(),
             forward: Vec::new(),
             page_changed: 0.0,
+            page_at_top: None,
             loading: false,
             load_failed: false,
             loads: 1,
