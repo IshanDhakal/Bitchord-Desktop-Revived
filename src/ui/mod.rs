@@ -2830,6 +2830,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Linux: links asked for this frame are opened with the session's own environment (see `open`).
+        let _links = crate::open::DrainLinks(ctx.clone());
         // The recognize card's own window shows with the app's in the tray or minimized
         // too, so it goes on before the hidden window's early return.
         recognize::popout(self, &ctx);
