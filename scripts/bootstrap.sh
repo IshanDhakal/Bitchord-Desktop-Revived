@@ -44,8 +44,8 @@ if [ ! -x "$HOME/.local/bin/gh" ] && ! command -v gh >/dev/null 2>&1; then
             ok=1
           fi
         else
-          # No checksum file available: proceed without provenance check.
-          ok=1
+          # Checksum file unavailable: do not install unverified gh.
+          ok=0
         fi
         if [ "$ok" = "1" ] && tar -xzf "$gh_tmp/$tarball" -C "$gh_tmp" 2>/dev/null; then
           mkdir -p "$HOME/.local/bin" 2>/dev/null

@@ -1369,7 +1369,7 @@ impl Backend {
         }
         let library_order = ytm::library_request_order();
         let task = self.rt.spawn(ytm::REQUEST_EPOCH.scope(epoch, ytm::REQUEST_ORDER.scope(library_order, async move {
-            let r = this.handle(req, account).await;
+            let r = this.handle(req, account, epoch).await;
             log::debug!("{what}: done in {:?}", t0.elapsed());
             r
         })));
@@ -1478,12 +1478,13 @@ impl Backend {
         let what = req.name();
         // In the runtime: a timeout made outside it panics.
         let account = self.api.account();
-        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req, account)).await }).is_err() {
+        let epoch = self.api.epoch();
+        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req, account, epoch)).await }).is_err() {
             log::warn!("{what}: no answer before closing");
         }
     }
 
-    async fn handle(&self, req: Req, account: Option<Arc<webmusic::Session>>) -> Option<Resp> {
+    async fn handle(&self, req: Req, account: Option<Arc<webmusic::Session>>, epoch: u64) -> Option<Resp> {
         let api = &*self.api;
         // Personalised pages ask as the account when signed in, like music.youtube.com.
         let me = self.is_logged_in();
@@ -1966,16 +1967,18 @@ impl Backend {
                     match target {
                         Target::Song(t) => {
                             let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
-                            ytm::save_song(api, &account, &t.id, save).await?;
+                            ytm::save_song(api, &account, epoch, &t.id, save).await?;
                             Resp::PlaylistChanged { id: ytm::LIBRARY_SONGS.to_owned(), message, seq: None }
                         }
                         Target::Album(id) => {
+                            let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
                             let list = ytm::album_playlist(api, &id).await?;
-                            ytm::save_collection(api, &list, save).await?;
+                            ytm::save_collection(api, &account, &list, save).await?;
                             Resp::PlaylistChanged { id: list, message, seq: None }
                         }
                         Target::Playlist(id) => {
-                            ytm::save_collection(api, &id, save).await?;
+                            let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+                            ytm::save_collection(api, &account, &id, save).await?;
                             Resp::PlaylistChanged { id, message, seq: None }
                         }
                         Target::Artist(_) => anyhow::bail!("an artist isn't saved to the library"),

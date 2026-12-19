@@ -2118,9 +2118,9 @@ pub async fn delete_playlist(api: &Api, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn save_collection(api: &Api, playlist_id: &str, save: bool) -> anyhow::Result<()> {
+pub async fn save_collection(api: &Api, account: &Session, playlist_id: &str, save: bool) -> anyhow::Result<()> {
     let endpoint = if save { "like/like" } else { "like/removelike" };
-    write(api, endpoint, json!({"target": {"playlistId": list_id(playlist_id)}})).await?;
+    write_as(api, account, endpoint, json!({"target": {"playlistId": list_id(playlist_id)}})).await?;
     Ok(())
 }
 
@@ -2234,8 +2234,7 @@ fn parse_library_toggle(menu: &Value) -> Option<LibraryToggle> {
 
 /// Save a song to the library (Library › Songs), or remove it, by the toggle its row's menu
 /// carried. Already as asked: nothing to do.
-pub async fn save_song(api: &Api, account: &Session, video_id: &str, save: bool) -> anyhow::Result<()> {
-    let epoch = api.epoch();
+pub async fn save_song(api: &Api, account: &Session, epoch: u64, video_id: &str, save: bool) -> anyhow::Result<()> {
     let known = {
         let current = library_epoch();
         LIBRARY_TOGGLES

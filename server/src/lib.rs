@@ -378,14 +378,17 @@ impl Room {
         let _ = ws.serialize_attachment(&me);
 
         let storage = self.state.storage();
-        let Some(mut meta) = storage.get::<Meta>("meta").await? else { return Ok(()) };
         if let Some(tick) = &me.tick {
             // The playhead lives on the socket, so save it for whoever joins next.
             // Best-effort: a failed write must not keep the room without a host.
             let _ = storage.put("tick", tick.to_string()).await;
         }
+        let rest_before = self.members(Some(ws));
+        self.report("leave", rest_before.len()).await;
+        // The report await opens the input gate; another socket's leave may have run.
+        // Re-read membership and meta before deciding the host.
         let rest = self.members(Some(ws));
-        self.report("leave", rest.len()).await;
+        let Some(mut meta) = storage.get::<Meta>("meta").await? else { return Ok(()) };
         if rest.is_empty() {
             meta.empty_since = Some(now());
             storage.put("meta", &meta).await?;
@@ -447,6 +450,9 @@ fn valid_tick(m: &Map<String, Value>) -> bool {
         // Within what a WebSocket attachment can hold (JS safe integers).
         && m.get("pos").and_then(Value::as_f64).is_some_and(|p| p.abs() <= 9_007_199_254_740_991.0)
         && m.get("playing").is_some_and(Value::is_boolean)
+        // The tick is stored on the socket attachment, which Cloudflare caps at
+        // 16384 bytes; reject a vid that would push it over before it is written.
+        && m.get("vid").and_then(Value::as_str).is_some_and(|v| v.len() <= 12288)
 }
 
 fn valid_state(m: &Map<String, Value>) -> bool {
