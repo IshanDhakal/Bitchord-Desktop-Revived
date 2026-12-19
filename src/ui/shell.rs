@@ -76,13 +76,6 @@ fn page_mode(look: &crate::preset::Preset) -> crate::preset::BgMode {
     }
 }
 
-/// Whether the pages' background moves while music plays (static themes need no frames).
-pub fn pages_bg_moves(look: &crate::preset::Preset) -> bool {
-    use crate::preset::BgMode;
-    let b = &look.background;
-    matches!(page_mode(look), BgMode::Kawarp | BgMode::CoverFullbleed) && b.speed > 0.0 && b.intensity > 0.0
-}
-
 /// `only`: paint just this part (the rest is covered by now playing).
 /// The background's flat colour, under its art and gradients.
 pub fn base_color(app: &App) -> Color32 {
