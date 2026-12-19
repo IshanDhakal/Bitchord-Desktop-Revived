@@ -1014,7 +1014,7 @@ fn go_to_album(t: &Track, card: Option<&str>) -> Option<String> {
 /// A card's menu. `pin`: whether the playlist is pinned, where pinning it is offered.
 pub(crate) fn card_menu_contents(ui: &mut Ui, c: &Card, liked: bool, pin: Option<bool>, acts: &mut Vec<Action>) {
     match &c.target {
-        Target::Song(t) => song_menu(ui, t, c.album.as_deref(), liked, None, acts),
+        Target::Song(t) => song_menu(ui, t, c.album.as_deref(), liked, None, None, acts),
         t => {
             ui.set_width(226.0);
             ui.add_space(3.0);
@@ -1141,16 +1141,30 @@ pub enum PlaylistRemove {
 
 /// `remove`: the song's row in your own playlist, when it's yours and the song can come out.
 /// `album`: a song card's album, from its menu, where the card's own text doesn't name it.
-pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<&PlaylistRemove>, acts: &mut Vec<Action>) {
+/// `queued`: where the song is in the queue, for a row of the queue's own.
+pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<&PlaylistRemove>, queued: Option<usize>, acts: &mut Vec<Action>) {
     ui.set_width(226.0);
     ui.add_space(3.0);
     song_actions(ui, t, liked, remove, acts, true);
     ui.separator();
-    if menu_action(ui, Some(icon::LIST_PLUS), tr!("player-play-next")) {
-        acts.push(Action::PlayNext(t.clone()));
+    if menu_action(ui, Some(icon::SKIP_FORWARD), tr!("player-play-next")) {
+        acts.push(match queued {
+            Some(i) => Action::QueueNext(i),
+            None => Action::PlayNext(t.clone()),
+        });
     }
-    if menu_action(ui, Some(icon::LIST_MUSIC), tr!("ui-add-queue")) {
-        acts.push(Action::Enqueue(t.clone()));
+    match queued {
+        // A song in the queue comes out, rather than going in again.
+        Some(i) => {
+            if menu_action(ui, Some(icon::LIST_MINUS), tr!("ui-remove-queue")) {
+                acts.push(Action::QueueRemove(i));
+            }
+        }
+        None => {
+            if menu_action(ui, Some(icon::LIST_MUSIC), tr!("ui-add-queue")) {
+                acts.push(Action::Enqueue(t.clone()));
+            }
+        }
     }
     if menu_action(ui, Some(icon::LIST_MUSIC), "View queue") {
         acts.push(Action::ViewQueue);
@@ -1435,6 +1449,9 @@ pub struct RowOpts {
     pub selected: Option<bool>,
     /// The row in your own playlist, so its menu can take it out.
     pub remove: Option<PlaylistRemove>,
+    /// The row's index in the queue: its menu moves it up or takes it out instead of
+    /// queueing it in again.
+    pub queue_remove: Option<usize>,
     /// Queue rows: the length makes way for the remove ✕ while the row is hovered
     /// (the drawer and now playing draw it over the length's place).
     pub hide_duration_hover: bool,
@@ -1617,9 +1634,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     let more_rect = Rect::from_center_size(pos2(rect.right() - 20.0, cy), Vec2::splat(30.0));
     let more = more_button(ui, more_rect, base.id.with("more"), "Song options");
-    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), acts));
+    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), o.queue_remove, acts));
     // Right-click anywhere on the row opens the same menu.
-    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), acts));
+    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), o.queue_remove, acts));
     resp
 }
 

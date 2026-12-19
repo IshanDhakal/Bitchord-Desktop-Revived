@@ -826,6 +826,7 @@ pub fn refused(app: &App, a: &Action) -> bool {
         | Action::Open(Target::Song(_))
         | Action::QueueJump(_)
         | Action::QueueRemove(_)
+        | Action::QueueNext(_)
         | Action::QueueClear
         | Action::QueueMove { .. }
         | Action::QueueInsert { .. }

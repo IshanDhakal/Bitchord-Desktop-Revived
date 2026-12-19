@@ -369,6 +369,7 @@ mod tests {
                             pick: false,
                             selected: None,
                             remove: None,
+                            queue_remove: None,
                             hide_duration_hover: false,
                         };
                         if track_row(ui, &songs[i], &o, &mut acts).clicked() {

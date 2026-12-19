@@ -2150,7 +2150,8 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                     row_drag::grip(ui, drag, list, i, t);
                 }
                 let remove = own(i).map(widgets::PlaylistRemove::Queued);
-                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, ..rows.opts(liked, t, None, false) };
+                let queue_remove = (!current && drag.is_none()).then_some(i);
+                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, queue_remove, ..rows.opts(liked, t, None, false) };
                 let resp = widgets::track_row(ui, t, &o, acts);
                 if resp.clicked() {
                     // The playing row pauses/resumes instead of doing nothing.
