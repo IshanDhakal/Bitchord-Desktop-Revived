@@ -2,8 +2,8 @@
 //! full-bleed carousel a picture tall, its words at the foot over a scrim, feathered
 //! wipes between the cards, a zoom as the page scrolls it away, the gacha's drum of
 //! covers on its own card — and, this fork's own, the rows of what's around the card
-//! on the right, each behind a pane of the fork's own liquid glass. The first card
-//! greets the signed-in account by the time of day.
+//! on the right, each on a plain translucent pane. The first card greets the
+//! signed-in account by the time of day.
 //!
 //! The look is Mochy's `native/src/pages/hero.rs` moved onto egui: what it draws with
 //! layers and ramped masks becomes per-vertex ramps on meshes, and the maths — the
@@ -1524,8 +1524,8 @@ impl Words {
 
 /// The overlay for one card: the words at the foot (the greeting's title first, its
 /// label under it; the others' label over the title), the frosted pill, and — this
-/// fork's own — the rows of what's around the card on the right, each behind a pane
-/// of the fork's own liquid glass. The words fly `by` (the slide's flight and the
+/// fork's own — the rows of what's around the card on the right, each on its own
+/// translucent pane. The words fly `by` (the slide's flight and the
 /// scroll's drift); the rows carry their own `rows_by`/`rows_op`, so a slide melts
 /// them at their place while the words fly. The pill's hover comes from the response
 /// read with the clicks.
@@ -1563,7 +1563,7 @@ fn paint_overlay(
         paint_label_line(ui, words, x, y - title_h - 8.0 - reason_h, label_size, max_w, op);
     }
 
-    // --- the rows (the fork's own): the songs around this card, each on glass
+    // --- the rows (the fork's own): the songs around this card, each on its pane
     paint_rows(ui, rows, rows_by, rows_op);
 }
 
@@ -1610,7 +1610,7 @@ fn paint_pill(ui: &Ui, pill: &PillSpec, rect: Rect, resp: Option<&Response>, op:
     ui.painter().galley(pos2(x, r.center().y - wg.size().y / 2.0), wg, ink);
 }
 
-// ------------------------------------------------------------------ the rows and their glass
+// ------------------------------------------------------------------ the rows and their pane
 
 /// The rows for one card: their heading, their rects, and what each shows — laid out
 /// once, their rects' clicks read ahead of the paint.
@@ -1637,13 +1637,11 @@ fn rows_for(app: &App, kind: Option<&CardKind>, band: Rect) -> (String, Vec<(Rec
     (label, out)
 }
 
-/// The rows on their panes of the liquid glass: the stage painted behind the column
-/// this frame is what each pane's grab frosts — the callback runs ahead of the pane's
-/// own shapes, so the frost is of what the eye sees behind it. The pane's fade rides
-/// the opacity its child `Ui` carries: the provider takes it as its `presence`, and
-/// the film fallback fades with the painter. The clicks were read ahead of the paint
-/// (a row plays on the frame it's pressed); the hover comes off the same response by
-/// its id.
+/// The rows on their translucent panes: a plain fill, not the liquid glass — the
+/// glass's grab would blur the whole stage once per row, a heavy price for a column
+/// of small surfaces, and at rest a plain tint reads the same. The clicks were read
+/// ahead of the paint (a row plays on the frame it's pressed); the hover comes off
+/// the same response by its id.
 fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) {
     let (label, row_list) = rows;
     let Some((first, _)) = row_list.first() else { return };
@@ -1655,8 +1653,8 @@ fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) 
         theme::semibold(10.5),
         theme::with_alpha(Color32::WHITE, 0.55 * op),
     );
-    // the words on the glass take the player's own ink: the frost mixes toward the
-    // popover surface, which is near-white on the light pages, so the ink follows it
+    // the words on the pane take the player's own ink: the pane tints toward the
+    // page's own shade (white on dark, black on light), so the ink follows it
     let ink = if theme::light() { theme::text() } else { Color32::WHITE };
     for (i, (rect, row)) in row_list.iter().enumerate() {
         let rect = rect.translate(by);
@@ -1666,15 +1664,14 @@ fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) 
             .map(|r| theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15))
             .unwrap_or(0.0);
 
-        // the pane: the material's own card, over the shadow — one grab per pane, of
-        // the stage as this frame paints it. A pane that can't blur (no provider, the
-        // heavy-blur switch) stands on the frosted film the material falls back to.
+        // the pane: a plain translucent fill over the shadow — the glass's grab would
+        // blur the whole stage once per row, and at rest a fill reads the same.
+        // 0.12 lifts the white ink off bright cover art while staying quiet; the
+        // hover's 0.08 rides it just under the rim's 0.2.
         widgets::soft_shadow(ui, rect, 14.0, 10.0, 0.28 * op);
-        let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        pane.set_opacity(op);
-        super::glass::paint(&pane, rect, &super::glass::Material::card(super::glass::ambient(pane.ctx())));
+        ui.painter().rect_filled(rect, 14.0, theme::with_alpha(theme::glass(0.12), op));
         // the rim and the hover: one hairline the pill's own, the hover raising it —
-        // both at the card's own rounding, so the rim hugs the glass's corners
+        // both at the card's own rounding, so the rim hugs the fill's corners
         ui.painter().rect_stroke(rect, 14.0, egui::Stroke::new(1.0, theme::with_alpha(theme::glass(0.2), op)), egui::StrokeKind::Inside);
         if h > 0.0 {
             ui.painter().rect_filled(rect, 14.0, theme::with_alpha(theme::glass(0.08 * h), op));
