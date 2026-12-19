@@ -406,7 +406,7 @@ fn text_field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, limit: usiz
         .desired_width(inner.width());
     let resp = ui.put(inner, edit);
     let focus = theme::anim_bool(ui.ctx(), resp.id.with("focus"), resp.has_focus(), 0.15);
-    ui.painter().set(bg, egui::Shape::rect_filled(rect, 10.0, theme::glass(0.08 + 0.03 * focus)));
+    ui.painter().set(bg, egui::Shape::rect_filled(rect, theme::corner(10.0), theme::glass(0.08 + 0.03 * focus)));
 }
 
 /// A thin track with the value riding above the end of the fill: tap or drag

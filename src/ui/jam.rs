@@ -860,7 +860,7 @@ fn dim(ui: &mut Ui, text: &str) {
 /// A one-line box on a glass fill, the width the row gives it (the Settings pages' fields).
 fn settings_field(ui: &mut Ui, text: &mut String, hint: &str, limit: usize) {
     let (rect, _) = ui.allocate_exact_size(vec2(200.0, 36.0), Sense::hover());
-    ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
+    ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
     let inner = rect.shrink2(vec2(12.0, 4.0));
     ui.put(
         inner,
@@ -901,7 +901,7 @@ fn lobby(app: &mut App, ui: &mut Ui) {
             join_now |= pill(ui, tr!("jam-join-button"), None, true).clicked();
             ui.add_space(10.0);
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-            ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
+            ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
             let inner = rect.shrink2(vec2(14.0, 4.0));
             let edit = ui.put(
                 inner,

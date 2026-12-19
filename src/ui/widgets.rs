@@ -1066,7 +1066,7 @@ fn more_button(ui: &mut Ui, rect: Rect, id: egui::Id, label: &str) -> Response {
     let response = named(ui.interact(rect, id, Sense::click()), label)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response)) {
-        ui.painter().rect_filled(rect, 7.0, theme::glass(0.16));
+        ui.painter().rect_filled(rect, theme::corner(7.0), theme::glass(0.16));
     }
     let color = if response.hovered() { theme::text() } else { theme::text_dim() };
     icon_at(ui, rect.center(), icon::ELLIPSIS_VERTICAL, 18.0, color);
