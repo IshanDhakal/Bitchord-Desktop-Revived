@@ -2744,6 +2744,8 @@ impl eframe::App for App {
         recognize::tick(self, ctx);
         self.tray_window(ctx, frame);
         #[cfg(target_os = "macos")]
+        self.mac_window(ctx);
+        #[cfg(target_os = "macos")]
         self.sync_macos_menu(ctx);
         self.window_hidden = self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         if let Some((slot, result)) = self.discord_artwork.take_import() {

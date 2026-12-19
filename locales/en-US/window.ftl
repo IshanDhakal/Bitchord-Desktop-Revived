@@ -10,6 +10,8 @@ ui-system = System
 ui-automatic = Automatic
 window-system-titlebar = System's
 window-minimize = Minimize
+# macOS menu bar: the Window menu's Close.
+window-mac-close = Close
 window-maximize = Maximize
 window-restore = Restore
 window-tray-show = Open BitChord

@@ -645,6 +645,19 @@ impl App {
         }
     }
 
+    /// macOS: the red button and ⌘W hide the window and the music plays on, as Mac apps
+    /// do, tray icon or not; the Dock icon brings it back (see `macos_menu`). With "Close
+    /// to tray" on, `tray_window` hides it already, so this is the without-a-tray-setting
+    /// case — and the tray icon itself stays up either way.
+    #[cfg(target_os = "macos")]
+    pub(super) fn mac_window(&mut self, ctx: &egui::Context) {
+        if !self.close_to_tray && !self.exiting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+        }
+    }
+
     /// Mirror player state into the macOS menu bar and run any menu commands clicked.
     #[cfg(target_os = "macos")]
     pub(super) fn sync_macos_menu(&mut self, ctx: &egui::Context) {
@@ -689,6 +702,9 @@ impl App {
                 Cmd::Settings => {
                     nav_page(self, super::Page::Settings);
                     self.settings_search.clear();
+                    // The window may be hidden (close-to-hide): the menu bar still works
+                    // there, so Settings… brings it back.
+                    self.show_window(ctx);
                 }
                 Cmd::SettingsAccount => nav_settings(self, super::pages::SettingsTab::Account),
                 Cmd::SettingsConnections => nav_settings(self, super::pages::SettingsTab::Connections),
@@ -713,6 +729,10 @@ impl App {
                     self.quit(ctx);
                     break;
                 }
+                // What the red button does: the close-to-hide of `mac_window` turns it
+                // into a hide, as on the Mac.
+                Cmd::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Cmd::Reopen => self.show_window(ctx),
                 Cmd::NewPlaylist => self.actions.push(super::Action::NewPlaylist(Vec::new())),
                 Cmd::CommandPalette => super::palette::open(self),
                 Cmd::ImportFiles => self.pick_local(ctx),
