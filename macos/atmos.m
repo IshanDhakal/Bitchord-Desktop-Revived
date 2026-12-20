@@ -9,7 +9,9 @@ void *bc_atmos_open(const char *path) {
         }];
         AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
         // macOS 11 is the app's minimum deployment target (Info.plist).
-        item.allowedAudioSpatializationFormats = AVAudioSpatializationFormatMultichannel;
+        if ([item respondsToSelector:@selector(setAllowedAudioSpatializationFormats:)]) {
+            item.allowedAudioSpatializationFormats = AVAudioSpatializationFormatMultichannel;
+        }
         AVPlayer *player = [AVPlayer playerWithPlayerItem:item];
         player.volume = 0;
         player.allowsExternalPlayback = NO;

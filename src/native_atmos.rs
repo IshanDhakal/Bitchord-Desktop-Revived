@@ -77,6 +77,7 @@ pub struct Session {
     player: Option<Player>,
     failed: Option<std::sync::Weak<Source>>,
     transport: Option<(u64, Instant)>,
+    seek_revision: u64,
 }
 
 impl Session {
@@ -89,7 +90,7 @@ impl Session {
         (ms, playing)
     }
 
-    pub fn update(&mut self, source: Option<&Arc<Source>>, ms: u64, paused: bool, volume: f32, level: f32) -> bool {
+    pub fn update(&mut self, source: Option<&Arc<Source>>, ms: u64, paused: bool, volume: f32, level: f32, seek_revision: u64) -> bool {
         if self.player.as_ref().is_some_and(|p| !source.is_some_and(|s| Arc::ptr_eq(s, &p.source))) {
             self.player = None;
             self.transport = None;
@@ -156,6 +157,13 @@ impl Session {
             p.last_seek = None;
             return active;
         }
+        // A seek can land under the drift tolerance, so the periodic drift
+        // correction would never notice it. Force one seek for the new position.
+        let seeked = seek_revision != self.seek_revision;
+        if seeked {
+            self.seek_revision = seek_revision;
+            p.unsynced = Some(now);
+        }
         let drift = clock.abs_diff(ms as i64);
         // AVPlayer reports "playing" while the decoder is still priming. Wait
         // for actual progress beyond the seek point before silencing stereo.
@@ -163,7 +171,7 @@ impl Session {
         // Leave room for buffer-sized jitter at takeover so the two paths
         // don't alternate near the fallback threshold.
         let tolerance = if active { 140 } else { 100 };
-        if clock >= 0 && playing && advancing && drift < tolerance {
+        if !seeked && clock >= 0 && playing && advancing && drift < tolerance {
             p.unsynced = None;
             if !active {
                 if !progressed {
@@ -180,12 +188,12 @@ impl Session {
         p.unsynced.get_or_insert(now);
         // Repeatedly seeking a player still priming the same frame prevents
         // it from advancing. A real transport jump still takes priority.
-        let seek = if clock >= 0 && p.last_seek.is_none_or(|last| {
+        let seek = if seeked || (clock >= 0 && p.last_seek.is_none_or(|last| {
             drift >= tolerance && (advancing || drift >= 900) && now.duration_since(last) > Duration::from_millis(650)
-        }) {
+        })) {
             // Compensate for device-specific preroll, not a user seek. A
             // stalled device stays on the fallback rather than chasing forever.
-            if advancing && p.last_seek.is_some() && drift < 900 {
+            if !seeked && advancing && p.last_seek.is_some() && drift < 900 {
                 p.lead_ms = (p.lead_ms + ms as i64 - clock).clamp(0, 800);
             }
             p.last_seek = Some(now);

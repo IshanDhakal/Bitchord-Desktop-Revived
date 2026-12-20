@@ -178,7 +178,7 @@ pub async fn fetch_dolby_mp4(http: &reqwest::Client, url: &str) -> anyhow::Resul
             Ok(bytes) => break bytes,
             Err(e) => {
                 let e = e.downcast::<reqwest::Error>()?;
-                if !retry || !(e.is_timeout() || e.is_connect() || e.is_body() || e.status().is_some_and(|s| matches!(s.as_u16(), 502..=504))) {
+                if !retry || !(e.is_timeout() || e.is_connect() || e.is_body() || e.is_decode() || e.status().is_some_and(|s| matches!(s.as_u16(), 502..=504))) {
                     return Err(wire(e));
                 }
                 retry = false;
@@ -582,8 +582,12 @@ fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> 
     };
     let mut decoder = Decoder::new();
     let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, atmos: false, codec: "AC-3" };
-    for payload in &payloads[&track] {
-        decode_primary_frames(payload, &mut decoder, &mut mix)?;
+    let (buf, lens) = &payloads[&track];
+    let mut start = 0;
+    for &len in lens {
+        let end = start + len;
+        decode_primary_frames(&buf[start..end], &mut decoder, &mut mix)?;
+        start = end;
     }
     anyhow::ensure!(mix.rate > 0, "no Dolby syncframes in the rendition");
     let source_size = bytes.len() as u64;
@@ -600,9 +604,12 @@ fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> 
     })
 }
 
+/// One track's packet bytes in one buffer, with each packet's length.
+type TrackPayloads = HashMap<u32, (Vec<u8>, Vec<usize>)>;
+
 /// Every track's packet payloads out of an MP4, read through the same demuxer the
 /// FLAC path uses. `None` when the file doesn't demux.
-fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, HashMap<u32, Vec<Vec<u8>>>)> {
+fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, TrackPayloads)> {
     // A trait-object source must own its bytes, so the file is staged once for
     // the demuxer; the packets it hands out are that copy's only product.
     let whole = bytes::Bytes::copy_from_slice(bytes);
@@ -612,7 +619,7 @@ fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, HashMap<u32, Vec<Vec<
     let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).ok()?;
     let mut format = probed.format;
     let tracks: Vec<u32> = format.tracks().iter().map(|track| track.id).collect();
-    let mut payloads: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
+    let mut payloads: TrackPayloads = HashMap::new();
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -620,7 +627,9 @@ fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, HashMap<u32, Vec<Vec<
             Err(SymphoniaError::ResetRequired) => continue,
             Err(_) => return None,
         };
-        payloads.entry(packet.track_id()).or_default().push(packet.data.into());
+        let (buf, lens) = payloads.entry(packet.track_id()).or_default();
+        buf.extend_from_slice(&packet.data);
+        lens.push(packet.data.len());
     }
     Some((tracks, payloads))
 }
@@ -629,9 +638,17 @@ fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, HashMap<u32, Vec<Vec<
 /// syncframe. Symphonia 0.5's MP4 reader leaves an E-AC-3 sample entry's codec
 /// parameters empty, so there is no track type to ask — the frames themselves are
 /// the track's credentials.
-fn select_dolby_track(tracks: &[u32], payloads: &HashMap<u32, Vec<Vec<u8>>>) -> Option<u32> {
+fn select_dolby_track(tracks: &[u32], payloads: &TrackPayloads) -> Option<u32> {
     tracks.iter().copied().find(|&track| {
-        payloads.get(&track).is_some_and(|frames| frames.iter().any(|frame| has_primary_syncframe(frame)))
+        payloads.get(&track).is_some_and(|(buf, lens)| {
+            let mut start = 0;
+            lens.iter().any(|&len| {
+                let end = start + len;
+                let found = has_primary_syncframe(&buf[start..end]);
+                start = end;
+                found
+            })
+        })
     })
 }
 
@@ -956,14 +973,15 @@ mod tests {
         let head = [0x0b, 0x77, 5, 0xff, 0x3f, 0x84, 0x7f, 0xfa, 0x49, 0, 0x8c, 0x20, 0x80, 0x88, 0];
         let mut frame = vec![0u8; parse_header(&head).unwrap().frame_bytes];
         frame[..head.len()].copy_from_slice(&head);
+        let frame_len = frame.len();
         let mut payloads = HashMap::from([
-            (1u32, vec![vec![0u8; 64]]),
-            (2u32, vec![frame]),
+            (1u32, (vec![0u8; 64], vec![64usize])),
+            (2u32, (frame, vec![frame_len])),
         ]);
-        assert!(!has_primary_syncframe(&payloads[&1][0]));
-        assert!(has_primary_syncframe(&payloads[&2][0]));
+        assert!(!has_primary_syncframe(&payloads[&1].0));
+        assert!(has_primary_syncframe(&payloads[&2].0));
         assert_eq!(select_dolby_track(&[1, 2], &payloads), Some(2));
-        payloads.get_mut(&2).unwrap().clear();
+        payloads.get_mut(&2).unwrap().1.clear();
         assert_eq!(select_dolby_track(&[1, 2], &payloads), None);
     }
 

@@ -1,4 +1,7 @@
 // AVFoundation needs a main run loop. Rust's normal test harness blocks it.
+#![allow(warnings)]
+#![allow(clippy::all)]
+#![allow(deprecated)]
 #[cfg(target_os = "macos")]
 #[path = "../src/native_atmos.rs"]
 mod native_atmos;
@@ -33,7 +36,7 @@ fn main() {
         // A stale CoreAudio sink can look open with the transport stuck at
         // zero. AVPlayer's own clock must not authorize a takeover by itself.
         for _ in 0..70 {
-            assert!(!session.update(Some(&source), 0, false, 0.0, 1.0), "took over a frozen transport");
+            assert!(!session.update(Some(&source), 0, false, 0.0, 1.0, 0), "took over a frozen transport");
             std::thread::sleep(Duration::from_millis(35));
         }
         assert_eq!(session.clock(), (-1, false), "native player ran ahead of a stopped mixer");
@@ -42,7 +45,7 @@ fn main() {
             let mut synced = 0;
             while synced < 24 {
                 let ms = start + since.elapsed().as_millis() as u64;
-                if session.update(Some(&source), ms, false, 0.0, 1.0) {
+                if session.update(Some(&source), ms, false, 0.0, 1.0, 0) {
                     assert!(session.clock().0.abs_diff(ms as i64) < 200);
                     synced += 1;
                 } else {
@@ -53,7 +56,7 @@ fn main() {
             }
             assert!(source.active.load(Ordering::Acquire));
             assert_eq!(source.visual_gain.load(Ordering::Relaxed), 0.0f32.to_bits());
-            session.update(Some(&source), session.clock().0 as u64, true, 0.0, 1.0);
+            session.update(Some(&source), session.clock().0 as u64, true, 0.0, 1.0, 0);
             let paused = session.clock().0;
             std::thread::sleep(Duration::from_millis(180));
             assert!(session.clock().0.abs_diff(paused) < 40);
@@ -62,18 +65,18 @@ fn main() {
                 // A resume on a stale sink is transient, not a media error.
                 // The same file must be allowed to reacquire at the next seek.
                 for _ in 0..14 {
-                    session.update(Some(&source), paused as u64, false, 0.0, 1.0);
+                    session.update(Some(&source), paused as u64, false, 0.0, 1.0, 0);
                     std::thread::sleep(Duration::from_millis(35));
                 }
                 assert!(!source.active.load(Ordering::Acquire));
                 assert_eq!(session.clock(), (-1, false));
             }
         }
-        session.update(None, 0, true, 0.0, 1.0);
+        session.update(None, 0, true, 0.0, 1.0, 0);
         assert!(!source.active.load(Ordering::Acquire));
         let bad = native_atmos::Source::store(b"invalid media").unwrap();
         for i in 0..30 {
-            assert!(!session.update(Some(&bad), i * 35, false, 0.0, 1.0));
+            assert!(!session.update(Some(&bad), i * 35, false, 0.0, 1.0, 0));
             std::thread::sleep(Duration::from_millis(35));
         }
         assert!(!bad.active.load(Ordering::Acquire));

@@ -2293,31 +2293,6 @@ impl Output {
         true
     }
 
-    #[cfg(windows)]
-    fn rebuild_mixer(&mut self, rate: u32, channels: u16, player: &mut Player, fading: &mut Vec<Fading>) {
-        if self.mixer_rate == rate && self.mixer_channels == channels {
-            return;
-        }
-        // Release the current hardware stream first so its `Bridge` returns `MixerSource`.
-        self.close_local();
-        fading.clear();
-        let vol = player.volume();
-        let paused = player.is_paused();
-        let ch = std::num::NonZero::new(channels.max(1)).unwrap();
-        let r = std::num::NonZero::new(rate.max(1)).unwrap();
-        let (mixer, source) = rodio::mixer::mixer(ch, r);
-        self.mixer = mixer;
-        self.mixer_rate = r.get();
-        self.mixer_channels = ch.get();
-        *self.slot.lock().unwrap() = Some(source);
-        let fresh = Player::connect_new(&self.mixer);
-        fresh.set_volume(vol);
-        if paused {
-            fresh.pause();
-        }
-        *player = fresh;
-    }
-
     fn open_shared(&mut self, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
         self.close();
         self.device = None;
@@ -2430,12 +2405,22 @@ impl Output {
                     pending.abort();
                     return Err(format!("device requires {rate} Hz while current stream runs at {} Hz", self.mixer_rate));
                 }
-                if let Some((player, fading)) = mixer_rebuild {
-                    self.rebuild_mixer(pending.info.rate, pending.info.channels, player, fading);
-                }
-                let Some(source) = self.take_source() else {
-                    pending.abort();
-                    return Err("mixer still held by the previous device".into());
+                let player_state = mixer_rebuild.as_ref().map(|(p, _)| (p.volume(), p.is_paused()));
+                let needs_rebuild = player_state.is_some_and(|_| self.mixer_rate != pending.info.rate || self.mixer_channels != pending.info.channels);
+                let mut staged_mixer = None;
+                let (source, slot) = if needs_rebuild {
+                    let ch = std::num::NonZero::new(pending.info.channels.max(1)).unwrap();
+                    let r = std::num::NonZero::new(pending.info.rate.max(1)).unwrap();
+                    let (mixer, source) = rodio::mixer::mixer(ch, r);
+                    let slot = Arc::new(std::sync::Mutex::new(None));
+                    staged_mixer = Some((mixer, r.get(), ch.get(), slot.clone()));
+                    (source, slot)
+                } else {
+                    let Some(source) = self.take_source() else {
+                        pending.abort();
+                        return Err("mixer still held by the previous device".into());
+                    };
+                    (source, self.slot.clone())
                 };
                 let bp = status.bit_perfect_pref.load(Ordering::Relaxed);
                 status.active_bit_perfect.store(bp, Ordering::Relaxed);
@@ -2448,8 +2433,27 @@ impl Output {
                 let buf_ms = pending.info.buffer_ms;
                 let ring_ms = pending.info.ring_ms;
                 let stream = pending
-                    .start(Bridge::new(source, self.slot.clone(), status))
+                    .start(Bridge::new(source, slot, status))
                     .map_err(|e| format!("{e:#}"))?;
+                // The new router is installed only after the hardware starts, so a
+                // refused start leaves the playing Player and meter reachable for
+                // the Shared fallback.
+                if let Some((mixer, rate, channels, slot)) = staged_mixer {
+                    self.mixer = mixer;
+                    self.mixer_rate = rate;
+                    self.mixer_channels = channels;
+                    self.slot = slot;
+                    if let Some((player, fading)) = mixer_rebuild {
+                        let (vol, paused) = player_state.unwrap();
+                        fading.clear();
+                        let fresh = Player::connect_new(&self.mixer);
+                        fresh.set_volume(vol);
+                        if paused {
+                            fresh.pause();
+                        }
+                        *player = fresh;
+                    }
+                }
                 log::info!(
                     "audio: WASAPI exclusive {:?} at {} Hz, {} ch, {} ({} ms buf, {} ms ring)",
                     dev_id,
@@ -2478,20 +2482,46 @@ impl Output {
                     pending.abort();
                     return Err(format!("ASIO driver runs at {rate} Hz while current stream runs at {} Hz", self.mixer_rate));
                 }
-                if let Some((player, fading)) = mixer_rebuild {
-                    self.rebuild_mixer(pending.info.rate, pending.info.channels, player, fading);
-                }
-                let Some(source) = self.take_source() else {
-                    pending.abort();
-                    return Err("mixer still held by the previous device".into());
+                let player_state = mixer_rebuild.as_ref().map(|(p, _)| (p.volume(), p.is_paused()));
+                let needs_rebuild = player_state.is_some_and(|_| self.mixer_rate != pending.info.rate || self.mixer_channels != pending.info.channels);
+                let mut staged_mixer = None;
+                let (source, slot) = if needs_rebuild {
+                    let ch = std::num::NonZero::new(pending.info.channels.max(1)).unwrap();
+                    let r = std::num::NonZero::new(pending.info.rate.max(1)).unwrap();
+                    let (mixer, source) = rodio::mixer::mixer(ch, r);
+                    let slot = Arc::new(std::sync::Mutex::new(None));
+                    staged_mixer = Some((mixer, r.get(), ch.get(), slot.clone()));
+                    (source, slot)
+                } else {
+                    let Some(source) = self.take_source() else {
+                        pending.abort();
+                        return Err("mixer still held by the previous device".into());
+                    };
+                    (source, self.slot.clone())
                 };
                 let bp = status.bit_perfect_pref.load(Ordering::Relaxed);
                 status.active_bit_perfect.store(bp, Ordering::Relaxed);
                 let lat_ms = pending.info.latency_ms + pending.info.ring_ms;
                 let dev_id = pending.info.device_id.clone();
                 let stream = pending
-                    .start(Bridge::new(source, self.slot.clone(), status))
+                    .start(Bridge::new(source, slot, status))
                     .map_err(|e| format!("{e:#}"))?;
+                if let Some((mixer, rate, channels, slot)) = staged_mixer {
+                    self.mixer = mixer;
+                    self.mixer_rate = rate;
+                    self.mixer_channels = channels;
+                    self.slot = slot;
+                    if let Some((player, fading)) = mixer_rebuild {
+                        let (vol, paused) = player_state.unwrap();
+                        fading.clear();
+                        let fresh = Player::connect_new(&self.mixer);
+                        fresh.set_volume(vol);
+                        if paused {
+                            fresh.pause();
+                        }
+                        *player = fresh;
+                    }
+                }
                 log::info!(
                     "audio: ASIO {:?} ({}) at {} Hz, {} ch, {} ({} frames)",
                     stream.info.device_name,
@@ -3744,6 +3774,12 @@ fn run(
                     || (output.remote_target().is_none()
                         && output.mode.is_exclusive()
                         && !output.matches_exclusive_track(track));
+                // If the listener already moved on, don't tear down the playing
+                // output for a candidate nobody waits for.
+                if accepted.as_ref().is_some_and(|a| a.is_closed()) {
+                    s.cancel();
+                    continue;
+                }
                 // The output the new format needs is opened before anything is let go
                 // of. A refusal here leaves the previous stream untouched: the backend
                 // hears it as `None` and keeps its copy, instead of being told the
@@ -3751,6 +3787,17 @@ fn run(
                 if need_reopen && !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track) {
                     let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
                     wake();
+                    if let Some(accepted) = accepted {
+                        let _ = accepted.send(None);
+                    }
+                    s.cancel();
+                    continue;
+                }
+                // The reopen can take seconds; a newer quality choice or seek
+                // during it makes this decoder stale before the commit.
+                if revision != status.quality_revision.load(Ordering::Acquire)
+                    || seek != status.seek_revision.load(Ordering::Acquire)
+                {
                     if let Some(accepted) = accepted {
                         let _ = accepted.send(None);
                     }
@@ -4595,7 +4642,8 @@ fn run(
             let at = song_pos(&song_ms).saturating_sub(status.latency());
             let level = f32::from_bits(status.active_norm.load(Ordering::Relaxed))
                 * (1.0 - f32::from_bits(status.faded.load(Ordering::Relaxed)));
-            let active = native.update(source, at.as_millis() as u64, player.is_paused(), player.volume(), level);
+            let seek_revision = status.seek_revision.load(Ordering::Acquire);
+            let active = native.update(source, at.as_millis() as u64, player.is_paused(), player.volume(), level, seek_revision);
             if status.native_dolby.swap(active, Ordering::Release) != active {
                 wake();
             }

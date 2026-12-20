@@ -3869,7 +3869,7 @@ impl Backend {
 
     fn playing_lossless(&self, id: &str) -> bool {
         self.current.lock().unwrap().as_ref().is_some_and(|(current, stream)| {
-            current == id && stream.info.as_ref().is_some_and(|i| !i.atmos && i.lossless())
+            current == id && stream.info.as_ref().is_some_and(|i| !i.atmos && i.lossless() && i.channels.is_none_or(|c| c == 2))
         })
     }
 
@@ -4110,7 +4110,7 @@ impl Backend {
             {
                 asks.abort_all();
                 log::debug!("hi-res upgrade for {video_id} cancelled while waiting");
-                return false;
+                return upgraded;
             }
             let (source, stream_res) = match tokio::time::timeout(std::time::Duration::from_millis(250), answers.recv()).await {
                 Ok(Some(answer)) => answer,
