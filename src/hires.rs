@@ -193,6 +193,9 @@ pub struct Stream {
     pub data: Option<Vec<u8>>,
     pub segments: Option<(Vec<String>, Vec<f64>)>,
     pub selection: Selection,
+    /// The lower-rung copy this one replaced during the Atmos grace window, kept
+    /// for playback to retry if this copy fails to decode.
+    pub fallback: Option<Box<Stream>>,
 }
 
 #[derive(Clone, Copy)]
@@ -394,7 +397,7 @@ impl Client {
         if manifest.auth {
             anyhow::bail!("{}", AUTH_DESKTOP_MSG);
         }
-        let artist = track.artists.first().map(|a| a.name.clone()).unwrap_or_else(|| track.artist_line());
+        let artist = track.artist_line();
         let title = track.title.clone();
         let mut queries = Vec::new();
         let searchable = searchable_title(&title, &artist);
@@ -418,6 +421,9 @@ impl Client {
                     Ok(c) => c,
                     Err(e) => { last_err = Some(e); continue; }
                 };
+                // Every query's rows are kept: a strong metadata match can still
+                // answer `/stream` with a 404, and the fallback query's rows are
+                // the only recovery `open_first` has for that miss.
                 for candidate in rank(candidates, &title, &artist, track.duration, prefer_atmos) {
                     if seen.insert(candidate.id.clone()) {
                         out.push(candidate);
@@ -580,7 +586,7 @@ impl Client {
             } else {
                 Format::Pcm { rate: audio.sample_rate, channels: 2 }
             };
-            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format, info, data: segments.is_none().then_some(audio.pcm), segments, selection };
+            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format, info, data: segments.is_none().then_some(audio.pcm), segments, selection, fallback: None };
             return Ok(Some(stream));
         }
         let Some(format) = format_of(&codec, container, mime, &stated_url, &label) else {
@@ -624,7 +630,7 @@ impl Client {
         if info.lossless() && size < SUSPICIOUS_SIZE {
             anyhow::bail!("the addon's lossless copy is only {size} bytes, too small to be real");
         }
-        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, segments: None, selection };
+        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, segments: None, selection, fallback: None };
         Ok(Some(stream))
     }
 
@@ -782,9 +788,16 @@ pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track:
                 lossless = Some(s);
             }
         } else {
-            // No Atmos answer yet: keep the lossless copy in case none turns up.
+            // No Atmos answer yet: keep the finest lossless copy in case none turns up,
+            // and hand the copy it replaces to playback as a decoding fallback.
             held_at.get_or_insert_with(tokio::time::Instant::now);
-            lossless = lossless.or(Some(s));
+            if lossless.as_ref().is_none_or(|best| s.info.rung() > best.info.rung()) {
+                let mut next = s;
+                if let Some(previous) = lossless.take() {
+                    next.fallback = Some(Box::new(previous));
+                }
+                lossless = Some(next);
+            }
         }
     }
     if let Some(s) = &lossless {
@@ -822,7 +835,7 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
     let rounds: &[bool] = if atmos { &[true, false] } else { &[false] };
     let rows: Vec<_> = rounds.iter().flat_map(|&round| candidates.iter().filter(move |c| !atmos || c.atmos == round).take(STREAM_TRIES)).collect();
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
-    let mut sent_lossless = false;
+    let mut sent_rung: Option<u8> = None;
     for (index, candidate) in rows.iter().enumerate() {
         // A quiet period belongs to the addon, not to this row. Spend only the
         // overall lookup budget waiting, including after a preceding row hit 429.
@@ -846,14 +859,18 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
         let attempt = client.open(http, candidate, atmos && candidate.atmos, lookup);
         match tokio::time::timeout(budget, attempt).await {
             Ok(Ok(Some(s))) if usable(&s) => {
+                // A send only queues the stream; decoding can still fail in
+                // `install_upgrade`, so every upgrade candidate stays available
+                // and the consumer keeps the finest one it can install.
+                let rung = s.info.rung();
                 let done = s.info.atmos || (!atmos && !upgrade);
-                if (done || upgrade || !sent_lossless) && found.send(s).is_err() {
+                if (done || upgrade || sent_rung.is_none_or(|best| rung > best)) && found.send(s).is_err() {
                     return;
                 }
                 if done {
                     return;
                 }
-                sent_lossless = true;
+                sent_rung = Some(sent_rung.map_or(rung, |best| best.max(rung)));
             }
             Ok(Err(e)) => log::info!("hi-res {}: candidate {} skipped: {e:#}", client.host(), candidate.id),
             Err(_) => log::info!("hi-res {}: candidate {} timed out", client.host(), candidate.id),
@@ -918,13 +935,19 @@ fn settings(value: Option<&Value>) -> (Vec<(String, String)>, String, Option<(St
     let Some(list) = value.and_then(Value::as_array) else { return (defaults, quality, atmos_codec) };
     for entry in list {
         let Some(key) = entry.get("key").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()) else { continue };
-        let Some(default) = entry.get("default").and_then(query_value) else { continue };
+        let default = entry.get("default").and_then(query_value);
         if key.eq_ignore_ascii_case("quality") {
-            let options: Vec<String> = entry.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(|o| o.get("value").and_then(query_value)).collect()).unwrap_or_default();
-            quality = match_tier(&options, Some(&default));
+            let options: Vec<String> = entry
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|o| query_value(o).or_else(|| o.get("value").and_then(query_value))).collect())
+                .unwrap_or_default();
+            quality = match_tier(&options, default.as_deref());
         } else {
             atmos_codec = atmos_codec.or_else(|| joc_option(key, entry));
-            defaults.push((key.to_owned(), default));
+            if let Some(default) = default {
+                defaults.push((key.to_owned(), default));
+            }
         }
     }
     (defaults, quality, atmos_codec)
@@ -954,11 +977,20 @@ fn match_tier(options: &[String], default: Option<&str>) -> String {
     if options.is_empty() {
         return TIER.to_owned();
     }
-    if let Some(exact) = options.iter().find(|o| o.eq_ignore_ascii_case(TIER)) {
-        return exact.clone();
+    const PREFERRED: [&str; 6] = ["hi_res_lossless", "hi-res", "hires", "uhd", "auto_lossless", "lossless"];
+    for word in PREFERRED {
+        if let Some(found) = options.iter().find(|o| o.to_ascii_lowercase().contains(word)) {
+            return found.clone();
+        }
     }
-    const WORDS: [&str; 7] = ["lossless", "flac", "hifi", "hi-res", "hires", "max", "best"];
-    options.iter().find(|o| WORDS.iter().any(|w| o.to_ascii_lowercase().contains(w))).cloned().unwrap_or_else(|| options[0].clone())
+    // `max` and `best` can name a lossy rung, so only reach for them once no
+    // option names lossless audio explicitly.
+    const WORDS: [&str; 2] = ["flac", "hifi"];
+    if let Some(found) = options.iter().find(|o| WORDS.iter().any(|w| o.to_ascii_lowercase().contains(w))) {
+        return found.clone();
+    }
+    const AMBIGUOUS: [&str; 2] = ["max", "best"];
+    options.iter().find(|o| AMBIGUOUS.iter().any(|w| o.to_ascii_lowercase().contains(w))).cloned().unwrap_or_else(|| options[0].clone())
 }
 
 /// Whether a quality setting's value names a tier of the lossless family or
@@ -966,7 +998,7 @@ fn match_tier(options: &[String], default: Option<&str>) -> String {
 /// name an addon's finest lossy rung, and asking for that would hand playback
 /// to the sources after the addon.
 fn lossless_tier(value: &str) -> bool {
-    ["lossless", "flac", "hifi", "hi-res", "hi_res", "hires", "master", "24bit", "24-bit"].iter().any(|w| value.to_ascii_lowercase().contains(w))
+    ["lossless", "flac", "hifi", "hi-res", "hi_res", "hires", "uhd", "master", "24bit", "24-bit"].iter().any(|w| value.to_ascii_lowercase().contains(w))
 }
 
 /// The E-AC-3 JOC option of a setting that picks a Dolby Atmos codec, held for
@@ -1100,7 +1132,7 @@ fn format_of(codec: &str, container: &str, mime: &str, url: &str, label: &str) -
     if all.contains("flac") {
         return Some(file("flac", "audio/flac"));
     }
-    if (all.contains("alac") || ext == "m4a" || ext == "mp4" || mime.contains("mp4")) && has_lossless_word(label) {
+    if all.contains("alac") || ((ext == "m4a" || ext == "mp4" || mime.contains("mp4")) && has_lossless_word(label)) {
         return Some(file("m4a", "audio/mp4"));
     }
     if all.contains("wav") && !all.contains("wave") {
@@ -1149,7 +1181,7 @@ fn codec_name(codec: &str, format: &Format) -> String {
 
 fn has_lossless_word(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    ["lossless", "flac", "hifi", "hi-res", "hires", "master", "24bit", "24-bit"].iter().any(|w| text.contains(w))
+    ["lossless", "flac", "hifi", "hi-res", "hires", "uhd", "master", "24bit", "24-bit"].iter().any(|w| text.contains(w))
 }
 
 /// The number just before `unit` in free text (`24-bit`, `96 kHz`, `1411kbps`).
@@ -1183,10 +1215,34 @@ fn number_before(text: &str, unit: &str) -> Option<f64> {
 
 // ── Matching ─────────────────────────────────────────────────────────────
 
+fn is_hires_label(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["hi_res", "hi-res", "hires", "uhd", "24bit", "24-bit", "master"].iter().any(|w| lower.contains(w))
+}
+
+fn candidate_quality_rank(candidate: &Candidate) -> i32 {
+    if candidate.atmos {
+        3
+    } else if is_hires_label(&candidate.quality) || is_hires_label(&candidate.format) {
+        2
+    } else if has_lossless_word(&candidate.quality) || has_lossless_word(&candidate.format) {
+        1
+    } else {
+        0
+    }
+}
+
 fn rank(mut candidates: Vec<Candidate>, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool) -> Vec<Candidate> {
-    let mut scored: Vec<(Candidate, i32)> = candidates.drain(..).filter_map(|c| score(&c, title, artist, duration, prefer_atmos).map(|s| (c, s))).collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1));
-    scored.into_iter().map(|(c, _)| c).collect()
+    let mut scored: Vec<(Candidate, i32, i32)> = candidates
+        .drain(..)
+        .filter_map(|c| {
+            let s = score(&c, title, artist, duration, prefer_atmos)?;
+            let q = candidate_quality_rank(&c);
+            Some((c, s, q))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    scored.into_iter().map(|(c, _, _)| c).collect()
 }
 
 fn score(candidate: &Candidate, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool) -> Option<i32> {
@@ -1197,10 +1253,11 @@ fn score(candidate: &Candidate, title: &str, artist: &str, duration: Option<u32>
     }
     let target_artists = artist_names(artist);
     let candidate_artists = artist_names(&candidate.artist);
-    // A copy that doesn't name the artist is not the same song: never swap the
-    // listener's stream for it.
-    if !target_artists.is_empty()
-        && (candidate_artists.is_empty() || !target_artists.iter().any(|w| candidate_artists.iter().any(|g| same_artist(w, g))))
+    // A copy that doesn't name the lead credit is not the same recording: a
+    // guest's own track can share the title and version with the requested
+    // collab, so any credited name isn't enough.
+    if let Some(lead) = target_artists.first()
+        && (candidate_artists.is_empty() || !candidate_artists.iter().any(|g| same_artist(lead, g)))
     {
         return None;
     }
@@ -1464,6 +1521,8 @@ async fn get_json(http: &reqwest::Client, url: &str, timeout: Duration, quiet_un
                 let backoff = THROTTLE_BASE * (1 << attempt);
                 let wait = retry_after.unwrap_or(backoff.min(THROTTLE_CAP));
                 let mut quiet = quiet_until.lock().await;
+                // None blocks the addon until it is recreated: a delay the clock
+                // can't represent must not turn into an immediate retry.
                 *quiet = match (*quiet, tokio::time::Instant::now().checked_add(wait)) {
                     (Some(previous), Some(next)) => Some(previous.max(next)),
                     _ => None,
@@ -1755,6 +1814,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_after_beyond_five_minutes_is_kept_in_full() {
+        let (base, server) = serve_with_headers(|_, _| std::future::ready((429, "Retry-After: 600\r\n", String::new()))).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let started = tokio::time::Instant::now();
+        let quiet = tokio::sync::Mutex::new(Some(started));
+        assert!(tokio::time::timeout(Duration::from_millis(100), get_json(&http, &base, REQUEST_TIMEOUT, &quiet)).await.is_err());
+        assert!(quiet.lock().await.unwrap() >= started + Duration::from_secs(600));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retry_after_beyond_the_clock_range_blocks_the_addon() {
+        let (base, server) = serve_with_headers(|_, _| std::future::ready((429, "Retry-After: 18446744073709551615\r\n", String::new()))).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let quiet = tokio::sync::Mutex::new(Some(tokio::time::Instant::now()));
+        assert!(get_json(&http, &base, REQUEST_TIMEOUT, &quiet).await.is_err());
+        assert!(quiet.lock().await.is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn atmos_lookup_keeps_lossless_when_the_next_row_stalls() {
         let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let (base, server) = serve(move |path, _| {
@@ -1820,6 +1900,57 @@ mod tests {
             assert_eq!(answers.try_recv().unwrap().info.rung(), 2);
             assert!(answers.try_recv().is_err());
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn higher_rung_playback_keeps_the_lower_copy_as_fallback() {
+        let (base, server) = serve(|path, _| async move {
+            let body = match path.as_str() {
+                "/manifest.json" => r#"{"id":"test"}"#,
+                "/search" => r#"{"tracks":[{"id":"cd","title":"Test Song","artist":"Test Artist"},{"id":"hires","title":"Test Song","artist":"Test Artist"}]}"#,
+                "/stream/cd" => r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#,
+                "/stream/hires" => r#"{"url":"https://example.invalid/hires.flac","size":4096,"bitDepth":24}"#,
+                _ => panic!("unexpected addon request: {path}"),
+            };
+            (200, body.to_owned())
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let playback = find(&http, std::slice::from_ref(&client), &track, true, deadline, Lookup::Playback).await.unwrap();
+        assert_eq!(playback.info.rung(), 2);
+        let fallback = playback.fallback.as_ref().unwrap();
+        assert_eq!(fallback.info.rung(), 1);
+        assert_eq!(fallback.url, "https://example.invalid/cd.flac");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn atmos_playback_offers_a_later_higher_rung_to_the_held_copy() {
+        let (base, server) = serve(|path, _| async move {
+            let body = match path.as_str() {
+                "/manifest.json" => r#"{"id":"test"}"#,
+                "/stream/cd" => r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#,
+                "/stream/hires" => r#"{"url":"https://example.invalid/hires.flac","size":4096,"bitDepth":24}"#,
+                _ => panic!("unexpected addon request: {path}"),
+            };
+            (200, body.to_owned())
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let rows = ["cd", "hires"].map(|id| candidate(&serde_json::json!({"id":id,"title":"Test Song"})).unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        tokio::time::timeout_at(deadline, open_first(&http, &client, &rows, true, Lookup::Playback, deadline, &send)).await.unwrap();
+        assert_eq!(answers.try_recv().unwrap().info.rung(), 1);
+        assert_eq!(answers.try_recv().unwrap().info.rung(), 2);
+        assert!(answers.try_recv().is_err());
         server.abort();
     }
 
@@ -2151,6 +2282,16 @@ mod tests {
         assert_eq!(match_tier(&["HIGH".to_owned()], None), "HIGH");
     }
 
+    #[test]
+    fn tier_prefers_explicit_lossless_over_ambiguous_max_or_best() {
+        let options = ["HIGH", "MAX", "BEST", "LOSSLESS"].map(str::to_owned);
+        assert_eq!(match_tier(&options, Some("HIGH")), "LOSSLESS");
+        let options = ["MAX", "FLAC"].map(str::to_owned);
+        assert_eq!(match_tier(&options, Some("HIGH")), "FLAC");
+        let options = ["MAX", "HIFI"].map(str::to_owned);
+        assert_eq!(match_tier(&options, Some("HIGH")), "HIFI");
+    }
+
     /// Unified's own Atmos codec setting, verbatim from its manifest: the
     /// decodable choice is held for the Atmos preference's requests, while
     /// `defaults` still carries the addon's configured `off` for the requests
@@ -2206,6 +2347,12 @@ mod tests {
         assert_eq!(number_before("Hi-Res FLAC 24-bit 96 kHz", "bit"), Some(24.0));
         assert_eq!(number_before("320 kbps", "kbps"), Some(320.0));
         assert_eq!(number_before("lossless", "kbps"), None);
+    }
+
+    #[test]
+    fn uhd_label_is_read_as_lossless_audio() {
+        assert!(has_lossless_word("UHD"));
+        assert!(format_of("", "", "", "https://example.invalid/stream", "UHD").is_some());
     }
 
     #[test]
@@ -2335,6 +2482,22 @@ mod tests {
     }
 
     #[test]
+    fn a_row_credited_only_to_a_guest_artist_is_not_the_song() {
+        let row = |artist: &str| Candidate {
+            id: "1".into(),
+            title: "Song".into(),
+            artist: artist.into(),
+            duration: Some(200),
+            quality: String::new(),
+            format: String::new(),
+            atmos: false,
+            stream_url: None,
+        };
+        assert!(rank(vec![row("Guest")], "Song", "Primary, Guest", Some(200), false).is_empty());
+        assert_eq!(rank(vec![row("Primary, Guest")], "Song", "Primary, Guest", Some(200), false).len(), 1);
+    }
+
+    #[test]
     fn a_retempoed_copy_of_the_same_song_is_the_song() {
         // Same title and artist, only the length differs: the re-tempo filter is gone
         // (the Android app's matcher never had one), so a sped-up or slowed copy that
@@ -2456,5 +2619,22 @@ mod tests {
         assert_eq!(auth_answer(r#"{"error":"bitchord_auth","code":"unavailable"}"#).as_deref(), Some("the addon's verifier couldn't load BitChord's keys"));
         assert!(auth_answer(r#"{"error":"other"}"#).is_none());
         assert!(auth_answer("not json").is_none());
+    }
+
+    #[test]
+    fn rank_prefers_hires_over_lossless_for_equal_scores() {
+        let make = |id: &str, quality: &str| Candidate {
+            id: id.to_owned(),
+            title: "Song".to_owned(),
+            artist: "Artist".to_owned(),
+            duration: Some(200),
+            quality: quality.to_owned(),
+            format: "flac".to_owned(),
+            atmos: false,
+            stream_url: None,
+        };
+        let ranked = rank(vec![make("cd", "LOSSLESS"), make("hr", "HI_RES_LOSSLESS")], "Song", "Artist", Some(200), false);
+        assert_eq!(ranked[0].id, "hr");
+        assert_eq!(ranked[1].id, "cd");
     }
 }

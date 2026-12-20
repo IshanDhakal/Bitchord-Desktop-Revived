@@ -977,7 +977,9 @@ type SongCell = Arc<tokio::sync::OnceCell<Option<Track>>>;
 struct EarlyVideo(Option<tokio::task::JoinHandle<anyhow::Result<Opened>>>);
 
 type DeferredAddons = Option<(Vec<Arc<hires::Client>>, Track)>;
-type Opened = (Arc<Shared>, Source, DeferredAddons);
+/// The opened buffer, its source, deferred addons, and any lower-rung addon copy
+/// kept as a fallback if the chosen stream fails to decode.
+type Opened = (Arc<Shared>, Source, DeferredAddons, Option<Box<ResolvedStream>>);
 type PrefetchSlot = Arc<std::sync::Mutex<Option<(String, Opened)>>>;
 
 impl Drop for EarlyVideo {
@@ -986,7 +988,7 @@ impl Drop for EarlyVideo {
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             rt.spawn(async move {
-                if let Ok(Ok((s, _, _))) = open.await {
+                if let Ok(Ok((s, ..))) = open.await {
                     s.cancel();
                 }
             });
@@ -2383,7 +2385,7 @@ impl Backend {
         log::debug!("prefetch {video_id}");
         let (found, deferred_addons) = found?;
         let opened = self.start_stream(&video_id, found, true, deferred_addons);
-        if let Some((_, (old, _, _))) = prefetched.replace((video_id, opened)) {
+        if let Some((_, (old, ..))) = prefetched.replace((video_id, opened)) {
             old.cancel();
         }
         Ok(())
@@ -2544,15 +2546,15 @@ impl Backend {
             match prefetched.take() {
                 // Not one whose download failed (refused, say): that opens afresh.
                 // Nor a file stream fetched before file streams turned out to be cut off.
-                Some((id, (s, source, deferred))) if id == video_id && self.stream_usable(&s) && (!reverted || source.music_source().is_none()) => Some((s, source, deferred)),
+                Some((id, (s, source, deferred, fallback))) if id == video_id && self.stream_usable(&s) && (!reverted || source.music_source().is_none()) => Some((s, source, deferred, fallback)),
                 // Replaying the current song keeps the next one's prefetch.
                 other if replay.is_some() => {
                     *prefetched = other;
-                    replay.map(|s| (s, Source::Feed, None))
+                    replay.map(|s| (s, Source::Feed, None, None))
                 }
                 // Playback went elsewhere: that prefetch is moot.
                 other => {
-                    if let Some((_, (s, _, _))) = other {
+                    if let Some((_, (s, ..))) = other {
                         s.cancel();
                     }
                     None
@@ -2561,15 +2563,15 @@ impl Backend {
         };
         // The staged stream, for the same song and only if nothing fresher came in.
         let (ready, staged_reader) = match (ready, staged) {
-            (Some((r, d, f)), Some(st)) if !Arc::ptr_eq(&r, &st.shared) => {
+            (Some((r, d, f, fb)), Some(st)) if !Arc::ptr_eq(&r, &st.shared) => {
                 self.cancel_if_not_current(&st.shared);
-                (Some((r, d, f)), None)
+                (Some((r, d, f, fb)), None)
             }
             (Some(r), st) => (Some(r), st.map(|s| s.reader)),
-            (None, Some(st)) => (Some((st.shared, Source::Feed, None)), Some(st.reader)),
+            (None, Some(st)) => (Some((st.shared, Source::Feed, None, None)), Some(st.reader)),
             (None, None) => (None, None),
         };
-        let (shared, stream_source, mut deferred_addons) = match ready {
+        let (shared, stream_source, mut deferred_addons, mut addon_fallback) = match ready {
             Some(opened) => {
                 log::debug!("play {video_id} (gen {generation}): using buffered stream");
                 opened
@@ -2652,19 +2654,29 @@ impl Backend {
             // should let the other sources play and still allow a later upgrade.
             let mut failed = Vec::new();
             while decoded.is_err()
-                && fallback.is_none()
                 && audio.status.wanted_gen.load(Ordering::Relaxed) == generation
                 && !this.reverted.lock().unwrap().contains(&video_id)
-                && let Some(kind) = source2.music_source()
             {
-                failed.push(kind);
+                let (retry, source, deferred, next_fallback) = if let Some(stream) = addon_fallback.take() {
+                    // `find` preferred a higher-rung copy over one it held during the
+                    // Atmos grace; if that replacement won't decode, retry the copy it
+                    // replaced before writing the addon off for this play.
+                    log::warn!("{video_id}: the {:?} stream it opened won't play; trying the lower-rung addon copy", source2);
+                    let (retry, _, deferred, next_fallback) = this.start_stream(&video_id, Found::Url(Source::HiRes, *stream), false, deferred_addons.take());
+                    (retry, Source::HiRes, deferred, next_fallback)
+                } else if fallback.is_none() && let Some(kind) = source2.music_source() {
+                    failed.push(kind);
+                    log::warn!("{video_id}: the {} stream it opened won't play; trying the remaining sources", kind.label());
+                    let Ok((source, stream)) = this.resolve(
+                        &video_id, false, re_resolve.as_ref(), !this.disable_direct.load(Ordering::Relaxed),
+                        false, &failed, &mut deferred_addons,
+                    ).await else { break };
+                    let (retry, _, deferred, next_fallback) = this.start_stream(&video_id, Found::Url(source, stream), false, deferred_addons);
+                    (retry, source, deferred, next_fallback)
+                } else {
+                    break;
+                };
                 shared2.cancel();
-                log::warn!("{video_id}: the {} stream it opened won't play; trying the remaining sources", kind.label());
-                let Ok((source, stream)) = this.resolve(
-                    &video_id, false, re_resolve.as_ref(), !this.disable_direct.load(Ordering::Relaxed),
-                    false, &failed, &mut deferred_addons,
-                ).await else { break };
-                let (retry, _, deferred) = this.start_stream(&video_id, Found::Url(source, stream), false, deferred_addons);
                 {
                     let mut current = this.current.lock().unwrap();
                     if audio.status.wanted_gen.load(Ordering::Relaxed) != generation
@@ -2678,6 +2690,7 @@ impl Backend {
                 shared2 = retry;
                 source2 = source;
                 deferred_addons = deferred;
+                addon_fallback = next_fallback;
                 decoded = playback_decoder(shared2.clone(), at).await;
             }
             // A deferred DASH rendition is the last copy worth trying after the
@@ -2690,7 +2703,7 @@ impl Backend {
             {
                 shared2.cancel();
                 if let Some(found) = this.startup_addon(&video_id, &deferred).await {
-                    let (retry, _, _) = this.start_stream(&video_id, found, false, None);
+                    let (retry, _, _, _) = this.start_stream(&video_id, found, false, None);
                     {
                         let mut current = this.current.lock().unwrap();
                         if audio.status.wanted_gen.load(Ordering::Relaxed) != generation
@@ -2793,7 +2806,7 @@ impl Backend {
             // Taking the prefetch also takes its deferred addons with it: a song the
             // gapless handoff plays straight from the buffer doesn't get that fallback,
             // and a failed stage leaves the normal play path to open the stream afresh.
-            slot.as_ref().is_some_and(|(id, (s, _, _))| *id == video_id && self.stream_usable(s)).then(|| slot.take().map(|(_, (s, _, _))| s)).flatten()
+            slot.as_ref().is_some_and(|(id, (s, ..))| *id == video_id && self.stream_usable(s)).then(|| slot.take().map(|(_, (s, ..))| s)).flatten()
         }
         .or_else(|| self.current.lock().unwrap().as_ref().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s.clone()))
         // Staged before a pause or seek near the end let it go: the same stream again.
@@ -3080,12 +3093,12 @@ impl Backend {
 
     fn start_stream(&self, video_id: &str, found: Found, prefetch: bool, deferred: DeferredAddons) -> Opened {
         let (source, s) = match found {
-            Found::Saved(shared) => return (shared, Source::Feed, None),
+            Found::Saved(shared) => return (shared, Source::Feed, None, None),
             Found::Url(source, s) => (source, s),
         };
         // Atmos arrives already decoded: a complete buffer, no download to run.
         if let Some(data) = s.data {
-            return (Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format, s.info), source, deferred);
+            return (Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format, s.info), source, deferred, None);
         }
         match (&s.starts, &s.media) {
             (Some(starts), _) => log::info!("stream {video_id}: {} segments from {source:?}", starts.len()),
@@ -3096,6 +3109,7 @@ impl Backend {
             shared.mark_after_bot_check();
         }
         let refresh = Some(self.refresher(source, video_id, &s));
+        let fallback = s.fallback;
         let (this, buffer) = (self.clone(), shared.clone());
         self.rt.spawn(async move {
             stream::download(this.http(), s.media, s.user_agent, buffer.clone(), refresh, s.ranging).await;
@@ -3106,7 +3120,7 @@ impl Backend {
                 log::warn!("visionOS file streams are refused here past 1 MiB; playing HLS from now on");
             }
         });
-        (shared, source, deferred)
+        (shared, source, deferred, fallback)
     }
 
     /// Resolves a fresh URL from the same source and format, for a download that got a 403.
@@ -3488,13 +3502,14 @@ impl Backend {
             ranging: stream::Ranging::Query,
             data: None,
             selection: None,
+            fallback: None,
         };
         Ok(match source {
             Source::VisionOs => plain(self.visionos_stream(video_id, format == stream::Format::Opus).await?, innertube::UA),
             Source::VisionOsHls => {
                 let s = self.visionos_hls(video_id).await?;
                 let (starts, urls) = s.segments.into_iter().unzip();
-                ResolvedStream { media: stream::Media::Segments(urls), starts: Some(starts), size: 0, duration_ms: s.duration_ms, user_agent: innertube::UA.to_owned(), loudness_db: s.loudness_db, format: stream::Format::Aac, info: None, ranging: stream::Ranging::Query, data: None, selection: None }
+                ResolvedStream { media: stream::Media::Segments(urls), starts: Some(starts), size: 0, duration_ms: s.duration_ms, user_agent: innertube::UA.to_owned(), loudness_db: s.loudness_db, format: stream::Format::Aac, info: None, ranging: stream::Ranging::Query, data: None, selection: None, fallback: None }
             }
             Source::WebMusic => {
                 let session = self.api.account().ok_or_else(|| anyhow::anyhow!("signed out"))?;
@@ -3517,10 +3532,10 @@ impl Backend {
                 if format == ytdlp::Format::SafariHls {
                     let (segments, duration_ms) = crate::hls::safari_playlist(&self.http(), &s.url, &s.user_agent).await?;
                     let (starts, urls) = segments.into_iter().unzip();
-                    ResolvedStream { media: stream::Media::TransportStream(urls), starts: Some(starts), size: 0, duration_ms, user_agent: s.user_agent, loudness_db: None, format: stream::Format::Aac, info: None, ranging: stream::Ranging::Query, data: None, selection: None }
+                    ResolvedStream { media: stream::Media::TransportStream(urls), starts: Some(starts), size: 0, duration_ms, user_agent: s.user_agent, loudness_db: None, format: stream::Format::Aac, info: None, ranging: stream::Ranging::Query, data: None, selection: None, fallback: None }
                 } else {
                     // yt-dlp's JSON doesn't carry YouTube's loudness figure.
-                    ResolvedStream { media: stream::Media::File(s.url), starts: None, size: s.size, duration_ms: s.duration_ms, user_agent: s.user_agent, loudness_db: None, format: stream::Format::Aac, info: None, ranging: stream::Ranging::Query, data: None, selection: None }
+                    ResolvedStream { media: stream::Media::File(s.url), starts: None, size: s.size, duration_ms: s.duration_ms, user_agent: s.user_agent, loudness_db: None, format: stream::Format::Aac, info: None, ranging: stream::Ranging::Query, data: None, selection: None, fallback: None }
                 }
             }
             Source::HiRes | Source::Provider(_) => anyhow::bail!("no source selection to refresh"),
@@ -3544,6 +3559,7 @@ impl Backend {
             ranging: stream::Ranging::Header,
             data: None,
             selection: None,
+            fallback: None,
         })
     }
 
@@ -3576,6 +3592,7 @@ impl Backend {
     }
 
     fn addon_stream(found: hires::Stream) -> ResolvedStream {
+        let fallback = found.fallback.map(|s| Box::new(Self::addon_stream(*s)));
         let (media, starts) = match found.segments {
             Some((urls, starts)) => (stream::Media::Segments(urls), Some(starts)),
             None => (stream::Media::File(found.url), None),
@@ -3592,6 +3609,7 @@ impl Backend {
             ranging: stream::Ranging::Header,
             data: found.data,
             selection: Some(RefreshSelection::Addon(found.selection)),
+            fallback,
         }
     }
 
@@ -3727,7 +3745,7 @@ impl Backend {
         let mut prefetched = self.prefetched.lock().unwrap();
         if self.backup_stream.swap(on, Ordering::Relaxed) != on {
             self.backup_stream_revision.fetch_add(1, Ordering::Relaxed);
-            if let Some((_, (stream, _, _))) = prefetched.take() {
+            if let Some((_, (stream, ..))) = prefetched.take() {
                 stream.cancel();
             }
             drop(prefetched);
@@ -4256,6 +4274,7 @@ fn provider_stream(found: providers::Found) -> ResolvedStream {
         ranging: stream::Ranging::Header,
         data: None,
         selection: Some(RefreshSelection::Provider(found.selection)),
+        fallback: None,
     }
 }
 
@@ -4282,6 +4301,8 @@ struct ResolvedStream {
     /// Already-decoded audio (Dolby Atmos out of DASH): no download to run.
     data: Option<Vec<u8>>,
     selection: Option<RefreshSelection>,
+    /// The lower-rung addon copy this stream replaced, retried if it won't decode.
+    fallback: Option<Box<ResolvedStream>>,
 }
 
 impl ResolvedStream {
