@@ -1342,12 +1342,13 @@ impl View {
             animating |= !s.is_empty();
         }
         let active_line = active.last().copied();
+        let first_active = active.first().copied().filter(|_| active_real);
 
         // The light renderer (Settings › Appearance › Lyrics renderer): Sonora's way,
         // for older computers — whole words, a clipped sweep, one eased scroll.
         if f.light {
             let layout = self.layout.as_mut().unwrap();
-            let (seek, moving, copied, menu_open) = light_paint(ui, &f, &cfg, layout, &mut self.states, &mut self.glow, &self.light_scroll, scroll_now, t, active_line, credits_focused, user, atlas_gen);
+            let (seek, moving, copied, menu_open) = light_paint(ui, &f, &cfg, layout, &mut self.states, &mut self.glow, &self.light_scroll, scroll_now, t, first_active, credits_focused, user, atlas_gen);
             animating |= moving || self.light_scroll.moving(scroll_now) || f.playing;
             self.menu_open = menu_open;
             return Out { seek, animating, user_scrolling: user, active_h: 0.0, copied };
@@ -1364,7 +1365,9 @@ impl View {
         let mut seek = None;
         let mut copied = None;
         let mut menu_open = false;
-        let first_active = active.first().copied().filter(|_| active_real);
+        // The latest line being sung: `active` runs ahead of the song for scrolling.
+        let last_sung_now = (0..lines_n).rev().find(|&k| self.states[k].selected && t >= layout.blocks[k].start);
+        let first_line_start = layout.blocks.first().map_or(f64::INFINITY, |b| b.start);
         let mut glow_work: Vec<GlowJob> = Vec::new();
         let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
 
@@ -1447,13 +1450,26 @@ impl View {
                     (op, 1.0, bl)
                 }
             } else if let Some(css) = &cfg.css {
-                let on = active.contains(&i) && active_real || st.selected;
+                // Upstream ytm-rs's line states: only the line being sung is `on`; lines
+                // before the first active one are past, lines after the last sung one
+                // are upcoming. The pre-roll selection (`st.selected` runs 2 s early)
+                // must not light a line early — it made the next line show at full white.
+                let on = sung_now;
+                let past = css.past.map_or((1.0, 0.0), |p| (p[0], p[1]));
+                let upcoming = css.upcoming.map_or((1.0, 0.0), |p| (p[0], p[1]));
+                let is_past = match first_active {
+                    Some(a) => i < a,
+                    None => lines_n > 0 && t >= first_line_start,
+                };
                 let target = if hovered || on {
                     (1.0, 0.0)
                 } else {
-                    match first_active {
-                        Some(a) if i < a && !user => css.past.map_or((1.0, 0.0), |p| (p[0], p[1])),
-                        Some(a) if i > a => css.upcoming.map_or((1.0, 0.0), |p| (p[0], p[1])),
+                    match (first_active, last_sung_now) {
+                        (Some(a), _) if i < a => past,
+                        (_, Some(l)) if i > l => upcoming,
+                        (None, _) if is_past => past,
+                        // Nothing sung yet, though the view may already be scrolling.
+                        (_, None) => upcoming,
                         _ => (1.0, 0.0),
                     }
                 };
@@ -1472,12 +1488,24 @@ impl View {
                 animating |= s.opacity.moving(f.now) || s.blur.moving(f.now);
                 (cfg.inactive_alpha, s.opacity.value(f.now), s.blur.value(f.now))
             } else {
-                let rel = active_line.map_or(1, |a| i as isize - a as isize);
-                let past = rel < 0;
-                let dist = rel.unsigned_abs() as f32;
+                let past = match first_active {
+                    Some(a) => i < a,
+                    None => lines_n > 0 && t >= first_line_start,
+                };
+                let dist = if past {
+                    match first_active {
+                        Some(a) => (a - i) as f32,
+                        None => (lines_n - i) as f32,
+                    }
+                } else {
+                    match last_sung_now {
+                        Some(l) => (i as isize - l as isize).max(1) as f32,
+                        None => (i + 1) as f32,
+                    }
+                };
                 let upcoming = (cfg.upcoming_alpha - dist.min(6.0) * cfg.falloff).max(cfg.min_alpha.min(cfg.upcoming_alpha));
                 let reveal = theme::anim_bool(&ctx, "lyr-reveal", user, 0.3);
-                let dim = if sung_now || rel == 0 {
+                let dim = if sung_now {
                     cfg.inactive_alpha
                 } else if past {
                     lerp(cfg.past_alpha.unwrap_or(upcoming), upcoming, reveal)
@@ -1490,7 +1518,7 @@ impl View {
                     BlurScope::Past => past,
                     BlurScope::Upcoming => !past || reveal > 0.0,
                 };
-                let target = if cfg.blur > 0.0 && blur_on && !sung_now && rel != 0 { (cfg.blur * (1.0 + 0.35 * (dist - 1.0).clamp(0.0, 3.0))).min(9.0) } else { 0.0 };
+                let target = if cfg.blur > 0.0 && blur_on && !sung_now { (cfg.blur * (1.0 + 0.35 * (dist - 1.0).clamp(0.0, 3.0))).min(9.0) } else { 0.0 };
                 let s = &mut self.states[i];
                 s.blur.set(target, f.now, 0.35, 0.0);
                 animating |= s.blur.moving(f.now);
@@ -1907,7 +1935,7 @@ fn light_paint(
     scroll: &Trans,
     scroll_now: f64,
     t: f64,
-    active_line: Option<usize>,
+    first_active: Option<usize>,
     credits_focused: bool,
     user: bool,
     atlas_gen: u64,
@@ -1925,6 +1953,9 @@ fn light_paint(
     let mut animating = false;
     let mut copied = None;
     let mut menu_open = false;
+    let lines_n = layout.blocks.iter().filter(|b| b.line.is_some()).count();
+    let last_sung_now = (0..lines_n).rev().find(|&k| states[k].selected && t >= layout.blocks[k].start);
+    let first_line_start = layout.blocks.first().map_or(f64::INFINITY, |b| b.start);
 
     for (i, b) in layout.blocks.iter_mut().enumerate() {
         let top = origin_y + b.top;
@@ -1960,12 +1991,26 @@ fn light_paint(
         let sung_now = st.selected && t >= b.start;
         animating |= st.exit.is_some();
 
-        // The preset's own dimming, by distance from the line being sung.
-        let rel = active_line.map_or(1, |a| i as isize - a as isize);
-        let past = rel < 0;
-        let dist = rel.unsigned_abs() as f32;
+        // The preset's own dimming, by distance from the line being sung (upstream
+        // ytm-rs's line states: `active` runs ahead for scrolling and must not pick
+        // the next line's dimming early).
+        let past = match first_active {
+            Some(a) => i < a,
+            None => lines_n > 0 && t >= first_line_start,
+        };
+        let dist = if past {
+            match first_active {
+                Some(a) => (a - i) as f32,
+                None => (lines_n - i) as f32,
+            }
+        } else {
+            match last_sung_now {
+                Some(l) => (i as isize - l as isize).max(1) as f32,
+                None => (i + 1) as f32,
+            }
+        };
         let upcoming = (cfg.upcoming_alpha - dist.min(6.0) * cfg.falloff).max(cfg.min_alpha.min(cfg.upcoming_alpha));
-        let dim = if sung_now || rel == 0 {
+        let dim = if sung_now {
             cfg.inactive_alpha
         } else if past {
             lerp(cfg.past_alpha.unwrap_or(upcoming), upcoming, reveal)
@@ -1988,7 +2033,7 @@ fn light_paint(
                 BlurScope::Past => past,
                 BlurScope::Upcoming => !past || reveal > 0.0,
             };
-            let target = if cfg.blur > 0.0 && blur_on && !sung_now && rel != 0 { (cfg.blur * (1.0 + 0.35 * (dist - 1.0).clamp(0.0, 3.0))).min(9.0) } else { 0.0 };
+            let target = if cfg.blur > 0.0 && blur_on && !sung_now { (cfg.blur * (1.0 + 0.35 * (dist - 1.0).clamp(0.0, 3.0))).min(9.0) } else { 0.0 };
             let r = (target * 2.0).round() / 2.0;
             if r >= 0.75 {
                 let line_key = (hash((f.key, ppp.to_bits(), cfg.shadow)), i);

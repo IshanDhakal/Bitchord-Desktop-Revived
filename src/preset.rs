@@ -130,7 +130,7 @@ pub enum BlurScope {
     Upcoming,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct LyricStyle {
     pub align: Align,
@@ -159,7 +159,7 @@ pub struct LyricStyle {
 }
 
 /// A Better Lyrics theme's own CSS, for the parts of it the lyrics renderer reads.
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, PartialEq, Default, Deserialize)]
 #[serde(default)]
 pub struct ThemeCss {
     /// `--blyrics-font-size` in rem by window width: `[[min_width_px, rem], ...]`.
@@ -494,11 +494,12 @@ pub struct LyricLook {
     pub style: &'static LyricStyle,
 }
 
-/// The ytm-rs app's own look, upstream's "aeri" lyrics in this renderer's knobs: the
-/// line being sung at full, every other line a third and unblurred, no swell on it.
-/// The values upstream writes in its own units ride along in `css`, which the full
-/// renderer reads in place of the approximations; the knobs beside them are what the
-/// Light renderer draws, which has no rules of its own.
+/// The ytm-rs app's own look, upstream's "aeri" lyrics 1:1: every line stays at full
+/// opacity (no blur, no swell), the unsung words — on the line being sung as much as on
+/// the others — at a third, and the sung ones' glow at its own half on sung and held
+/// words alike. The values ride along in `css`, which the full renderer reads in place
+/// of the approximations; the knobs beside them are what the Light renderer draws,
+/// which has no rules of its own.
 fn ytm_rs_style() -> &'static LyricStyle {
     static STYLE: OnceLock<LyricStyle> = OnceLock::new();
     STYLE.get_or_init(|| LyricStyle {
@@ -506,22 +507,20 @@ fn ytm_rs_style() -> &'static LyricStyle {
         // 3 rem, of upstream's own 16 px rem
         size: 1.0,
         anchor: 0.37,
-        // upstream dims whole lines by their state, not by their distance from the
-        // one being sung, and keeps lines already sung where the rest are
-        active_alpha: 1.0,
+        // upstream dims the unsung words, not the lines, and keeps lines already sung
+        // where the rest are
+        active_alpha: 0.3,
         inactive_alpha: 0.3,
         falloff: 0.0,
         past_alpha: None,
         blur: 0.0,
         glow: 0.5,
-        // no swell on the line being sung; the letter wave's 0.05 em crest at this size
         active_scale: 1.0,
         lift: 2.4,
         css: Some(ThemeCss {
-            // every line a third and unblurred, and the glow at its own half on sung
-            // and held words alike
-            past: Some([0.3, 0.0]),
-            upcoming: Some([0.3, 0.0]),
+            // upstream's empty past/upcoming ladders: every line at full, sharp
+            past: Some([1.0, 0.0]),
+            upcoming: Some([1.0, 0.0]),
             glow_alpha: Some(0.5),
             long_word_glow_alpha: Some(0.5),
             ..Default::default()
@@ -560,7 +559,9 @@ fn material3_style() -> &'static LyricStyle {
 /// Every look the Lyrics renderer offers: the ytm-rs app's own first (it's the
 /// default), then the fork's, then the themes' by name. The themes' are their presets'
 /// lyrics; the two upstream added after the fork's set was made — the ytm-rs app's own
-/// and Material 3 — are written out beside them.
+/// and Material 3 — are written out beside them. A theme whose lyrics are exactly the
+/// same as an earlier look's (EqualTweaks carries none of its own, so it is BitChord's)
+/// is left out: the dropdown lists each look once.
 pub fn lyric_looks() -> &'static [LyricLook] {
     static LOOKS: OnceLock<Vec<LyricLook>> = OnceLock::new();
     LOOKS.get_or_init(|| {
@@ -576,7 +577,13 @@ pub fn lyric_looks() -> &'static [LyricLook] {
             _ => 2,
         };
         v.sort_by_key(|l| (rank(l), l.label.to_lowercase()));
-        v
+        let mut out: Vec<LyricLook> = Vec::with_capacity(v.len());
+        for look in v {
+            if !out.iter().any(|k| k.style == look.style) {
+                out.push(look);
+            }
+        }
+        out
     })
 }
 
@@ -622,19 +629,25 @@ mod tests {
     }
 
     /// The Lyrics renderer's looks: the ytm-rs app's own leads as the default, the
-    /// fork's and every preset's lyrics are among them, no id twice, and one this
-    /// build doesn't know reads as the default.
+    /// fork's and every preset's lyrics are among them, no id or style twice, and one
+    /// this build doesn't know reads as the default.
     #[test]
     fn lyric_looks_are_complete() {
         let looks = lyric_looks();
         assert_eq!(looks[0].id, LYRIC_LOOK_DEFAULT);
         for p in all() {
-            assert!(looks.iter().any(|l| l.id == p.id && std::ptr::eq(l.style, &p.lyrics)), "{} missing from the looks", p.id);
+            assert!(looks.iter().any(|l| l.style == &p.lyrics || std::ptr::eq(l.style, &p.lyrics)), "{}'s lyrics missing from the looks", p.id);
         }
         let mut ids: Vec<&str> = looks.iter().map(|l| l.id).collect();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), looks.len(), "a look id is listed twice");
+        for (i, a) in looks.iter().enumerate() {
+            for b in &looks[i + 1..] {
+                assert!(a.style != b.style, "{} and {} have the same lyrics", a.label, b.label);
+            }
+        }
+        assert!(looks.iter().all(|l| l.id != "thejosueps-equal-tweaks-id"), "a duplicate look slipped in");
         assert_eq!(lyric_look("nope").0, LYRIC_LOOK_DEFAULT);
     }
 }

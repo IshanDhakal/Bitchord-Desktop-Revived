@@ -77,6 +77,22 @@ the truth.
 
   Bootstrap writes `~/gtk-local/.bootstrap-ready` only after the prefix is
   complete; reruns always repair the `.so` links and stub `.pc` files.
+- **Some GTK .pc files need extra -dev debs.** The listed packages are only
+  the direct ones; pkg-config also asks for private deps (mount, libselinux,
+  libbrotli, graphite2, fontconfig's expat, …) whose .pc files live in
+  `libmount-dev`, `libselinux1-dev`, `libblkid-dev`, `libsepol-dev`,
+  `libbrotli-dev`, `libgraphite2-dev`, `libfontconfig-dev`, `libfribidi-dev`,
+  `libthai-dev`, `libdatrie-dev`, `libexpat1-dev`, `libxft-dev`,
+  `x11proto-dev`, `libjpeg-dev`, `libtiff-dev`, `libwebp-dev`,
+  `libsharpyuv-dev`, `libdeflate-dev`, `liblzma-dev`, `libnghttp2-dev`,
+  `libpsl-dev`, `libzstd-dev`, `libsqlite3-dev`, `libsysprof-capture-4-dev`
+  and `shared-mime-info`. This image also lacks the runtime `.so` files the
+  linker wants (`libgtk-3-0t64`, `libatk1.0-0t64`, `libatk-bridge2.0-0t64`,
+  `libpango-1.0-0`, `libpangocairo-1.0-0`, `libcairo2`, `libcairo-gobject2`,
+  `libharfbuzz0b`, `libgdk-pixbuf-2.0-0`, `libglib2.0-0t64`, `libdbus-1-3`,
+  `libasound2t64`). Download them with the same private apt state, extract
+  with `dpkg-deb -x <deb> ~/gtk-local/`, and re-run bootstrap to repair the
+  symlinks.
 - **Expected durations** (don't kill a command for being "slow"):
   bootstrap ~3–5 min; cold `cargo test --no-run` on the order of ten
   minutes; `cargo check --tests` a couple of minutes after that. Never
