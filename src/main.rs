@@ -33,6 +33,7 @@ mod jam;
 mod innertube;
 mod jsc;
 mod lastfm;
+mod listenbrainz;
 mod link;
 mod mochy_link;
 mod listening;
@@ -109,7 +110,12 @@ fn main() -> eframe::Result {
     // Child-process modes for the webview windows (see login.rs / turnstile.rs).
     let mut args = std::env::args_os().skip(1);
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
-        if flag == login::FLAG || flag == login::SPOTIFY_FLAG || flag == login::DISCORD_FLAG || flag == turnstile::FLAG {
+        if flag == login::FLAG
+            || flag == login::SPOTIFY_FLAG
+            || flag == login::DISCORD_FLAG
+            || flag == login::LISTENBRAINZ_FLAG
+            || flag == turnstile::FLAG
+        {
             // The parent hands its language as the argument after the profile dir, so
             // the child's own words come in the language picked in Settings — set
             // before the proxy's label can read one.
@@ -133,6 +139,11 @@ fn main() -> eframe::Result {
         if flag == login::DISCORD_FLAG {
             logging::init_child(&data_dir(), "discord");
             login::child_main(login::Site::Discord, dir.into());
+            return Ok(());
+        }
+        if flag == login::LISTENBRAINZ_FLAG {
+            logging::init_child(&data_dir(), "listenbrainz");
+            login::child_main(login::Site::ListenBrainz, dir.into());
             return Ok(());
         }
         if flag == turnstile::FLAG {

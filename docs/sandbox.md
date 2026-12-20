@@ -83,7 +83,7 @@ the truth.
   `libmount-dev`, `libselinux1-dev`, `libblkid-dev`, `libsepol-dev`,
   `libbrotli-dev`, `libgraphite2-dev`, `libfontconfig-dev`, `libfribidi-dev`,
   `libthai-dev`, `libdatrie-dev`, `libexpat1-dev`, `libxft-dev`,
-  `x11proto-dev`, `libjpeg-dev`, `libtiff-dev`, `libwebp-dev`,
+  `x11proto-dev`, `libjpeg-dev`, `libjpeg-turbo8-dev`, `libtiff-dev`, `libwebp-dev`,
   `libsharpyuv-dev`, `libdeflate-dev`, `liblzma-dev`, `libnghttp2-dev`,
   `libpsl-dev`, `libzstd-dev`, `libsqlite3-dev`, `libsysprof-capture-4-dev`
   and `shared-mime-info`. This image also lacks the runtime `.so` files the

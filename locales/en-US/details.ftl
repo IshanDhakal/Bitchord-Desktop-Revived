@@ -14,3 +14,4 @@ status-another-channel = another channel
 audio-no-device = No audio output device
 
 login-discord = Connect Discord
+login-listenbrainz = Sign in to ListenBrainz

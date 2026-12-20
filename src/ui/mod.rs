@@ -535,6 +535,16 @@ pub struct App {
     /// Generation of a play that still owes its scrobble even when it starts past half:
     /// a new play (`report`) or a timestamped link.
     scrobble_unscrobbled_generation: Option<u64>,
+    /// The ListenBrainz account scrobbles go to, plus web/token sign-in state.
+    listenbrainz_user: Option<String>,
+    listenbrainz_busy: Arc<AtomicBool>,
+    listenbrainz_web_busy: bool,
+    listenbrainz_result: Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    listenbrainz_show_token: bool,
+    listenbrainz_token_draft: String,
+    /// The play generation ListenBrainz last heard about, its start time, accumulated
+    /// listening duration (excluding seeks/pauses/buffering), and submission state.
+    lb_scrobble: Option<integrations::LbScrobbleState>,
     /// Last session's song, restored paused: Play starts it from here.
     resume_at: Option<Duration>,
     /// That song came from another device's queue, so playing it here is a new play.
@@ -1297,6 +1307,7 @@ impl App {
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
         crate::downloads::init(backend.data_dir(), &get("download_dir").unwrap_or_default());
         crate::lastfm::init(backend.data_dir());
+        crate::listenbrainz::init(backend.data_dir());
         crate::local::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
         saved::reset(logged_in);
@@ -1406,6 +1417,13 @@ impl App {
             lastfm_result: Default::default(),
             scrobble: None,
             scrobble_unscrobbled_generation: None,
+            listenbrainz_user: crate::listenbrainz::user(),
+            listenbrainz_busy: Default::default(),
+            listenbrainz_web_busy: false,
+            listenbrainz_result: Default::default(),
+            listenbrainz_show_token: false,
+            listenbrainz_token_draft: String::new(),
+            lb_scrobble: None,
             resume_at: None,
             resume_counts: false,
             resume_as_song: false,
@@ -2807,6 +2825,7 @@ impl eframe::App for App {
         self.sync_discord(ctx);
         self.sync_song_notification(ctx);
         self.sync_lastfm();
+        self.sync_listenbrainz();
         let focused = ctx.input(|i| i.focused);
         let refocused = focused && !self.was_focused;
         self.was_focused = focused;

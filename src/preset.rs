@@ -591,6 +591,10 @@ pub fn lyric_looks() -> &'static [LyricLook] {
 /// the fork's — with the id it resolved to, which is how a change of it is told. One
 /// this build no longer knows reads as the default, never as broken.
 pub fn lyric_look(id: &str) -> (&'static str, &'static LyricStyle) {
+    let id = match id {
+        "thejosueps-equal-tweaks-id" => DEFAULT_ID,
+        other => other,
+    };
     match lyric_looks().iter().find(|l| l.id == id) {
         Some(l) => (l.id, l.style),
         None => (LYRIC_LOOK_DEFAULT, ytm_rs_style()),
@@ -599,6 +603,10 @@ pub fn lyric_look(id: &str) -> (&'static str, &'static LyricStyle) {
 
 /// The label for a saved look, as the setting shows it.
 pub fn lyric_look_label(id: &str) -> &'static str {
+    let id = match id {
+        "thejosueps-equal-tweaks-id" => DEFAULT_ID,
+        other => other,
+    };
     lyric_looks().iter().find(|l| l.id == id).map_or(LYRIC_LOOK_DEFAULT, |l| l.label)
 }
 

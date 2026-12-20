@@ -1104,6 +1104,8 @@ impl App {
         self.left_at_end();
         self.left_from = self.current().map(|t| t.id.clone());
         self.generation = generation;
+        // A gapless handoff (including Repeat One) is a new play for scrobbling.
+        self.scrobble_unscrobbled_generation = Some(generation);
         // The next song starts from the setting, not the switch's choice of the one before.
         self.video_choice = None;
         self.recoveries = 0;

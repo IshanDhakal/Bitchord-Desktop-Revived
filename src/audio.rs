@@ -353,6 +353,21 @@ impl AudioStatus {
         Duration::from_millis(self.position_ms.load(Ordering::Relaxed))
     }
 
+    /// Read the playback position and seek revision as one coherent snapshot: a seek
+    /// publishes the position before bumping the revision, so reading the revision
+    /// first (with acquire) and re-checking it avoids pairing an old position with
+    /// a new revision.
+    pub fn position_and_seek_revision(&self) -> (Duration, u64) {
+        loop {
+            let rev1 = self.seek_revision.load(Ordering::Acquire);
+            let pos = Duration::from_millis(self.position_ms.load(Ordering::Acquire));
+            let rev2 = self.seek_revision.load(Ordering::Acquire);
+            if rev1 == rev2 {
+                return (pos, rev1);
+            }
+        }
+    }
+
     /// Position extrapolated to now while playing, so progress moves smoothly between
     /// the engine's 100 ms updates.
     pub fn position_smooth(&self) -> Duration {
