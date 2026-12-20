@@ -100,9 +100,9 @@ impl Prefs {
             global_offset: num("lyric_offset"),
             word_trim: num("lyric_trim_word"),
             line_trim: num("lyric_trim_line"),
-            // 70% out of the box: the theme's own size reads large on most screens, and
-            // the + button is right there for anyone who wants it bigger.
-            text_scale: get("lyric_scale").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.7).clamp(TEXT_SCALE.0, TEXT_SCALE.1),
+            // 100% out of the box: the theme's own size, with the + and − buttons there
+            // for anyone who wants it bigger or smaller.
+            text_scale: get("lyric_scale").and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(TEXT_SCALE.0, TEXT_SCALE.1),
             // Intensive glow is off out of the box: the theme's own glow stands on its
             // own, and one switch turns the am-lyrics look on.
             glow_boost: get("lyric_glow").map(|v| v == "1").unwrap_or(false),

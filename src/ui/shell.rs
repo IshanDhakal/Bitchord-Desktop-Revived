@@ -37,33 +37,6 @@ fn gradient(painter: &egui::Painter, rect: Rect, c: [Color32; 4]) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// `vgradient` along a smoothstep, so it has no visible start or end.
-pub fn smooth_vgradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
-    const ROWS: usize = 12;
-    let mut mesh = egui::Mesh::default();
-    for i in 0..=ROWS {
-        let t = i as f32 / ROWS as f32;
-        let c = top.lerp_to_gamma(bottom, t * t * (3.0 - 2.0 * t));
-        let y = egui::lerp(rect.top()..=rect.bottom(), t);
-        mesh.colored_vertex(pos2(rect.left(), y), c);
-        mesh.colored_vertex(pos2(rect.right(), y), c);
-        if i > 0 {
-            let at = (i * 2) as u32;
-            mesh.add_triangle(at - 2, at - 1, at);
-            mesh.add_triangle(at - 1, at + 1, at);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-/// `color` over `rect`, held down to the last `fade` points and fading out along a
-/// smoothstep over those, as the shaded top row's own fade does.
-fn fade_out_down(painter: &egui::Painter, rect: Rect, fade: f32, color: Color32) {
-    let from = (rect.bottom() - fade).max(rect.top());
-    painter.rect_filled(rect.with_max_y(from), 0.0, color);
-    smooth_vgradient(painter, rect.with_min_y(from), color, Color32::TRANSPARENT);
-}
-
 /// The background mode browse pages use: the theme's own choice, else whatever now
 /// playing uses.
 fn page_mode(look: &crate::preset::Preset) -> crate::preset::BgMode {
@@ -706,9 +679,6 @@ fn refresh_button(ui: &mut Ui) -> egui::Response {
     resp
 }
 
-/// The least shade behind the top row while the page is scrolled under it.
-const MIN_ROW_SHADE: f32 = 0.55;
-
 pub fn top_bar(app: &mut App, ui: &mut Ui) {
     // The search field lives on the Search page: nothing here to anchor suggestions to.
     // Its focus flag is left alone here: the page still has to see it before the box
@@ -741,14 +711,6 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
     // buttons and would otherwise cover the refresh button, which sat in the page's
     // own layer, painted under by whatever scrolled past it.
     egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(row.min).show(ui.ctx(), |ui| {
-        // Bright art scrolled under the row shows through and the controls get lost in
-        // it: once the page moves, an even shade over the row. It fades out along a
-        // smoothstep over the row's lower part, so it ends in no visible line through
-        // what's scrolled under.
-        let s = MIN_ROW_SHADE * (app.page_scrolled / 40.0).clamp(0.0, 1.0);
-        if s > 0.0 {
-            fade_out_down(ui.painter(), row, 44.0 * 0.8, theme::shade(s));
-        }
         let r = Rect::from_min_size(pos2(refresh_x, panel.top()), Vec2::splat(44.0));
         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
         if refresh_button(&mut rui).clicked() {

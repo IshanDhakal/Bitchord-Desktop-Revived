@@ -2,8 +2,8 @@
 //! full-bleed carousel a picture tall, its words at the foot over a scrim, feathered
 //! wipes between the cards, a zoom as the page scrolls it away, the gacha's drum of
 //! covers on its own card — and, this fork's own, the rows of what's around the card
-//! on the right, each behind a pane of the fork's own liquid glass. The first card
-//! greets the signed-in account by the time of day.
+//! on the right, each on a plain translucent pane. The first card greets the
+//! signed-in account by the time of day.
 //!
 //! The look is Mochy's `native/src/pages/hero.rs` moved onto egui: what it draws with
 //! layers and ramped masks becomes per-vertex ramps on meshes, and the maths — the
@@ -16,6 +16,7 @@ use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
 use super::widgets::{self, icon_at};
 use super::{Action, App};
+use crate::backend::Discovery;
 use crate::model::{Card, Target, Thumb, Track, pick, pick_thumb, sized};
 use crate::theme::{self, icon};
 
@@ -147,7 +148,7 @@ fn cards(app: &App) -> Vec<CardKind> {
     // carried its playlist cards with their play controls, and discoveries and keep
     // songs filling the cap first would quietly drop them off the hero.
     let reserved = playlists.len().min(2);
-    for (seed, found) in app.discover.iter() {
+    for Discovery { seed, found, .. } in app.discover.iter() {
         if cards.len() >= 6 - reserved {
             break;
         }
@@ -259,13 +260,30 @@ fn grid_items(app: &App, kind: Option<&CardKind>, max: usize) -> (String, Vec<Gr
         Some(CardKind::Greeting(None)) => {
             label = "Pick back up";
         }
-        // the other discoveries, each grown from its own seed; when the day's few
-        // discoveries run out, the recommendation rows carry the grid on — their
-        // songs are the unheard picks off the same taste, grown the same way
+        // the card's own seed's radio first, then the other discoveries; when the
+        // day's few discoveries run out, the recommendation rows carry the grid
+        // on — their songs are the unheard picks off the same taste, grown the
+        // same way
         Some(CardKind::Discover { seed, found }) => {
             label = "More discoveries";
             seen.push(found.id.clone());
-            for (s, f) in app.discover.iter() {
+            // the seed itself never fills a row, whichever list it comes from
+            seen.push(seed.id.clone());
+            // the rest of this card's seed's own radio grows its rows, so two
+            // discovery cards don't show the same songs
+            if let Some(Discovery { more, .. }) = app.discover.iter().find(|d| d.seed.id == seed.id) {
+                for t in more.iter() {
+                    if rows.len() >= max {
+                        break;
+                    }
+                    if seen.contains(&t.id) {
+                        continue;
+                    }
+                    seen.push(t.id.clone());
+                    rows.push(GridRow { thumbs: t.thumbs.clone(), title: t.title.clone(), sub: format!("Grown from {}", seed.title), action: Some(GridAction::Radio(t.clone())) });
+                }
+            }
+            for Discovery { seed: s, found: f, .. } in app.discover.iter() {
                 if rows.len() >= max {
                     break;
                 }
@@ -290,7 +308,6 @@ fn grid_items(app: &App, kind: Option<&CardKind>, max: usize) -> (String, Vec<Gr
                     rows.push(GridRow { thumbs: t.thumbs.clone(), title: t.title.clone(), sub: format!("Grown from {}", r.title), action: Some(GridAction::Radio(t.clone())) });
                 }
             }
-            let _ = seed;
         }
         // the playlists beside the one on the cover
         Some(CardKind::Playlist(c)) => {
@@ -892,8 +909,11 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
     if on_gacha {
+        // the drum's cards at 240; the backdrop at 1200 — the reel swaps its focus a
+        // slot at a time while it rolls, and each swap must find its art in already
         for t in app.hero.gacha.candidates.iter() {
             widgets::preload_cover(ui.ctx(), &t.thumbs, 240);
+            widgets::preload_cover(ui.ctx(), &t.thumbs, 1200);
         }
     }
 
@@ -1019,28 +1039,31 @@ fn paint_stage(
     let u = slide.map(|(_, _, u)| u).unwrap_or(1.0);
     let forward = slide.map(|(_, f, _)| f).unwrap_or(true);
 
-    // the quiet underlay while the feed is loading (Mochy's white-06 wash on black)
-    // — cover cards only, and it fades with the art: a foot of flat base colour
-    // hanging past the fade read as the stage never quite leaving, and the gacha's
-    // card wears the app's own background, so there is no stage colour to hold
-    if !matches!(incoming, Some(CardKind::Gacha)) {
-        ui.painter().rect_filled(bleed, 0.0, theme::with_alpha(theme::bg(), shell));
-    }
-    if card_thumbs(incoming).is_empty() && !matches!(incoming, Some(CardKind::Gacha)) {
+    // the quiet underlay while the feed is loading (Mochy's white-06 wash on
+    // black) — it fades with the art: a foot of flat base colour hanging past the
+    // fade read as the stage never quite leaving. The gacha holds the same base now
+    // its backdrop is a cover too — the wash stands behind the reel until the
+    // focused art resolves, and alone when the drum has nothing to show
+    ui.painter().rect_filled(bleed, 0.0, theme::with_alpha(theme::bg(), shell));
+    if card_thumbs(incoming).is_empty() {
         super::shell::vgradient(ui.painter(), bleed, theme::with_alpha(Color32::WHITE, 0.06 * shell), Color32::TRANSPARENT);
     }
 
     // the outgoing card: full, drifting away and growing (a sixteenth of the width
-    // against the wipe, a fifth of growth, both on the scroll's own zoom). Paging to
-    // the gacha wipes the page's own background in, and the gacha never fills the stage
-    // with art: the outgoing cover leaves as the wipe runs, or it shows through behind
-    // the reel and then vanishes in one frame when the slide ends.
+    // against the wipe, a fifth of growth, both on the scroll's own zoom) — the
+    // gacha's drum leaves over its own focused cover now, so every card's stage
+    // goes out the same way
     if let Some(out) = outgoing {
         let drift = if forward { -1.0 } else { 1.0 } * bleed.width() * 0.16 * u;
-        let fade = if matches!(incoming, Some(CardKind::Gacha)) { 1.0 - u } else { 1.0 };
         match out {
-            CardKind::Gacha => paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, shell * fade, now),
-            _ => paint_cover_stage(ui, bleed, card_thumbs(Some(out)), vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, veil, shell * fade, now),
+            CardKind::Gacha => {
+                // the same drum state: the backdrop and the reel over it leave together
+                if let Some(t) = focused_candidate(gacha) {
+                    paint_cover_stage(ui, bleed, &t.thumbs, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, veil, shell, now);
+                }
+                paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, shell, now);
+            }
+            _ => paint_cover_stage(ui, bleed, card_thumbs(Some(out)), vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, veil, shell, now),
         }
     }
     // the incoming card: wiped through the feather — its line sweeps from the far
@@ -1055,7 +1078,15 @@ fn paint_stage(
             (edge, end)
         });
         match inn {
-            CardKind::Gacha => paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, shell, now),
+            CardKind::Gacha => {
+                // the backdrop behind the drum: the focused cover's own art, wiped in
+                // with the reel and moving with it — while a roll runs the reel walks
+                // the drum a slot at a time, and the stage walks with it
+                if let Some(t) = focused_candidate(gacha) {
+                    paint_cover_stage(ui, bleed, &t.thumbs, vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, veil, shell, now);
+                }
+                paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, shell, now);
+            }
             _ => paint_cover_stage(ui, bleed, card_thumbs(Some(inn)), vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, veil, shell, now),
         }
     }
@@ -1267,11 +1298,26 @@ fn focused_cover(rect: Rect, drift: Vec2, zoom: f32) -> Rect {
     Rect::from_center_size(c + (pos2(x, y) - c) * zoom + drift, Vec2::splat(focus))
 }
 
+/// The candidate the drum's focus holds — the slot the arrow points at. `reel.round()`
+/// wrapped onto the drum: the reel's own `last_slot` kick counts that same rounding,
+/// and `reel_distance` puts it nearest zero, the slot the drum draws last, on top.
+/// `None` when the drum has nothing drawn. The backdrop takes it, so while a roll
+/// runs it walks the drum a slot at a time with the reel.
+fn focused_candidate(gacha: &Gacha) -> Option<&Track> {
+    let count = gacha.candidates.len();
+    if count == 0 {
+        return None;
+    }
+    let at = (gacha.reel.round() as i32).rem_euclid(count as i32) as usize;
+    gacha.candidates.get(at)
+}
+
 /// The gacha's card at the stage (Mochy's `paint_gacha_field` and
-/// `paint_gacha_reel`): the drum of covers over the app's own background, the frosted
-/// band over the drum's lower half, and the accent pointer beside the focused cover —
-/// moved by the slide and wiped in through `edge` (the drum's pieces wear the ramp at
-/// their own centre; the field's light carries it per vertex).
+/// `paint_gacha_reel`): the drum of covers over the focused cover's own art (painted
+/// ahead of this by `paint_stage`, following the reel), the frosted band over the
+/// drum's lower half, and the accent pointer beside the focused cover — moved by the
+/// slide and wiped in through `edge` (the drum's pieces wear the ramp at their own
+/// centre; the field's light carries it per vertex).
 #[allow(clippy::too_many_arguments)]
 fn paint_gacha_stage(ui: &Ui, accent: Color32, gacha: &Gacha, rect: Rect, drift: Vec2, zoom: f32, edge: Option<(f32, f32)>, shell: f32, now: f64) {
     let c = rect.center();
@@ -1314,16 +1360,15 @@ fn paint_gacha_stage(ui: &Ui, accent: Color32, gacha: &Gacha, rect: Rect, drift:
         }
     }
 
-    // the lower frosted band over the reel, and the top and bottom shading (Mochy's
-    // blur band stands on a live backdrop; the field behind is the app's own now, so
-    // the frost is the backdrop deepening — the pieces under it keep their rim)
+    // the lower frosted band over the reel (Mochy's blur band stands on a live
+    // backdrop): the drum's lower slots hang over the backdrop's art now, and the
+    // band is their floor. The top and bottom ramps that shaded the app's own
+    // background are gone — over art they would bury it, and the stage's own scrim
+    // and foot melt, painted over both kinds of card, carry the words' contrast the
+    // way every other page's do
     let band_h = rect.height() * 0.48;
     let band = Rect::from_min_size(pos2(rect.left(), rect.bottom() - band_h), vec2(rect.width(), band_h));
     band_vgradient(ui.painter(), band, theme::with_alpha(Color32::BLACK, 0.0), theme::with_alpha(Color32::BLACK, 0.38 * shell * wipe(band.center().x)));
-    let top_h = rect.height() * 0.44;
-    band_vgradient(ui.painter(), Rect::from_min_size(rect.left_top(), vec2(rect.width(), top_h)), theme::with_alpha(Color32::BLACK, 0.84 * shell * wipe(rect.left_top().x)), theme::with_alpha(Color32::BLACK, 0.0));
-    let bot_y = rect.top() + rect.height() * 0.56;
-    band_vgradient(ui.painter(), Rect::from_min_max(pos2(rect.left(), bot_y), rect.right_bottom()), theme::with_alpha(Color32::BLACK, 0.0), theme::with_alpha(Color32::BLACK, shell * wipe(rect.center().x)));
 
     // the accent pointer beside the focused card, kicking on every slot tick and
     // popping when the win lands — the accent everything else takes (the like
@@ -1374,8 +1419,8 @@ fn paint_cover_op(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, op: f32) {
 }
 
 /// The light behind the drum (Mochy's `paint_gacha_field`, its coral field left to
-/// the reference: the card wears the app's own background here, and the light follows
-/// the theme's accent) — a breathing glow behind the focused cover that rushes with
+/// the reference: the light follows the theme's accent) — a breathing glow over the
+/// focused cover's art, the gacha's own character on the backdrop, that rushes with
 /// the reel and flares and rings when a roll lands.
 #[allow(clippy::too_many_arguments)]
 fn paint_field(ui: &Ui, accent: Color32, rect: Rect, map: impl Fn(Pos2) -> Pos2, wipe: impl Fn(f32) -> f32, shell: f32, speed: f32, burst: f32, t: f32) {
@@ -1524,8 +1569,8 @@ impl Words {
 
 /// The overlay for one card: the words at the foot (the greeting's title first, its
 /// label under it; the others' label over the title), the frosted pill, and — this
-/// fork's own — the rows of what's around the card on the right, each behind a pane
-/// of the fork's own liquid glass. The words fly `by` (the slide's flight and the
+/// fork's own — the rows of what's around the card on the right, each on its own
+/// translucent pane. The words fly `by` (the slide's flight and the
 /// scroll's drift); the rows carry their own `rows_by`/`rows_op`, so a slide melts
 /// them at their place while the words fly. The pill's hover comes from the response
 /// read with the clicks.
@@ -1563,7 +1608,7 @@ fn paint_overlay(
         paint_label_line(ui, words, x, y - title_h - 8.0 - reason_h, label_size, max_w, op);
     }
 
-    // --- the rows (the fork's own): the songs around this card, each on glass
+    // --- the rows (the fork's own): the songs around this card, each on its pane
     paint_rows(ui, rows, rows_by, rows_op);
 }
 
@@ -1610,7 +1655,7 @@ fn paint_pill(ui: &Ui, pill: &PillSpec, rect: Rect, resp: Option<&Response>, op:
     ui.painter().galley(pos2(x, r.center().y - wg.size().y / 2.0), wg, ink);
 }
 
-// ------------------------------------------------------------------ the rows and their glass
+// ------------------------------------------------------------------ the rows and their pane
 
 /// The rows for one card: their heading, their rects, and what each shows — laid out
 /// once, their rects' clicks read ahead of the paint.
@@ -1637,13 +1682,11 @@ fn rows_for(app: &App, kind: Option<&CardKind>, band: Rect) -> (String, Vec<(Rec
     (label, out)
 }
 
-/// The rows on their panes of the liquid glass: the stage painted behind the column
-/// this frame is what each pane's grab frosts — the callback runs ahead of the pane's
-/// own shapes, so the frost is of what the eye sees behind it. The pane's fade rides
-/// the opacity its child `Ui` carries: the provider takes it as its `presence`, and
-/// the film fallback fades with the painter. The clicks were read ahead of the paint
-/// (a row plays on the frame it's pressed); the hover comes off the same response by
-/// its id.
+/// The rows on their translucent panes: a plain fill, not the liquid glass — the
+/// glass's grab would blur the whole stage once per row, a heavy price for a column
+/// of small surfaces, and at rest a plain tint reads the same. The clicks were read
+/// ahead of the paint (a row plays on the frame it's pressed); the hover comes off
+/// the same response by its id.
 fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) {
     let (label, row_list) = rows;
     let Some((first, _)) = row_list.first() else { return };
@@ -1655,8 +1698,8 @@ fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) 
         theme::semibold(10.5),
         theme::with_alpha(Color32::WHITE, 0.55 * op),
     );
-    // the words on the glass take the player's own ink: the frost mixes toward the
-    // popover surface, which is near-white on the light pages, so the ink follows it
+    // the words on the pane take the player's own ink: the pane tints toward the
+    // page's own shade (white on dark, black on light), so the ink follows it
     let ink = if theme::light() { theme::text() } else { Color32::WHITE };
     for (i, (rect, row)) in row_list.iter().enumerate() {
         let rect = rect.translate(by);
@@ -1666,15 +1709,14 @@ fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) 
             .map(|r| theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15))
             .unwrap_or(0.0);
 
-        // the pane: the material's own card, over the shadow — one grab per pane, of
-        // the stage as this frame paints it. A pane that can't blur (no provider, the
-        // heavy-blur switch) stands on the frosted film the material falls back to.
+        // the pane: a plain translucent fill over the shadow — the glass's grab would
+        // blur the whole stage once per row, and at rest a fill reads the same.
+        // 0.12 lifts the white ink off bright cover art while staying quiet; the
+        // hover's 0.08 rides it just under the rim's 0.2.
         widgets::soft_shadow(ui, rect, 14.0, 10.0, 0.28 * op);
-        let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        pane.set_opacity(op);
-        super::glass::paint(&pane, rect, &super::glass::Material::card(super::glass::ambient(pane.ctx())));
+        ui.painter().rect_filled(rect, 14.0, theme::with_alpha(theme::glass(0.12), op));
         // the rim and the hover: one hairline the pill's own, the hover raising it —
-        // both at the card's own rounding, so the rim hugs the glass's corners
+        // both at the card's own rounding, so the rim hugs the fill's corners
         ui.painter().rect_stroke(rect, 14.0, egui::Stroke::new(1.0, theme::with_alpha(theme::glass(0.2), op)), egui::StrokeKind::Inside);
         if h > 0.0 {
             ui.painter().rect_filled(rect, 14.0, theme::with_alpha(theme::glass(0.08 * h), op));
@@ -2089,5 +2131,29 @@ mod tests {
         assert!((reel_distance(4, 0.0, 5) - 1.0).abs() < 1e-4);
         assert!((reel_distance(0, 4.0, 5) + 1.0).abs() < 1e-4);
         assert!((reel_distance(2, 2.4, 5) - 0.4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_focused_candidate_is_the_slot_the_drum_holds_on_top() {
+        let pool: Vec<Track> = (0..6).map(|i| track(&format!("s{i}"))).collect();
+        let mut gacha = Gacha::default();
+        gacha.ensure_candidates(&pool);
+        let count = gacha.candidates.len();
+        // mid-roll and at rest: the focused slot sits nearest the reel by
+        // `reel_distance` — the one the drum draws on top and the pointer names
+        for reel in [0.0_f32, 1.4, 2.5, 7.7, 12.0] {
+            gacha.reel = reel;
+            let focused = focused_candidate(&gacha).expect("a focused candidate");
+            let at = gacha.candidates.iter().position(|t| t.id == focused.id).expect("from the drum's own draw");
+            for (i, _) in gacha.candidates.iter().enumerate() {
+                assert!(
+                    reel_distance(at, reel, count).abs() <= reel_distance(i, reel, count).abs(),
+                    "the focused slot must sit nearest the reel"
+                );
+            }
+        }
+        // an empty drum has no focus: the app's own background stands in behind it
+        gacha.candidates.clear();
+        assert!(focused_candidate(&gacha).is_none());
     }
 }

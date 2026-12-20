@@ -70,7 +70,7 @@ use egui::{Color32, Ui};
 use souvlaki::MediaControlEvent;
 
 use crate::audio::{AudioEvent, AudioHandle};
-use crate::backend::{ArtistPage, Backend, Explore, Library, Req, Resp, SearchResults};
+use crate::backend::{ArtistPage, Backend, Discovery, Explore, Library, Req, Resp, SearchResults};
 use crate::link::Link;
 use crate::lyrics::LyricsSet;
 use crate::media::Media;
@@ -587,6 +587,9 @@ pub struct App {
     back: Vec<Page>,
     forward: Vec<Page>,
     page_changed: f64,
+    /// The page whose scroll was last opened at its top, so the reset rides only the
+    /// frame a page changes — set every frame, it would pin the scroll in place.
+    page_at_top: Option<Page>,
     loading: bool,
     /// The current page's request failed with nothing cached: show a retry, not a skeleton.
     load_failed: bool,
@@ -633,8 +636,9 @@ pub struct App {
     hero: hero::Hero,
     /// The songs a gacha rolls from, rebuilt with the local rows.
     gacha_pool: Vec<Track>,
-    /// The hero's discoveries: what each grew from and what it found.
-    discover: Vec<(Track, Track)>,
+    /// The hero's discoveries: what each grew from, what it found and the rest of
+    /// its seed's radio — the card's own rows.
+    discover: Vec<Discovery>,
     /// "All time hits", the charts page's most played, as cards.
     all_time_hits: Vec<Card>,
     /// "From the community": playlists off the artists you play, not YouTube's own.
@@ -1023,8 +1027,6 @@ pub struct App {
     forgetting: Option<(String, f64)>,
     /// Smooth scrolling: wheel distance still to be scrolled, or a touchpad coast.
     wheel: wheel::Glide,
-    /// Where the page is scrolled to: the top row shades itself once art moves under it.
-    page_scrolled: f32,
 
     // now playing
     np_open: bool,
@@ -1058,9 +1060,13 @@ pub struct App {
     /// Settings › Appearance: the light lyrics renderer (Sonora's) — whole words, a
     /// clipped sweep, one eased scroll, no per-letter work. Barebones sets it.
     lyric_light: bool,
-    /// The active preset's lyrics with the effects off (see `lyric_fx`): kept here so
-    /// its address is stable — the karaoke view caches its layout by it.
-    plain_style: Option<(String, crate::preset::LyricStyle)>,
+    /// Settings › Appearance: which look the synced lyrics wear
+    /// (`preset::lyric_looks`), as the id the setting stores. Only the lyrics take it
+    /// on — the rest of the app keeps the theme it has.
+    lyric_look: String,
+    /// The look's lyrics with the effects off (see `lyric_fx`): kept here so its
+    /// address is stable — the karaoke view caches its layout by it.
+    plain_style: Option<(&'static str, crate::preset::LyricStyle)>,
     /// The keyboard shortcuts, and one being picked in Settings (see `keybinds`).
     keybinds: keybinds::State,
     queue_open: bool,
@@ -1427,6 +1433,7 @@ impl App {
             back: Vec::new(),
             forward: Vec::new(),
             page_changed: 0.0,
+            page_at_top: None,
             loading: false,
             load_failed: false,
             loads: 1,
@@ -1702,7 +1709,6 @@ impl App {
             forget_held: false,
             forgetting: None,
             wheel: wheel::Glide::default(),
-            page_scrolled: 0.0,
             np_open: false,
             np_tab: if get("np_art").is_some_and(|v| v == "1") { NpTab::Art } else { NpTab::Lyrics },
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
@@ -1716,6 +1722,10 @@ impl App {
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
             lyric_fx: get("lyric_fx").is_none_or(|v| v == "1"),
             lyric_light: get("lyric_light").is_some_and(|v| v == "1"),
+            // Older versions saved only whether the Light engine was on; without an
+            // explicit look, existing installs start with ytm-rs too.
+            lyric_look: get("lyric_look")
+                .unwrap_or_else(|| crate::preset::LYRIC_LOOK_DEFAULT.to_owned()),
             plain_style: None,
             row_drag: None,
             keybinds: keybinds::State::load(&get),
@@ -3377,6 +3387,7 @@ impl eframe::App for App {
         storage.set_string("cover_fx", b(self.cover_fx));
         storage.set_string("lyric_fx", b(self.lyric_fx));
         storage.set_string("lyric_light", b(self.lyric_light));
+        storage.set_string("lyric_look", self.lyric_look.clone());
         self.keybinds.bindings.save(storage);
         // Background test runs leave the user's real "last song" alone unless asked, and
         // where long tracks were left.
