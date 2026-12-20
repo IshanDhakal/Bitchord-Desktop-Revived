@@ -111,14 +111,12 @@ mod tests {
     fn file_leases_available() -> bool {
         let path = std::env::temp_dir().join(format!(".appimage-lease-probe-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let Ok(file) = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .open(&path)
-        else {
-            return false;
-        };
+            .expect("create lease probe");
         let fd = file.as_raw_fd();
         // SAFETY: fd is live and F_SETLEASE takes an integer argument.
         let ok = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) == 0 };
@@ -128,11 +126,7 @@ mod tests {
 
     #[test]
     fn only_abandoned_regular_parts_are_removed() {
-        if !file_leases_available() {
-            // File leases (F_SETLEASE) are unavailable on this filesystem
-            // (e.g. 9p in the dev sandbox); the cleanup path is a no-op there.
-            return;
-        }
+        let leases = file_leases_available();
         let dir = tempfile::tempdir().unwrap();
         let active = tempfile::Builder::new()
             .prefix(".appimage-part-")
@@ -145,10 +139,16 @@ mod tests {
         fs::write(&unrelated, b"keep").unwrap();
         symlink(&unrelated, &link).unwrap();
         clean_abandoned_parts(dir.path());
-        assert!(!abandoned.exists());
+        // Preservation assertions run regardless of lease availability.
         assert!(active.path().exists());
         assert!(link.is_symlink());
         assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+        // Only the abandoned-file expectation depends on lease availability.
+        if leases {
+            assert!(!abandoned.exists());
+        } else {
+            assert!(abandoned.exists());
+        }
     }
 
     struct Fixture {

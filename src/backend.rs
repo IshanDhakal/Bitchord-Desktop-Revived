@@ -1170,6 +1170,11 @@ pub struct Backend {
     /// overwrite a later commit (an Atmos answer losing to a lossless choice that
     /// already replaced it).
     published: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// An upgrade the engine has acknowledged but the backend has not yet published:
+    /// (generation, commit order, whether it is a Lossless choice). Used to spot
+    /// an Atmos handoff that is in flight while the listener changes the quality
+    /// choice, so the Lossless shortcut does not confirm against stale metadata.
+    pending_commit: Arc<std::sync::Mutex<Option<(u64, u64, bool)>>>,
     /// Music providers, ported from Mochy-Music: Monochrome's FLAC and JioSaavn's AAC.
     monochrome: Arc<providers::Monochrome>,
     jiosaavn: Arc<providers::JioSaavn>,
@@ -1252,7 +1257,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -3888,7 +3893,16 @@ impl Backend {
             SongChoice::Once => tr!("player-format-playing"),
             SongChoice::Always => tr!("player-format-saved"),
         };
-        if want_lossless && self.playing_lossless(&track.id) {
+        // An Atmos handoff that the engine has acknowledged but the backend has
+        // not yet published still leaves the previous FLAC stream in `current`.
+        // Confirming Lossless against that stale metadata would let the pending
+        // Atmos commit land after the choice. Fall through to the normal path so
+        // the choice is reconciled (and, if a Lossless copy exists, sent as a new
+        // commit that replaces it). Preserve the shortcut when no such handoff
+        // exists.
+        let pending_atmos = self.pending_commit.lock().unwrap()
+            .is_some_and(|(g, _, lossless)| g == generation && !lossless);
+        if want_lossless && self.playing_lossless(&track.id) && !pending_atmos {
             self.song_notice(generation, revision, done);
             return;
         }
@@ -4255,6 +4269,9 @@ impl Backend {
             log::info!("{video_id}: the audio engine didn't take the upgrade, or couldn't open its output; keeping the playing copy");
             return false;
         };
+        // Record that an engine commit is in flight but not yet published, so a
+        // concurrent quality choice can see it instead of stale `current` metadata.
+        *self.pending_commit.lock().unwrap() = Some((generation, order, mode == UpgradeMode::Lossless));
 
         let mut current = self.current.lock().unwrap();
         let reverted = self.reverted.lock().unwrap();
@@ -4262,13 +4279,24 @@ impl Backend {
         let mut published = self.published.lock().unwrap();
         if !publish_upgrade(*published, generation, order, &shared, active, mode)
             || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
+            || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
             || reverted.contains(video_id)
         {
             log::debug!("hi-res upgrade for {video_id} dropped after the engine took it: a better copy or another song won");
+            // Clear the pending-commit marker: this commit is not being published.
+            let mut pending = self.pending_commit.lock().unwrap();
+            if pending.is_some_and(|(g, o, _)| g == generation && o == order) {
+                *pending = None;
+            }
             return false;
         }
         *published = Some((generation, order));
         *current = Some((video_id.to_owned(), shared.clone()));
+        // Published: no longer pending.
+        let mut pending = self.pending_commit.lock().unwrap();
+        if pending.is_some_and(|(g, o, _)| g == generation && o == order) {
+            *pending = None;
+        }
         // Committed and published: the indicator's end may now say an upgrade happened.
         progress.succeed();
         if let Some(info) = published_info {
