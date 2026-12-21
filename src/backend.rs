@@ -1091,6 +1091,39 @@ impl SongQuality {
     }
 }
 
+/// Upgrade attempts that have reached the engine and not yet been published, so a
+/// Lossless choice can see a conflicting handoff from the moment the command is
+/// sent rather than only after the acknowledgement is recorded. Keyed by an attempt
+/// id so overlapping upgrades only clear their own marker.
+#[derive(Default)]
+struct PendingCommits {
+    next: u64,
+    active: std::collections::HashMap<u64, (u64, bool)>,
+}
+
+impl PendingCommits {
+    fn begin(&mut self, generation: u64, conflicts: bool) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.active.insert(id, (generation, conflicts));
+        id
+    }
+
+    fn end(&mut self, id: u64) -> bool {
+        self.active.remove(&id).is_some()
+    }
+
+    fn conflicts(&self, generation: u64) -> bool {
+        self.active.values().any(|&(gen, conflict)| gen == generation && conflict)
+    }
+}
+
+/// Whether a stream's metadata describes a stereo lossless copy, the copy the
+/// Lossless choice can confirm without another lookup.
+fn lossless_stereo(info: Option<&hires::Info>) -> bool {
+    info.is_some_and(|i| !i.atmos && i.lossless() && i.channels.is_none_or(|c| c == 2))
+}
+
 /// How long the prepared upgrade waits for the audio engine to say it committed.
 /// Past it the command is left to see a dropped acknowledgement and stand down.
 const UPGRADE_ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1172,11 +1205,12 @@ pub struct Backend {
     /// overwrite a later commit (an Atmos answer losing to a lossless choice that
     /// already replaced it).
     published: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
-    /// An upgrade the engine has acknowledged but the backend has not yet published:
-    /// (generation, commit order, whether it is a Lossless choice). Used to spot
-    /// an Atmos handoff that is in flight while the listener changes the quality
-    /// choice, so the Lossless shortcut does not confirm against stale metadata.
-    pending_commit: Arc<std::sync::Mutex<Option<(u64, u64, bool)>>>,
+    /// Upgrades that may still take over the playing stream: (generation, conflicts
+    /// with a stereo Lossless shortcut). A marker is placed before the engine command
+    /// is sent and cleared only once the engine rejects it or the commit publishes.
+    pending_commit: Arc<std::sync::Mutex<PendingCommits>>,
+    /// Wakes a Lossless choice waiting for a conflicting pending upgrade to settle.
+    pending_changed: Arc<tokio::sync::Notify>,
     /// Music providers, ported from Mochy-Music: Monochrome's FLAC and JioSaavn's AAC.
     monochrome: Arc<providers::Monochrome>,
     jiosaavn: Arc<providers::JioSaavn>,
@@ -1259,7 +1293,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -3897,9 +3931,33 @@ impl Backend {
     }
 
     fn playing_lossless(&self, id: &str) -> bool {
-        self.current.lock().unwrap().as_ref().is_some_and(|(current, stream)| {
-            current == id && stream.info.as_ref().is_some_and(|i| !i.atmos && i.lossless() && i.channels.is_none_or(|c| c == 2))
-        })
+        self.current.lock().unwrap().as_ref().is_some_and(|(current, stream)| current == id && lossless_stereo(stream.info.as_ref()))
+    }
+
+    fn begin_pending_commit(&self, generation: u64, conflicts: bool) -> u64 {
+        self.pending_commit.lock().unwrap().begin(generation, conflicts)
+    }
+
+    fn end_pending_commit(&self, id: u64) {
+        if self.pending_commit.lock().unwrap().end(id) {
+            self.pending_changed.notify_waiters();
+        }
+    }
+
+    fn has_pending_conflict(&self, generation: u64) -> bool {
+        self.pending_commit.lock().unwrap().conflicts(generation)
+    }
+
+    async fn wait_for_pending_conflicts(&self, generation: u64) {
+        loop {
+            let notified = self.pending_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.has_pending_conflict(generation) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn choose_song_quality(&self, generation: u64, track: &Track, listed: &str, choice: SongChoice) {
@@ -3917,16 +3975,14 @@ impl Backend {
             SongChoice::Once => tr!("player-format-playing"),
             SongChoice::Always => tr!("player-format-saved"),
         };
-        // An Atmos handoff that the engine has acknowledged but the backend has
-        // not yet published still leaves the previous FLAC stream in `current`.
-        // Confirming Lossless against that stale metadata would let the pending
-        // Atmos commit land after the choice. Fall through to the normal path so
-        // the choice is reconciled (and, if a Lossless copy exists, sent as a new
-        // commit that replaces it). Preserve the shortcut when no such handoff
-        // exists.
-        let pending_atmos = self.pending_commit.lock().unwrap()
-            .is_some_and(|(g, _, lossless)| g == generation && !lossless);
-        if want_lossless && self.playing_lossless(&track.id) && !pending_atmos {
+        // A conflicting handoff (an Atmos upgrade, or any upgrade whose copy isn't
+        // stereo lossless) may still be in flight or accepted but not yet published,
+        // leaving the previous FLAC stream in `current`. Confirming Lossless against
+        // that stale metadata would let the handoff take over after the choice. Fall
+        // through so the lookup waits for it to settle and restores Lossless against
+        // the copy actually playing. Preserve the shortcut when no such handoff exists.
+        let pending_conflict = self.has_pending_conflict(generation);
+        if want_lossless && self.playing_lossless(&track.id) && !pending_conflict {
             self.song_notice(generation, revision, done);
             return;
         }
@@ -3942,6 +3998,22 @@ impl Backend {
         }
         let (this, track) = (self.clone(), track.clone());
         self.rt.spawn(async move {
+            if want_lossless {
+                // Wait for a conflicting handoff to publish or be rejected first:
+                // otherwise the lookup can compare candidates with the stale FLAC
+                // and finish just before the accepted Atmos commit lands.
+                this.wait_for_pending_conflicts(generation).await;
+                if this.audio.status.wanted_gen.load(Ordering::Acquire) != generation
+                    || this.audio.status.quality_revision.load(Ordering::Acquire) != revision
+                    || this.reverted.lock().unwrap().contains(&track.id)
+                {
+                    return;
+                }
+                if this.playing_lossless(&track.id) {
+                    this.song_notice(generation, revision, done);
+                    return;
+                }
+            }
             this.try_upgrade_hires(&track.id, generation, &track, UpgradeRequest::Song(revision)).await;
             if want_lossless && !this.reverted.lock().unwrap().contains(&track.id) {
                 let switched = this.playing_lossless(&track.id);
@@ -4281,7 +4353,10 @@ impl Backend {
         }
         // The engine is the one that can still reject (a seek landed, a gapless
         // track is queued, a better copy got there first); publish only once it
-        // says it committed.
+        // says it committed. Reserve the pending marker before sending the command
+        // so a quality choice can see the handoff even before the acknowledgement
+        // is recorded, and keep it until the engine rejects or the commit publishes.
+        let pending = self.begin_pending_commit(generation, !lossless_stereo(shared.info.as_ref()));
         let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
         self.audio.send(AudioCmd::Upgrade { generation, decoder, shared: shared.clone(), at: actual_pos, seekable, seek, accepted: Some(accepted_tx), revision, mode });
         let accepted = match tokio::time::timeout(UPGRADE_ACCEPT_WAIT, &mut accepted_rx).await {
@@ -4291,41 +4366,32 @@ impl Backend {
             Err(_) => finish_upgrade_wait(&mut accepted_rx),
         };
         let Some(order) = accepted else {
+            self.end_pending_commit(pending);
             shared.cancel();
             log::info!("{video_id}: the audio engine didn't take the upgrade, or couldn't open its output; keeping the playing copy");
             return false;
         };
-        // Record that an engine commit is in flight but not yet published, so a
-        // concurrent quality choice can see it instead of stale `current` metadata.
-        *self.pending_commit.lock().unwrap() = Some((generation, order, mode == UpgradeMode::Lossless));
 
         let mut current = self.current.lock().unwrap();
         let reverted = self.reverted.lock().unwrap();
-        let active = current.as_ref().filter(|(id, _)| id == video_id).map(|(_, s)| s.as_ref());
         let mut published = self.published.lock().unwrap();
-        // A quality choice made after the engine took the handoff can't undo it:
-        // the committed stream is what's playing. Publish it so `current` and
-        // the choice's follow-up see the copy that actually took over; commit
-        // order and `preferred_over` still drop it under a newer commit.
-        if !publish_upgrade(*published, generation, order, &shared, active, mode)
+        // The engine accepted this commit in its own order, so publish it even if
+        // `current` still describes an older stream or a quality choice arrived
+        // after acceptance; re-ranking against stale metadata could reject a newer
+        // commit, leave its order unrecorded, and let an older one overwrite it.
+        if !publish_upgrade(*published, generation, order)
             || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
             || reverted.contains(video_id)
         {
             log::debug!("hi-res upgrade for {video_id} dropped after the engine took it: a better copy or another song won");
-            // Clear the pending-commit marker: this commit is not being published.
-            let mut pending = self.pending_commit.lock().unwrap();
-            if pending.is_some_and(|(g, o, _)| g == generation && o == order) {
-                *pending = None;
-            }
+            self.end_pending_commit(pending);
             return false;
         }
         *published = Some((generation, order));
         *current = Some((video_id.to_owned(), shared.clone()));
-        // Published: no longer pending.
-        let mut pending = self.pending_commit.lock().unwrap();
-        if pending.is_some_and(|(g, o, _)| g == generation && o == order) {
-            *pending = None;
-        }
+        // Published: no longer pending. Update `current` first so a waiting choice
+        // sees the copy that actually took over.
+        self.end_pending_commit(pending);
         // Committed and published: the indicator's end may now say an upgrade happened.
         progress.succeed();
         if let Some(info) = published_info {
@@ -4687,16 +4753,11 @@ fn begin_upgrade(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Res
 }
 
 /// Whether a committed upgrade may be published: it was taken after the last one
-/// published for the song (the engine's commit order, not the order the
-/// acknowledgements arrive in — a slower Atmos answer must not overwrite a lossless
-/// commit that already replaced it), and the active stream is still no better (a
-/// concurrent upgrade may have installed a finer copy while this one waited for its
-/// acknowledgement).
-fn publish_upgrade(last: Option<(u64, u64)>, generation: u64, order: u64, new: &Shared, active: Option<&Shared>, mode: UpgradeMode) -> bool {
-    if last.is_some_and(|(last_gen, was)| last_gen == generation && was >= order) {
-        return false;
-    }
-    active.is_some_and(|active| new.preferred_over(active, mode))
+/// published for the song. The engine's commit order is the ordering authority;
+/// the backend's `current` can be older than what the engine accepted, so it must
+/// not re-rank the accepted stream against it.
+fn publish_upgrade(last: Option<(u64, u64)>, generation: u64, order: u64) -> bool {
+    !last.is_some_and(|(last_gen, was)| last_gen == generation && was >= order)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5381,8 +5442,8 @@ mod upgrade_tests {
         assert!(!dolby.preferred_over(&flac, UpgradeMode::Lossless));
         assert!(dolby.preferred_over(&flac, UpgradeMode::Better));
         assert!(!flac.preferred_over(&flac, UpgradeMode::Lossless));
-        assert!(!publish_upgrade(Some((1, 2)), 1, 1, &flac, Some(&dolby), UpgradeMode::Lossless));
-        assert!(publish_upgrade(None, 1, 1, &flac, Some(&dolby), UpgradeMode::Lossless));
+        assert!(!publish_upgrade(Some((1, 2)), 1, 1));
+        assert!(publish_upgrade(None, 1, 1));
         assert!(!dolby.preferred_over(&flac, UpgradeMode::DolbyFallback));
         assert!(dolby.preferred_over(&aac, UpgradeMode::DolbyFallback));
         assert!(!aac.preferred_over(&dolby, UpgradeMode::DolbyFallback));
@@ -5523,32 +5584,44 @@ mod upgrade_tests {
     }
 
     #[test]
-    fn a_committed_upgrade_publishes_only_if_it_is_still_the_best() {
-        let active = playing("AAC", Some(192), 0, 0);
-        let better = playing("FLAC", None, 0, 0);
-        let worse = playing("MP3", Some(128), 0, 0);
-        assert!(publish_upgrade(None, 1, 1, &better, Some(&active), UpgradeMode::Better));
-        // An order older than the last published one is refused, whatever it carries.
-        assert!(!publish_upgrade(Some((1, 2)), 1, 1, &better, Some(&active), UpgradeMode::Better));
-        assert!(!publish_upgrade(None, 1, 1, &worse, Some(&active), UpgradeMode::Better));
-        assert!(!publish_upgrade(None, 1, 1, &better, None, UpgradeMode::Better));
-        // A same-rung copy is not published over the one already playing.
-        assert!(!publish_upgrade(None, 1, 1, &playing("FLAC", None, 0, 0), Some(&better), UpgradeMode::Better));
+    fn a_committed_upgrade_publishes_by_engine_order() {
+        // The engine already accepted the stream as better than what was playing;
+        // publication only refuses commits older than the last published one.
+        assert!(publish_upgrade(None, 1, 1));
+        assert!(publish_upgrade(Some((1, 0)), 1, 1));
+        // An order at or older than the last published one is refused.
+        assert!(!publish_upgrade(Some((1, 2)), 1, 1));
+        assert!(!publish_upgrade(Some((1, 1)), 1, 1));
+        // A new generation starts its own ordering.
+        assert!(publish_upgrade(Some((1, 2)), 2, 1));
     }
 
     #[test]
     fn an_older_commit_cannot_publish_over_a_newer_one() {
-        let mut joc = info("E-AC-3", Some(768));
-        joc.atmos = true;
-        let dolby = Shared::new(0, 0, None, stream::Format::Aac, Some(joc), false);
-        let flac = playing("FLAC", None, 0, 0);
         // An earlier Atmos commit (order 1) after a later lossless publication (order 2):
-        assert!(!publish_upgrade(Some((7, 2)), 7, 1, &dolby, Some(&flac), UpgradeMode::Better));
+        assert!(!publish_upgrade(Some((7, 2)), 7, 1));
         // A newer lossless selection (order 2) may replace a published Atmos (order 1):
-        assert!(publish_upgrade(Some((7, 1)), 7, 2, &flac, Some(&dolby), UpgradeMode::Lossless));
+        assert!(publish_upgrade(Some((7, 1)), 7, 2));
         // A new song's first commit is not held back by the previous song's order:
-        assert!(publish_upgrade(Some((7, 5)), 8, 1, &flac, Some(&dolby), UpgradeMode::Lossless));
-        assert!(publish_upgrade(None, 7, 1, &flac, Some(&dolby), UpgradeMode::Lossless));
+        assert!(publish_upgrade(Some((7, 5)), 8, 1));
+        assert!(publish_upgrade(None, 7, 1));
+    }
+
+    #[test]
+    fn pending_upgrade_markers_only_clear_their_own_attempt() {
+        let mut pending = PendingCommits::default();
+        let atmos = pending.begin(7, true);
+        let flac = pending.begin(7, false);
+        assert!(pending.conflicts(7));
+        assert!(!pending.conflicts(8));
+        // Clearing the Atmos marker leaves the unrelated lossless attempt alone,
+        // and clearing an attempt twice cannot remove anything else.
+        assert!(pending.end(atmos));
+        assert!(!pending.conflicts(7));
+        assert!(!pending.end(atmos));
+        assert!(pending.end(flac));
+        assert!(!pending.end(flac));
+        assert!(!pending.conflicts(7));
     }
 
     #[test]
