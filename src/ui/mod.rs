@@ -2765,7 +2765,7 @@ impl eframe::App for App {
         // The Discord sign-in window landed: file the account, bring the gateway up.
         if let Some(r) = self.take_discord_link_result() {
             match r {
-                Ok((token, user)) => {
+                integrations::LinkOutcome::Connected(token, user) => {
                     self.discord_link_token = Some(token);
                     if user.is_some() {
                         self.discord_link_user = user;
@@ -2776,7 +2776,9 @@ impl eframe::App for App {
                         None => "Discord connected".to_owned(),
                     });
                 }
-                Err(e) => self.toast(format!("Connecting Discord failed: {e}")),
+                // The window was closed before a token: nothing to link.
+                integrations::LinkOutcome::Cancelled => {}
+                integrations::LinkOutcome::Failed(e) => self.toast(format!("Connecting Discord failed: {e}")),
             }
         }
         if self.page_changed < 0.0 {

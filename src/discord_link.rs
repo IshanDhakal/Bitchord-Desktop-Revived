@@ -149,6 +149,13 @@ fn heartbeat_frame(seq: u64) -> Value {
     json!({ "op": OP_HEARTBEAT, "d": if seq > 0 { Value::from(seq) } else { Value::Null } })
 }
 
+/// A dispatch that means the session is live: READY opens one, RESUMED brings the
+/// old one back after a reconnect. Missing RESUMED froze the card — every
+/// presence after the socket came back was stored but never sent.
+fn live_event(payload: &Value) -> bool {
+    matches!(payload.get("t").and_then(|t| t.as_str()), Some("READY") | Some("RESUMED"))
+}
+
 // ---- The gateway ---------------------------------------------------------------
 
 enum Command {
@@ -258,11 +265,15 @@ impl Gateway {
                 Ok(Ok(pair)) => pair.0,
                 Ok(Err(e)) => {
                     log::debug!("discord gateway: {e}");
+                    // A dial that fails against a saved resume URL must not pin the
+                    // loop to it forever: drop it so the next attempt uses the default gateway.
+                    shared.lock().await.resume_url = None;
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                     backoff = (backoff * 2).min(MAX_RECONNECT_MS);
                     continue;
                 }
                 Err(_) => {
+                    shared.lock().await.resume_url = None;
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                     backoff = (backoff * 2).min(MAX_RECONNECT_MS);
                     continue;
@@ -282,6 +293,7 @@ impl Gateway {
             let mut awaiting_ack = false;
             let mut heartbeat_interval: u64 = 0;
             let mut opened = false;
+            let mut hello_received = false;
             let mut ended = Ended::Backoff;
             // Discord asks for the first heartbeat after a random fraction of the interval.
             let mut next_beat = tokio::time::Instant::now() + Duration::from_millis(1_000);
@@ -326,13 +338,25 @@ impl Gateway {
                                 let op = payload.get("op").and_then(|o| o.as_u64()).unwrap_or(u64::MAX) as u8;
                                 match op {
                                     OP_DISPATCH => {
-                                        if payload.get("t").and_then(|t| t.as_str()) == Some("READY") {
-                                            let d = payload.get("d").cloned().unwrap_or(Value::Null);
-                                            let mut guard = shared.lock().await;
-                                            guard.session_id = d.get("session_id").and_then(|s| s.as_str()).map(|s| s.to_string());
-                                            guard.resume_url = d.get("resume_gateway_url").and_then(|r| r.as_str()).map(|r| format!("{r}/?v=9&encoding=json"));
-                                            guard.ready = true;
-                                            drop(guard);
+                                        if live_event(&payload) {
+                                            // Drain presence updates queued while the socket was down so a
+                                            // redacted card (Hide details) replaces a stale detailed one before
+                                            // the cached payload is replayed onto the resumed session.
+                                            while let Ok(cmd) = commands.try_recv() {
+                                                let presence = match cmd {
+                                                    Command::SetPresence(p) => p,
+                                                    Command::ClearActivity => json!({ "activities": [], "afk": true, "since": 0, "status": "online" }),
+                                                };
+                                                shared.lock().await.last_presence = Some(presence);
+                                            }
+                                            if payload.get("t").and_then(|t| t.as_str()) == Some("READY") {
+                                                let d = payload.get("d").cloned().unwrap_or(Value::Null);
+                                                let mut guard = shared.lock().await;
+                                                guard.session_id = d.get("session_id").and_then(|s| s.as_str()).map(|s| s.to_string());
+                                                guard.resume_url = d.get("resume_gateway_url").and_then(|r| r.as_str()).map(|r| format!("{r}/?v=9&encoding=json"));
+                                                drop(guard);
+                                            }
+                                            shared.lock().await.ready = true;
                                             opened = true;
                                             awaiting_ack = false;
                                             report(("ready", None));
@@ -347,6 +371,7 @@ impl Gateway {
                                         }
                                     }
                                     OP_HELLO => {
+                                        hello_received = true;
                                         heartbeat_interval = payload.pointer("/d/heartbeat_interval").and_then(|i| i.as_u64()).unwrap_or(41_250);
                                         let (seq, session) = {
                                             let guard = shared.lock().await;
@@ -358,7 +383,9 @@ impl Gateway {
                                             json!({ "op": OP_IDENTIFY, "d": identify_payload(&token) })
                                         };
                                         let _ = tx.send(Message::text(out.to_string()));
-                                        next_beat = tokio::time::Instant::now() + Duration::from_millis(heartbeat_interval * (rand_u64(1000, 2000) / 1000).max(1));
+                                        // The first heartbeat is due after a random part of the interval,
+                                        // not always the whole of it.
+                                        next_beat = tokio::time::Instant::now() + Duration::from_millis(rand_u64(0, heartbeat_interval.max(1)));
                                     }
                                     OP_HEARTBEAT => {
                                         let seq = shared.lock().await.sequence;
@@ -382,15 +409,19 @@ impl Gateway {
                         }
                     }
                     _ = tokio::time::sleep_until(next_beat) => {
-                        // The watchdog: a heartbeat unanswered for a whole interval means the socket is gone.
-                        if opened {
-                            if awaiting_ack {
+                        // Heartbeats start as soon as HELLO lands, even before READY/RESUMED,
+                        // so the first beat isn't delayed by a full interval. Only a live
+                        // (opened) session is dropped when its heartbeat goes unanswered.
+                        if hello_received {
+                            if opened && awaiting_ack {
                                 ended = Ended::Backoff;
                                 break;
                             }
-                            awaiting_ack = true;
                             let seq = shared.lock().await.sequence;
                             let _ = tx.send(Message::text(heartbeat_frame(seq).to_string()));
+                            if opened {
+                                awaiting_ack = true;
+                            }
                         }
                         next_beat = tokio::time::Instant::now() + Duration::from_millis(if heartbeat_interval > 0 { heartbeat_interval } else { 41_250 });
                     }
@@ -635,12 +666,17 @@ impl Service {
             .http
             .get(format!("{API}/users/@me"))
             .header("Authorization", token)
+            .timeout(Duration::from_secs(10))
             .send()
             .await?;
         if response.status().as_u16() == 401 {
             anyhow::bail!("Discord refused the token");
         }
-        let me: Value = response.json().await?;
+        let me: Value = match tokio::time::timeout(Duration::from_secs(10), response.json::<Value>()).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => anyhow::bail!("Discord user info timed out"),
+        };
         let id = me
             .get("id")
             .and_then(|v| v.as_str())
@@ -741,5 +777,13 @@ mod tests {
     fn heartbeat_reports_the_sequence() {
         assert_eq!(heartbeat_frame(0)["d"], Value::Null);
         assert_eq!(heartbeat_frame(42)["d"], 42);
+    }
+
+    #[test]
+    fn a_resumed_session_is_live_like_a_ready_one() {
+        assert!(live_event(&json!({ "t": "READY" })));
+        assert!(live_event(&json!({ "t": "RESUMED" })));
+        assert!(!live_event(&json!({ "t": "MESSAGE_CREATE" })));
+        assert!(!live_event(&json!({ "op": 10 })));
     }
 }

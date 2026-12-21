@@ -19,8 +19,17 @@ const TRAY_REREGISTER: Duration = Duration::from_secs(15);
 /// How many frames a show is re-asserted over, for shells that drop the first one.
 const SHOW_ASSERTS: u8 = 8;
 
-/// The Discord sign-in window's outcome, handed over from its thread.
-static LINK_RESULT: std::sync::Mutex<Option<Result<(String, Option<crate::discord_link::User>), String>>> = std::sync::Mutex::new(None);
+/// The Discord sign-in window's outcome, handed over from its thread: the token
+/// (and the account, when it answered), a window closed with no token, or why
+/// it failed. A closed window is its own outcome — left as "nothing", the
+/// Connect control stayed a spinner forever and no later attempt ran.
+pub(super) enum LinkOutcome {
+    Connected(String, Option<crate::discord_link::User>),
+    Cancelled,
+    Failed(String),
+}
+
+static LINK_RESULT: std::sync::Mutex<Option<LinkOutcome>> = std::sync::Mutex::new(None);
 
 fn new_update_notice(
     state: crate::update::State,
@@ -292,21 +301,20 @@ impl App {
         let done = move |outcome| {
             let b = backend.clone();
             backend.spawn(async move {
-                match outcome {
+                let result = match outcome {
                     crate::login::Outcome::Token(token) => {
                         if let Err(e) = crate::vault::set("discord token", b.data_dir(), token.as_bytes()) {
                             log::warn!("saving the Discord sign-in: {e}");
                         }
                         let service = crate::discord_link::Service::new(&b);
                         let user = service.user_info(&token).await.ok();
-                        *LINK_RESULT.lock().unwrap() = Some(Ok((token, user)));
+                        LinkOutcome::Connected(token, user)
                     }
-                    crate::login::Outcome::Cancelled => {}
-                    crate::login::Outcome::Failed(e) => {
-                        *LINK_RESULT.lock().unwrap() = Some(Err(e));
-                    }
-                    crate::login::Outcome::Cookie(_) => {}
-                }
+                    // No token came out of the page; the busy flag still has to end.
+                    crate::login::Outcome::Cancelled | crate::login::Outcome::Cookie(_) => LinkOutcome::Cancelled,
+                    crate::login::Outcome::Failed(e) => LinkOutcome::Failed(e),
+                };
+                *LINK_RESULT.lock().unwrap() = Some(result);
                 b.wake();
             });
         };
@@ -314,7 +322,7 @@ impl App {
     }
 
     /// The sign-in window's outcome, if one has landed since last asked.
-    pub(super) fn take_discord_link_result(&mut self) -> Option<Result<(String, Option<crate::discord_link::User>), String>> {
+    pub(super) fn take_discord_link_result(&mut self) -> Option<LinkOutcome> {
         let r = LINK_RESULT.lock().unwrap().take()?;
         self.discord_link_busy = false;
         Some(r)
