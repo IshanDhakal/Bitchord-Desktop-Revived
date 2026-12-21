@@ -3,6 +3,7 @@
 //! seeks and mixes it like any other file. Windows has no E-AC-3 decoder of its own and
 //! symphonia doesn't carry one; filmcraft-ac3 does that decode here, symphonia the FLAC.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use filmcraft_ac3::{Decoder, parse_header};
@@ -30,6 +31,8 @@ const CDN_PARALLEL: usize = 6;
 const ADDON_PARALLEL: usize = 3;
 
 pub struct Audio {
+    #[cfg(target_os = "macos")]
+    pub native: Option<std::sync::Arc<crate::native_atmos::Source>>,
     /// Interleaved PCM. FLAC is float32 to retain its decoded 24-bit precision;
     /// Dolby keeps the existing signed 16-bit downmix.
     pub pcm: Vec<u8>,
@@ -82,6 +85,8 @@ pub async fn fetch_with_hints(
         let origin = plan.starts[0];
         let (channels, verified_bit_depth) = probe_flac_init(&init).unwrap_or((0, None));
         return Ok(Audio {
+            #[cfg(target_os = "macos")]
+            native: None,
             pcm: Vec::new(), decoded_float: true, source_size: 0,
             sample_rate: plan.sample_rate, duration_ms: plan.duration_ms,
             bitrate_kbps: plan.bandwidth / 1000, bit_depth: plan.bit_depth,
@@ -123,26 +128,25 @@ pub async fn fetch_with_hints(
     // sample vector is never held alongside a byte copy of itself.
     let source_size = fetched_bytes as u64;
     let decode_started = std::time::Instant::now();
-    let (pcm, sample_rate, src_channels, verified_bit_depth) = tokio::task::spawn_blocking(move || match kind {
-        Kind::Dolby => {
+    if kind == Kind::Dolby {
+        return tokio::task::spawn_blocking(move || {
             let mut bytes = Vec::with_capacity(source_size as usize);
             for part in encoded { bytes.extend_from_slice(&part); }
-            decode(&bytes).map(|(pcm, rate)| (pcm, rate, 2, None))
-        }
-        Kind::Flac => decode_flac(encoded),
-    }).await??;
+            decode_dolby(&bytes, bandwidth / 1000)
+        }).await?;
+    }
+    let (pcm, sample_rate, src_channels, verified_bit_depth) = tokio::task::spawn_blocking(move || decode_flac(encoded)).await??;
     log::debug!("DASH decode complete: elapsed_ms={} pcm_bytes={}", decode_started.elapsed().as_millis(), pcm.len());
     anyhow::ensure!(!pcm.is_empty(), "the rendition decoded to nothing");
     let sample_rate = if sample_rate > 0 { sample_rate } else { stated_rate };
     anyhow::ensure!(sample_rate > 0, "the rendition states no sample rate");
-    // FLAC's decoded float samples use eight bytes per stereo frame; Dolby's
-    // existing i16 downmix uses four.
-    let decoded_float = kind == Kind::Flac;
-    let duration_ms = pcm.len() as u64 / if decoded_float { 8 } else { 4 } * 1000 / sample_rate as u64;
+    let duration_ms = pcm.len() as u64 / 8 * 1000 / sample_rate as u64;
     Ok(Audio {
+        #[cfg(target_os = "macos")]
+        native: None,
         pcm,
         progressive: None,
-        decoded_float,
+        decoded_float: true,
         source_size,
         sample_rate,
         duration_ms,
@@ -150,12 +154,47 @@ pub async fn fetch_with_hints(
         bit_depth,
         verified_bit_depth,
         channels: src_channels,
-        codec: match kind {
-            Kind::Dolby => "E-AC-3",
-            Kind::Flac => "FLAC",
-        },
-        atmos: matches!(kind, Kind::Dolby),
+        codec: "FLAC",
+        atmos: false,
     })
+}
+
+/// A cached audio-only MP4 can carry the same E-AC-3 frames without a DASH manifest.
+pub async fn fetch_dolby_mp4(http: &reqwest::Client, url: &str) -> anyhow::Result<Audio> {
+    let download = || async {
+        let mut response = http.get(url).timeout(Duration::from_secs(50)).header("User-Agent", crate::hires::agent())
+            .send().await?.error_for_status()?;
+        anyhow::ensure!(response.content_length().is_none_or(|n| n <= MAX_BYTES as u64), "the rendition is too large");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(bytes.len() + chunk.len() <= MAX_BYTES, "the rendition is too large");
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok::<_, anyhow::Error>(bytes)
+    };
+    let mut retry = true;
+    let bytes = loop {
+        match download().await {
+            Ok(bytes) => break bytes,
+            Err(e) => {
+                let e = e.downcast::<reqwest::Error>()?;
+                if !retry || !(e.is_timeout() || e.is_connect() || e.is_body() || e.is_decode() || e.status().is_some_and(|s| matches!(s.as_u16(), 502..=504))) {
+                    return Err(wire(e));
+                }
+                retry = false;
+                log::info!("Dolby media: transient transfer failure, retrying once");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    };
+    tokio::task::spawn_blocking(move || decode_dolby_track(&bytes, 0)).await?
+}
+
+#[cfg(target_os = "macos")]
+fn native_source(bytes: &[u8]) -> Option<std::sync::Arc<crate::native_atmos::Source>> {
+    crate::native_atmos::Source::store(bytes).map_err(|e| {
+        log::warn!("Dolby: could not stage original audio ({:?}); using stereo downmix", e.kind());
+    }).ok()
 }
 
 async fn get(http: &reqwest::Client, url: &str) -> anyhow::Result<bytes::Bytes> {
@@ -250,7 +289,7 @@ impl Plan {
         let base = url::Url::parse(mpd_url)?;
         let period = mpd.children().find(|n| n.has_tag_name("Period")).ok_or_else(|| anyhow::anyhow!("the manifest has no period"))?;
         let period_ms = duration_attr(mpd.attribute("mediaPresentationDuration")).or_else(|| duration_attr(period.attribute("duration"))).unwrap_or(0);
-        // The rendition to play: E-AC-3 (JOC) first, plain AC-3 second, hi-res FLAC last.
+        // A codec selects a decoder. Only the actual frames can confirm JOC.
         let mut reps: Vec<(roxmltree::Node, roxmltree::Node)> = period.children().filter(|n| n.has_tag_name("AdaptationSet")).flat_map(|a| a.children().filter(|n| n.has_tag_name("Representation")).map(move |r| (a, r))).filter(|(a, r)| {
             let mime = r.attribute("mimeType").or_else(|| a.attribute("mimeType")).unwrap_or("");
             mime.is_empty() || mime.starts_with("audio/")
@@ -375,46 +414,247 @@ fn duration_attr(v: Option<&str>) -> Option<u64> {
     Some(ms)
 }
 
-/// The E-AC-3 syncframes inside the fMP4's mdat boxes, decoded and downmixed to
-/// interleaved stereo 16-bit little-endian PCM. Dependent substreams (the JOC objects
-/// beyond the 5.1 bed) carry no program of their own and are skipped.
-fn decode(bytes: &[u8]) -> anyhow::Result<(Vec<u8>, u32)> {
-    let mut decoder = Decoder::new();
-    let mut pcm: Vec<u8> = Vec::new();
-    let mut rate = 0u32;
-    for payload in mdat_payloads(bytes) {
-        let mut i = 0usize;
-        while i + 7 <= payload.len() {
-            if payload[i] != 0x0B || payload[i + 1] != 0x77 {
-                i += 1;
-                continue;
+/// The decoder exposes the primary frame header but skips addbsi. Walk the
+/// optional BSI fields (ATSC A/52, Annex E) to the type A extension.
+/// A truncated header must never turn an ordinary bed into an Atmos claim.
+fn has_joc(frame: &[u8], h: &filmcraft_ac3::Header) -> std::io::Result<bool> {
+    use symphonia::core::io::{BitReaderLtr, ReadBitsLtr};
+    if !h.is_eac3() || h.strmtyp != 0 || h.substreamid != 0 {
+        return Ok(false);
+    }
+    let mut bits = BitReaderLtr::new(frame);
+    bits.ignore_bits(50)?; // through dialnorm
+    let mode = h.acmod;
+    let programs = if mode == 0 { 2 } else { 1 };
+    for program in 0..programs {
+        if program != 0 { bits.ignore_bits(5)?; }
+        if bits.read_bool()? { bits.ignore_bits(8)?; }
+    }
+    if bits.read_bool()? { // mixmdate
+        if mode > 2 { bits.ignore_bits(2)?; }
+        if mode > 2 && mode & 1 != 0 { bits.ignore_bits(6)?; }
+        if mode & 4 != 0 { bits.ignore_bits(6)?; }
+        if h.lfeon && bits.read_bool()? { bits.ignore_bits(5)?; }
+        for _ in 0..=programs {
+            if bits.read_bool()? { bits.ignore_bits(6)?; }
+        }
+        let mix_bits = match bits.read_bits_leq32(2)? {
+            1 => 5,
+            2 => 12,
+            3 => (bits.read_bits_leq32(5)? + 2) * 8,
+            _ => 0,
+        };
+        bits.ignore_bits(mix_bits)?;
+        if mode < 2 {
+            for _ in 0..programs {
+                if bits.read_bool()? { bits.ignore_bits(14)?; }
             }
-            let Ok(h) = parse_header(&payload[i..]) else { i += 1; continue };
-            if h.frame_bytes == 0 || i + h.frame_bytes > payload.len() {
-                i += 1;
-                continue;
-            }
-            let frame = &payload[i..i + h.frame_bytes];
-            i += h.frame_bytes;
-            if !h.is_primary() {
-                continue;
-            }
-            match decoder.decode(frame) {
-                Ok(d) => {
-                    if rate == 0 {
-                        rate = d.header.sample_rate;
-                    }
-                    downmix(&d.channels, &mut pcm);
-                }
-                // Enhanced coupling / AHT and the like: this copy can't play, so the
-                // caller falls back to the addon's next one.
-                Err(filmcraft_ac3::Error::Unsupported(why)) => anyhow::bail!("the Atmos stream uses {why}"),
-                Err(_) => {}
+        }
+        if bits.read_bool()? {
+            for _ in 0..h.blocks {
+                if h.blocks == 1 || bits.read_bool()? { bits.ignore_bits(5)?; }
             }
         }
     }
-    anyhow::ensure!(rate > 0, "no Dolby syncframes in the rendition");
-    Ok((pcm, rate))
+    if bits.read_bool()? { // infomdate
+        bits.ignore_bits(match mode { 2 => 9, 6 | 7 => 7, _ => 5 })?;
+        for _ in 0..programs {
+            if bits.read_bool()? { bits.ignore_bits(8)?; }
+        }
+        if h.sample_rate >= 32_000 { bits.ignore_bits(1)?; }
+    }
+    if h.blocks != 6 { bits.ignore_bits(1)?; } // convsync
+    if !bits.read_bool()? || bits.read_bits_leq32(6)? == 0 {
+        return Ok(false);
+    }
+    let extensions = bits.read_bits_leq32(8)?;
+    let complexity = bits.read_bits_leq32(8)?;
+    Ok(extensions & 1 != 0 && (1..=16).contains(&complexity))
+}
+
+/// What a Dolby decode has so far: the stereo downmix, and what the first decoded
+/// primary frame said about the stream.
+struct DolbyMix {
+    pcm: Vec<u8>,
+    rate: u32,
+    /// Coded channels of the source layout, before the stereo downmix.
+    channels: u16,
+    atmos: bool,
+    codec: &'static str,
+}
+
+/// The next syncframe at or after `from` that both parses and fits inside the
+/// payload. Steps a single byte past anything that only looks like one, so a
+/// false syncword costs one byte rather than the rest of the payload.
+fn next_syncframe(payload: &[u8], from: usize) -> Option<(usize, filmcraft_ac3::Header)> {
+    let mut i = from;
+    while i + 7 <= payload.len() {
+        if payload[i] != 0x0B || payload[i + 1] != 0x77 {
+            i += 1;
+            continue;
+        }
+        let Ok(h) = parse_header(&payload[i..]) else { i += 1; continue };
+        if h.frame_bytes == 0 || i + h.frame_bytes > payload.len() {
+            i += 1;
+            continue;
+        }
+        return Some((i, h));
+    }
+    None
+}
+
+/// Whether the payload holds at least one primary syncframe, by the same test the
+/// decode applies — how a demuxed track proves it is the Dolby one.
+fn has_primary_syncframe(payload: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some((at, h)) = next_syncframe(payload, i) {
+        if h.is_primary() {
+            return true;
+        }
+        i = at + h.frame_bytes;
+    }
+    false
+}
+
+/// One payload's primary frames, decoded and folded into the running downmix in
+/// byte order. The first decoded frame decides the codec label and the JOC claim.
+fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyMix) -> anyhow::Result<()> {
+    let mut i = 0;
+    while let Some((at, h)) = next_syncframe(payload, i) {
+        i = at + h.frame_bytes;
+        if !h.is_primary() {
+            continue;
+        }
+        let frame = &payload[at..at + h.frame_bytes];
+        match decoder.decode(frame) {
+            Ok(d) => {
+                if mix.rate == 0 {
+                    mix.rate = d.header.sample_rate;
+                    mix.channels = d.header.channels().max(1) as u16;
+                    if d.header.is_eac3() {
+                        mix.codec = "E-AC-3";
+                        mix.atmos = has_joc(frame, &d.header).unwrap_or(false);
+                    }
+                }
+                downmix(&d.channels, &mut mix.pcm);
+            }
+            // Enhanced coupling / AHT and the like: this copy can't play, so the
+            // caller falls back to the addon's next one.
+            Err(filmcraft_ac3::Error::Unsupported(why)) => anyhow::bail!("the Dolby stream uses {why}"),
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// DASH and single-file responses share this path so a misleading codec
+/// hint cannot affect the badge, upgrade ranking or native handoff.
+fn decode_dolby(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
+    let mut decoder = Decoder::new();
+    let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
+    for payload in mdat_payloads(bytes) {
+        decode_primary_frames(payload, &mut decoder, &mut mix)?;
+    }
+    anyhow::ensure!(mix.rate > 0, "no Dolby syncframes in the rendition");
+    let source_size = bytes.len() as u64;
+    let duration_ms = mix.pcm.len() as u64 / 4 * 1000 / mix.rate as u64;
+    anyhow::ensure!(duration_ms > 0, "the rendition decoded to nothing");
+    Ok(Audio {
+        #[cfg(target_os = "macos")]
+        native: if mix.atmos { native_source(bytes) } else { None },
+        pcm: mix.pcm, sample_rate: mix.rate, duration_ms, codec: mix.codec, atmos: mix.atmos, source_size,
+        bitrate_kbps: if bitrate_kbps > 0 { bitrate_kbps } else { (source_size * 8 / duration_ms) as u32 },
+        // Only Atmos plays its coded layout (natively on macOS); every other
+        // Dolby path is heard as the stereo downmix above.
+        bit_depth: 0, verified_bit_depth: None, channels: if mix.atmos { mix.channels } else { 2 }, decoded_float: false, progressive: None,
+    })
+}
+
+/// One selected audio track out of a direct (non-DASH) Dolby MP4. A direct file can
+/// carry several audio tracks, and the whole-file scan folds every track's frames
+/// into one buffer in file order; the demuxer's track boundaries say which bytes
+/// belong to which track, so the first track carrying a primary syncframe is the
+/// one decoded, its frames in packet order. AVPlayer cannot be pointed at a chosen
+/// track, so a file with more than one track stays on this stereo decode. A file
+/// the demuxer cannot read keeps the whole-file scan.
+fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
+    let Some((tracks, payloads)) = demux_track_payloads(bytes) else {
+        log::debug!("Dolby MP4: not demuxable, scanning every mdat");
+        return decode_dolby(bytes, bitrate_kbps);
+    };
+    let Some(track) = select_dolby_track(&tracks, &payloads) else {
+        anyhow::bail!("no Dolby syncframes in the rendition");
+    };
+    let mut decoder = Decoder::new();
+    let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
+    let (buf, lens) = &payloads[&track];
+    let mut start = 0;
+    for &len in lens {
+        let end = start + len;
+        decode_primary_frames(&buf[start..end], &mut decoder, &mut mix)?;
+        start = end;
+    }
+    anyhow::ensure!(mix.rate > 0, "no Dolby syncframes in the rendition");
+    let source_size = bytes.len() as u64;
+    let duration_ms = mix.pcm.len() as u64 / 4 * 1000 / mix.rate as u64;
+    anyhow::ensure!(duration_ms > 0, "the rendition decoded to nothing");
+    Ok(Audio {
+        #[cfg(target_os = "macos")]
+        // More than one track and AVPlayer would pick its own audio; the stereo
+        // decode this function just ran is the one that plays.
+        native: if mix.atmos && tracks.len() == 1 { native_source(bytes) } else { None },
+        pcm: mix.pcm, sample_rate: mix.rate, duration_ms, codec: mix.codec, atmos: mix.atmos, source_size,
+        bitrate_kbps: if bitrate_kbps > 0 { bitrate_kbps } else { (source_size * 8 / duration_ms) as u32 },
+        bit_depth: 0, verified_bit_depth: None, channels: if mix.atmos { mix.channels } else { 2 }, decoded_float: false, progressive: None,
+    })
+}
+
+/// One track's packet bytes in one buffer, with each packet's length.
+type TrackPayloads = HashMap<u32, (Vec<u8>, Vec<usize>)>;
+
+/// Every track's packet payloads out of an MP4, read through the same demuxer the
+/// FLAC path uses. `None` when the file doesn't demux.
+fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, TrackPayloads)> {
+    // A trait-object source must own its bytes, so the file is staged once for
+    // the demuxer; the packets it hands out are that copy's only product.
+    let whole = bytes::Bytes::copy_from_slice(bytes);
+    let mss = MediaSourceStream::new(Box::new(SegmentedBytes::new(vec![whole])), Default::default());
+    let mut hint = Hint::new();
+    hint.mime_type("audio/mp4");
+    let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).ok()?;
+    let mut format = probed.format;
+    let tracks: Vec<u32> = format.tracks().iter().map(|track| track.id).collect();
+    let mut payloads: TrackPayloads = HashMap::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::ResetRequired) => continue,
+            Err(_) => return None,
+        };
+        let (buf, lens) = payloads.entry(packet.track_id()).or_default();
+        buf.extend_from_slice(&packet.data);
+        lens.push(packet.data.len());
+    }
+    Some((tracks, payloads))
+}
+
+/// The first track, in the demuxer's order, whose payloads carry a primary
+/// syncframe. Symphonia 0.5's MP4 reader leaves an E-AC-3 sample entry's codec
+/// parameters empty, so there is no track type to ask — the frames themselves are
+/// the track's credentials.
+fn select_dolby_track(tracks: &[u32], payloads: &TrackPayloads) -> Option<u32> {
+    tracks.iter().copied().find(|&track| {
+        payloads.get(&track).is_some_and(|(buf, lens)| {
+            let mut start = 0;
+            lens.iter().any(|&len| {
+                let end = start + len;
+                let found = has_primary_syncframe(&buf[start..end]);
+                start = end;
+                found
+            })
+        })
+    })
 }
 
 /// A seekable view over the init segment and media fragments. Symphonia's MP4
@@ -579,7 +819,7 @@ fn mdat_payloads(bytes: &[u8]) -> Vec<&[u8]> {
             0 => (8, bytes.len() - i),
             _ => (8, size),
         };
-        if size < header || i + size > bytes.len() {
+        if size < header || size > bytes.len() - i {
             break;
         }
         if kind == b"mdat" {
@@ -676,6 +916,25 @@ mod tests {
     }
 
     #[test]
+    fn joc_needs_extension_type_a_in_the_primary_eac3_frame() {
+        // Two 48 kHz, 768 kbps headers, one with mixing metadata and
+        // addbsi = [1, 16]. Neither the bitrate nor 5.1 establishes JOC.
+        let plain = [0x0b, 0x77, 5, 0xff, 0x3f, 0x87, 0xc0, 0, 0, 4, 0, 0, 0x40, 8];
+        let mut joc = [0x0b, 0x77, 5, 0xff, 0x3f, 0x84, 0x7f, 0xfa, 0x49, 0, 0x8c, 0x20, 0x80, 0x88, 0];
+        let check = |frame: &[u8]| has_joc(frame, &parse_header(frame).unwrap()).unwrap_or(false);
+        assert!(!check(&plain));
+        assert!(check(&joc));
+        assert!(!check(&joc[..14]));
+        joc[13] = 0x08;
+        assert!(!check(&joc));
+        joc[13] = 0x80;
+        assert!(!check(&joc));
+        joc[13] = 0x88;
+        joc[2] |= 0x40;
+        assert!(!check(&joc));
+    }
+
+    #[test]
     fn mdat_walk() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&16u32.to_be_bytes());
@@ -710,6 +969,38 @@ mod tests {
             assert!(!pcm.is_empty());
             assert_eq!(f32::from_le_bytes(pcm[..4].try_into().unwrap()), 2.0 / 8_388_608.0);
         }
+    }
+
+    #[test]
+    fn the_first_track_with_a_syncframe_is_the_one_decoded() {
+        // The E-AC-3 header the JOC check walks, padded to its stated frame size so
+        // the scan accepts it as a whole frame.
+        let head = [0x0b, 0x77, 5, 0xff, 0x3f, 0x84, 0x7f, 0xfa, 0x49, 0, 0x8c, 0x20, 0x80, 0x88, 0];
+        let mut frame = vec![0u8; parse_header(&head).unwrap().frame_bytes];
+        frame[..head.len()].copy_from_slice(&head);
+        let frame_len = frame.len();
+        let mut payloads = HashMap::from([
+            (1u32, (vec![0u8; 64], vec![64usize])),
+            (2u32, (frame, vec![frame_len])),
+        ]);
+        assert!(!has_primary_syncframe(&payloads[&1].0));
+        assert!(has_primary_syncframe(&payloads[&2].0));
+        assert_eq!(select_dolby_track(&[1, 2], &payloads), Some(2));
+        payloads.get_mut(&2).unwrap().1.clear();
+        assert_eq!(select_dolby_track(&[1, 2], &payloads), None);
+    }
+
+    #[test]
+    fn a_demuxable_file_without_dolby_frames_selects_no_track() {
+        let file = bytes::Bytes::from_static(include_bytes!("../tests/fixtures/dash-flac.mp4"));
+        // The fixture demuxes (the FLAC test reads its fragments through the same
+        // reader), so the demux path runs and selects no track rather than falling
+        // back to scanning every mdat.
+        let err = match decode_dolby_track(&file, 0) {
+            Err(e) => e,
+            Ok(_) => panic!("a FLAC-only fixture has no Dolby track to decode"),
+        };
+        assert_eq!(err.to_string(), "no Dolby syncframes in the rendition");
     }
 
     #[test]

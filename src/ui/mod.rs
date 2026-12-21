@@ -934,9 +934,11 @@ pub struct App {
     stream_stats: Option<(u64, crate::stream::Stats)>,
     /// A background upgrade from YouTube to a hi-res copy is under way.
     upgrading_quality: bool,
-    /// The player's "Upgrade quality" was pressed and no hi-res stream has answered yet:
-    /// the difference between a search that ran and found nothing and one never started.
-    upgrade_asked: bool,
+    /// The pending "Upgrade quality" ask's identity: each ask its own, so only its
+    /// own close may report a miss — the aggregate indicator never speaks for it.
+    upgrade_asked: Option<u64>,
+    /// Monotonic counter for the numbers given to manual quality asks.
+    upgrade_ask_counter: u64,
     /// Play YouTube first and upgrade to hi-res in the background, instead of waiting
     /// for the addons before the song starts.
     disable_direct_stream: bool,
@@ -1338,6 +1340,7 @@ impl App {
         backend.set_hires_source(&hires_on.join("\n"));
         let prefer_atmos = get("prefer_atmos").is_some_and(|v| v == "1");
         backend.set_prefer_atmos(prefer_atmos);
+        backend.load_lossless_songs(&get("lossless_songs").unwrap_or_default());
         let show_nerd_stats = get("show_nerd_stats").is_some_and(|v| v == "1");
         // The fork's own default: start every song from YouTube at once and swap the
         // hi-res copy in when a source answers. A save that turned it off ("0") keeps it off.
@@ -1686,7 +1689,8 @@ impl App {
             show_nerd_stats,
             stream_stats: None,
             upgrading_quality: false,
-            upgrade_asked: false,
+            upgrade_asked: None,
+            upgrade_ask_counter: 0,
             disable_direct_stream,
             art_changed: -10.0,
             accent: theme::RED,
@@ -3358,6 +3362,12 @@ impl eframe::App for App {
         storage.set_string("hires_source", hires_source);
         storage.set_string("hires_disabled", hires_disabled);
         storage.set_string("prefer_atmos", b(self.prefer_atmos));
+        // A test run mustn't rewrite the listener's per-song picks; a background
+        // run that opted back in with YTM_SAVE_SESSION still saves them.
+        let test_run = std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none();
+        if !test_run {
+            storage.set_string("lossless_songs", self.backend.lossless_songs());
+        }
         storage.set_string("show_nerd_stats", b(self.show_nerd_stats));
         storage.set_string("disable_direct_stream", b(self.disable_direct_stream));
         storage.set_string("jiosaavn", b(self.jiosaavn));
@@ -3400,7 +3410,6 @@ impl eframe::App for App {
         self.keybinds.bindings.save(storage);
         // Background test runs leave the user's real "last song" alone unless asked, and
         // where long tracks were left.
-        let test_run = std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none();
         if let Some(s) = self.session_json().filter(|_| !test_run) {
             storage.set_string(SESSION_KEY, s);
         }

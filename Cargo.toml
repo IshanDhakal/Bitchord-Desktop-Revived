@@ -123,6 +123,11 @@ tempfile = "3.27.0"
 # Paused time: a stalled download's 20 s pass at once in tests.
 tokio = { version = "1.53.2", features = ["test-util"] }
 
+[[test]]
+name = "native_atmos"
+path = "macos/native_smoke.rs"
+harness = false
+
 [target.'cfg(windows)'.dependencies]
 tempfile = "3.27.0"
 # Windows Credential Manager, for the Google and Spotify sign-ins.
@@ -144,6 +149,7 @@ dbus = "0.9"
 openssl = { version = "0.10", features = ["vendored"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3.27.0"
 # The login Keychain for the sign-ins.
 keyring = { version = "3.6.3", features = ["apple-native"] }
 # The window's traffic lights (ui/titlebar.rs), the native menu bar and the Dock's

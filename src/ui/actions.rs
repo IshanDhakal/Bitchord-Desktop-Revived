@@ -498,9 +498,11 @@ impl App {
                     // holds: the backend swaps only for a strictly finer answer, so this
                     // is also how a Lossless copy chases a Hi-Res one. The backend
                     // reports the attempt either way, so nothing here claims success on
-                    // its own.
-                    self.upgrade_asked = true;
-                    self.backend.try_upgrade_active(self.generation, self.playing_track().cloned());
+                    // its own; the ask keeps its identity, so only its own close may
+                    // report a miss.
+                    let ask = self.alloc_upgrade_ask();
+                    self.upgrade_asked = Some(ask);
+                    self.backend.try_upgrade_active(self.generation, self.playing_track().cloned(), ask);
                 } else {
                     let at = self.audio.status.position();
                     self.play_current_at(at, false);

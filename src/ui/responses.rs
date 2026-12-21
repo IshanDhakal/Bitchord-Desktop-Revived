@@ -924,8 +924,6 @@ impl App {
                 // The stream that answered may already have been skipped past.
                 if generation == self.generation {
                     self.audio_info = Some((generation, info));
-                    self.upgrading_quality = false;
-                    self.upgrade_asked = false;
                 }
             }
             Resp::StreamStats { generation, stats } => {
@@ -933,14 +931,25 @@ impl App {
                     self.stream_stats = Some((generation, stats));
                 }
             }
-            Resp::UpgradingQuality { generation, active } => {
+            Resp::SongQualityNotice { generation, revision, message } => {
+                if generation == self.generation && revision == self.audio.status.quality_revision.load(std::sync::atomic::Ordering::Acquire) {
+                    self.toast(message);
+                }
+            }
+            Resp::UpgradeAskClosed { generation, ask, upgraded } => {
+                // The ask's own close, matched by its identity: only it may say the
+                // ask found nothing, and only if it didn't hand off a copy itself.
+                if generation == self.generation
+                    && close_upgrade_ask(&mut self.upgrade_asked, ask, upgraded)
+                {
+                    self.toast(tr!("player-quality-missing"));
+                }
+            }
+            Resp::UpgradingQuality { generation, active, .. } => {
+                // The aggregate indicator only: one hold shows it, the last release
+                // hides it. It never completes an ask; the ask's own close does.
                 if generation == self.generation {
                     self.upgrading_quality = active;
-                    // The player's "Upgrade quality" ends here one way or the other: a
-                    // stream would have announced itself first, so this one had nothing.
-                    if !active && std::mem::take(&mut self.upgrade_asked) && self.audio_info.is_none() {
-                        self.toast("None of your hi-res sources has a copy of this song.");
-                    }
                 }
             }
             Resp::ServerQueue(q) => self.adopt_server_queue(q),
@@ -1512,6 +1521,18 @@ pub(super) fn drop_banned_shelves(shelves: Vec<crate::model::Shelf>, banned: &[S
         .collect()
 }
 
+/// Apply a manual ask's own close. Returns whether the listener should be told
+/// nothing was found: only the ask it answers may say so, and only once — a close
+/// that handed off a finer copy says nothing, and an ask replaced by a newer click
+/// waits for that click's own close.
+fn close_upgrade_ask(asked: &mut Option<u64>, ask: u64, upgraded: bool) -> bool {
+    if *asked != Some(ask) {
+        return false;
+    }
+    *asked = None;
+    !upgraded
+}
+
 /// When a song failed because of the account (Premium-only, or needs signing in),
 /// the message to show instead of skipping: the rest of an album like that fails the
 /// same way.
@@ -1568,6 +1589,29 @@ fn keep_suggested_target(target: &Target, show_podcasts: bool, hide_explicit: bo
         Target::Playlist(id) if crate::ytm::list_id(id) != id => show_podcasts,
         Target::Song(t) => !hide_explicit || !t.explicit,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod upgrade_ask_tests {
+    use super::close_upgrade_ask;
+
+    #[test]
+    fn only_an_ask_own_close_speaks_and_only_once() {
+        // The ask's own close, nothing found: says so once.
+        let mut asked = Some(4);
+        assert!(close_upgrade_ask(&mut asked, 4, false));
+        assert_eq!(asked, None);
+        // A duplicate close (the aggregate's duplicate hide) doesn't say it twice.
+        assert!(!close_upgrade_ask(&mut asked, 4, false));
+        // A close that handed off a copy says nothing.
+        asked = Some(5);
+        assert!(!close_upgrade_ask(&mut asked, 5, true));
+        assert_eq!(asked, None);
+        // An older ask's close never speaks for — or spends — the newer one waiting.
+        asked = Some(6);
+        assert!(!close_upgrade_ask(&mut asked, 5, false));
+        assert_eq!(asked, Some(6));
     }
 }
 

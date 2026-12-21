@@ -43,7 +43,7 @@ fn use_release_agent() {
 }
 
 const TIER: &str = "LOSSLESS";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(32);
 /// `/stream` makes the addon resolve the song with its own upstream, and a cold lookup
 /// can take a while: a TorBox-backed addon cold-caching a long FLAC spends twenty to
 /// thirty seconds before it can answer at all, and thirty-two was the worst a real one
@@ -52,6 +52,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// a slow resolve costs only the path that could afford it, rather than being cut off
 /// and the song believed not to exist.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(45);
+/// A 404 whose body never arrives is a stall, not an answer: give up on it
+/// long before the request timeout so the row can still open its own URL.
+const NOT_FOUND_BODY_BOUND: Duration = Duration::from_secs(2);
 /// A 429 is waited out, not surfaced (the Android app's back-off): `Retry-After` is
 /// honored when sent. The generated wait doubles from half a second up to the cap;
 /// the playback deadline still bounds how long a track can wait.
@@ -59,6 +62,17 @@ const THROTTLE_BASE: Duration = Duration::from_millis(500);
 const THROTTLE_CAP: Duration = Duration::from_secs(8);
 /// How many 429s one call waits out before the addon is left alone for this track.
 const THROTTLE_WAITS: u32 = 2;
+/// How many times a background upgrade retries `/stream/{id}` after an addon
+/// explicitly signals `reason: "in_progress"` (a slow Soulseek/debrid transfer
+/// still completing). Terminal failures (plain 404/5xx) are never retried.
+const IN_PROGRESS_RETRIES: u32 = 5;
+/// Default, floor and ceiling for an `in_progress` retry delay.
+const IN_PROGRESS_DEFAULT_WAIT: Duration = Duration::from_secs(5);
+const IN_PROGRESS_MIN_WAIT: Duration = Duration::from_millis(100);
+const IN_PROGRESS_MAX_WAIT: Duration = Duration::from_secs(30);
+/// Maximum extra time a background upgrade may extend past its initial deadline
+/// while an addon is actively signaling `in_progress` for the current track.
+const UPGRADE_IN_PROGRESS_EXTENSION_CAP: Duration = Duration::from_secs(200);
 /// How long a `/stream` answer is reused before the addon is asked again — the
 /// Android app's `STREAM_TTL_MS`, well inside the hour the reference host assumes
 /// when an addon states no expiry of its own.
@@ -96,15 +110,27 @@ pub struct Info {
     pub sample_rate: Option<u32>,
     pub bit_depth: Option<u32>,
     pub channels: Option<u8>,
-    /// The stream is a Dolby Atmos rendition.
+    /// Confirmed JOC in decoded E-AC-3, never a search or stream label.
     pub atmos: bool,
     pub size: u64,
     pub duration_ms: u64,
 }
 
 impl Info {
+    pub fn dolby(&self) -> bool {
+        self.atmos || matches!(self.codec.as_str(), "E-AC-3" | "AC-3")
+    }
+
     pub fn lossless(&self) -> bool {
-        matches!(self.codec.to_ascii_lowercase().as_str(), "flac" | "alac" | "wav" | "aiff") || has_lossless_word(&self.quality)
+        !self.lossy_codec() && (matches!(self.codec.to_ascii_lowercase().as_str(), "flac" | "alac" | "wav" | "aiff" | "pcm") || has_lossless_word(&self.quality))
+    }
+
+    /// The codec names a lossy one, whatever a quality label claims: a row that
+    /// calls an MP3 "lossless" is still an MP3, and its bit depth says nothing
+    /// about the bits the encode spends.
+    fn lossy_codec(&self) -> bool {
+        let codec = self.codec.trim().to_ascii_lowercase();
+        ["aac", "mp3", "opus", "vorbis", "ac-3", "ac3", "eac-3", "eac3", "ec-3", "mp4a", "he-aac"].iter().any(|word| codec.contains(*word))
     }
 
     /// More than CD: better than 48 kHz or more than 16 bits.
@@ -114,7 +140,7 @@ impl Info {
 
     /// The quality mark's text, worded as Apple Music words it.
     pub fn badge(&self) -> &'static str {
-        if !self.atmos && !self.hires() && !self.lossless() && self.bitrate_kbps.is_some_and(|k| k >= 320) {
+        if !self.dolby() && !self.lossless() && self.bitrate_kbps.is_some_and(|k| k >= 320) {
             return "320 kbps";
         }
         self.tier()
@@ -125,6 +151,10 @@ impl Info {
     pub fn tier(&self) -> &'static str {
         if self.atmos {
             "Dolby Atmos"
+        } else if self.codec == "E-AC-3" {
+            crate::tr!("player-dolby-plus")
+        } else if self.codec == "AC-3" {
+            crate::tr!("player-dolby-digital")
         } else if self.hires() {
             "Hi-Res Lossless"
         } else if self.lossless() {
@@ -182,7 +212,6 @@ impl Health {
 }
 
 /// One playable answer from the addon.
-#[derive(Clone)]
 pub struct Stream {
     pub url: String,
     pub size: u64,
@@ -190,7 +219,7 @@ pub struct Stream {
     pub format: Format,
     pub info: Info,
     /// Already-decoded audio (Dolby Atmos out of DASH): no download to run.
-    pub data: Option<Vec<u8>>,
+    pub data: Option<crate::dash::Audio>,
     pub segments: Option<(Vec<String>, Vec<f64>)>,
     pub selection: Selection,
     /// The lower-rung copy this one replaced during the Atmos grace window, kept
@@ -205,7 +234,15 @@ pub(crate) enum Lookup {
     Startup,
     /// A manual upgrade or a refresh can bypass the cache to mint a new URL.
     Upgrade { fresh: bool },
+    /// Look again for Atmos without discovering or attaching any new releases.
+    AtmosRecheck,
     Refresh,
+}
+
+impl Lookup {
+    fn refresh_search(self) -> bool {
+        matches!(self, Self::Upgrade { fresh: true } | Self::AtmosRecheck)
+    }
 }
 
 /// The same addon request can return a fresh media URL without running another race.
@@ -258,6 +295,7 @@ pub struct Client {
 // None represents a server delay beyond the range of the platform clock.
 type QuietUntil = tokio::sync::Mutex<Option<tokio::time::Instant>>;
 
+#[derive(Clone)]
 struct Manifest {
     name: Option<String>,
     defaults: Vec<(String, String)>,
@@ -267,9 +305,11 @@ struct Manifest {
     /// (`off`, say, which keeps the stereo mix), so an Atmos request swaps
     /// this one in.
     atmos_codec: Option<(String, String)>,
+    boolean_atmos: bool,
     /// The addon asks for BitChord's Android-only authentication
     /// (`"bitchordAuth": true`), which a desktop client can't provide.
     auth: bool,
+    library_only_search: bool,
 }
 
 #[derive(Clone)]
@@ -281,6 +321,8 @@ pub(crate) struct Candidate {
     quality: String,
     format: String,
     atmos: bool,
+    /// The addon marks this row as a lossy rendition (a discovered pick does).
+    lossy: bool,
     stream_url: Option<String>,
 }
 
@@ -392,10 +434,14 @@ impl Client {
 
     /// The rows that could be `track`, best first. `atmos` also asks the addon for its
     /// Dolby Atmos renditions, so the caller can prefer one across every source.
-    pub async fn picks(&self, http: &reqwest::Client, track: &crate::model::Track, atmos: bool) -> anyhow::Result<Vec<Candidate>> {
+    async fn picks(&self, http: &reqwest::Client, track: &crate::model::Track, atmos: bool, lookup: Lookup) -> anyhow::Result<Vec<Candidate>> {
         let manifest = self.manifest(http).await?;
         if manifest.auth {
             anyhow::bail!("{}", AUTH_DESKTOP_MSG);
+        }
+        let recheck = matches!(lookup, Lookup::AtmosRecheck);
+        if recheck && (!atmos || !manifest.library_only_search) {
+            return Ok(Vec::new());
         }
         let artist = track.artist_line();
         let title = track.title.clone();
@@ -403,21 +449,38 @@ impl Client {
         let searchable = searchable_title(&title, &artist);
         let primary = primary_artist(&artist);
         if !searchable.is_empty() {
-            queries.push(if primary.is_empty() { searchable.clone() } else { format!("{searchable} {primary}") });
-            if !primary.is_empty() && queries.first().is_none_or(|q| q != &searchable) {
-                queries.push(searchable);
+            if recheck || title.contains(['\'', '’']) {
+                // Search services can distinguish "I'm" from "im" even though
+                // the playback match treats both spellings as the same title.
+                queries.push(if primary.is_empty() { title.clone() } else { format!("{title} {primary}") });
+            }
+            if !recheck {
+                let qualified = if primary.is_empty() { searchable.clone() } else { format!("{searchable} {primary}") };
+                if !queries.contains(&qualified) {
+                    queries.push(qualified);
+                }
+                if !queries.contains(&searchable) {
+                    queries.push(searchable);
+                }
             }
         }
         // The Atmos-aware search marks rows the plain one can't (an Atmos rendition is
         // often a separate, low-bitrate lossy row), then the plain pass fills in the
         // stereo lossless copies for when no Atmos row turns up.
-        let passes: &[(bool, bool)] = if atmos { &[(true, true), (false, false)] } else { &[(false, false)] };
+        let passes: &[(bool, bool)] = if recheck { &[(true, true)] } else if atmos { &[(true, true), (false, false)] } else { &[(false, false)] };
         let mut out: Vec<Candidate> = Vec::new();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut last_err = None;
         for &(search_atmos, prefer_atmos) in passes {
             for query in &queries {
-                let candidates = match self.search(http, &manifest, query, search_atmos).await {
+                let search = self.search(http, &manifest, query, search_atmos, lookup);
+                // Don't let an optional spelling or stereo pass consume the
+                // whole deadline after we already have a matched Atmos row.
+                let answer = if atmos && (manifest.boolean_atmos || manifest.library_only_search) && out.iter().any(|c| c.atmos) {
+                    let Ok(answer) = tokio::time::timeout(Duration::from_secs(2), search).await else { break };
+                    answer
+                } else { search.await };
+                let candidates = match answer {
                     Ok(c) => c,
                     Err(e) => { last_err = Some(e); continue; }
                 };
@@ -425,9 +488,20 @@ impl Client {
                 // answer `/stream` with a 404, and the fallback query's rows are
                 // the only recovery `open_first` has for that miss.
                 for candidate in rank(candidates, &title, &artist, track.duration, prefer_atmos) {
-                    if seen.insert(candidate.id.clone()) {
-                        out.push(candidate);
+                    if recheck && (!candidate.atmos || is_external(&candidate)) {
+                        continue;
                     }
+                    // A toggle can serve two different files under one ID.
+                    // Keep the stereo row if the immersive file can't play.
+                    let variant = manifest.boolean_atmos && atmos && candidate.atmos;
+                    if seen.insert((candidate.id.clone(), variant)) {
+                        out.push(candidate);
+                    } else if !variant && atmos && candidate.atmos && let Some(old) = out.iter_mut().find(|c| c.id == candidate.id && !c.atmos) {
+                        *old = candidate;
+                    }
+                }
+                if (manifest.boolean_atmos || manifest.library_only_search) && atmos && out.iter().any(|c| c.atmos == search_atmos) {
+                    break;
                 }
             }
         }
@@ -448,7 +522,7 @@ impl Client {
     async fn manifest(&self, http: &reqwest::Client) -> anyhow::Result<Manifest> {
         let mut slot = self.manifest.lock().await;
         if let Some(m) = slot.as_ref() {
-            return Ok(Manifest { name: m.name.clone(), defaults: m.defaults.clone(), quality: m.quality.clone(), atmos_codec: m.atmos_codec.clone(), auth: m.auth });
+            return Ok(m.clone());
         }
         let url = self.endpoint(&["manifest.json"], &[])?;
         let json = get_json(http, &url, REQUEST_TIMEOUT, &self.quiet_until).await?;
@@ -457,15 +531,33 @@ impl Client {
         let resources: Vec<&str> = json.get("resources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         anyhow::ensure!(resources.is_empty() || resources.iter().any(|r| r.eq_ignore_ascii_case("search")), "the addon doesn't offer search");
         let name = json.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let (defaults, quality, atmos_codec) = settings(json.get("settings"));
-        let manifest = Manifest { name, defaults, quality, atmos_codec, auth: manifest_auth(&json) };
-        *slot = Some(Manifest { name: manifest.name.clone(), defaults: manifest.defaults.clone(), quality: manifest.quality.clone(), atmos_codec: manifest.atmos_codec.clone(), auth: manifest.auth });
+        let (mut defaults, mut quality, atmos_codec) = settings(json.get("settings"));
+        // NullBeat needs a single boolean, and advertises "max" as its
+        // automatic quality rather than the generic lossless rung.
+        let mut boolean_atmos = false;
+        if id.starts_with("com.nullbeat.addon.") {
+            for option in json["settings"].as_array().into_iter().flatten() {
+                if option["key"] == "quality" && option["default"] == "max"
+                    && option["options"].as_array().is_some_and(|v| v.iter().any(|o| o["value"] == "max"))
+                {
+                    quality = "max".into();
+                }
+                if option["key"] == "atmos" && option["type"] == "toggle" {
+                    boolean_atmos = true;
+                    defaults.retain(|(k, _)| k != "atmos");
+                    defaults.push(("atmos".into(), "false".into()));
+                }
+            }
+        }
+        let library_only_search = json.get("libraryOnlySearch").and_then(Value::as_bool) == Some(true);
+        let manifest = Manifest { name, defaults, quality, atmos_codec, boolean_atmos, auth: manifest_auth(&json), library_only_search };
+        *slot = Some(manifest.clone());
         Ok(manifest)
     }
 
-    async fn search(&self, http: &reqwest::Client, manifest: &Manifest, query: &str, atmos: bool) -> anyhow::Result<Vec<Candidate>> {
+    async fn search(&self, http: &reqwest::Client, manifest: &Manifest, query: &str, atmos: bool, lookup: Lookup) -> anyhow::Result<Vec<Candidate>> {
         let key = format!("{}|{query}|{atmos}", manifest.quality);
-        if let Some(hit) = self.searches.lock().await.get(&key) {
+        if !lookup.refresh_search() && let Some(hit) = self.searches.lock().await.get(&key) {
             return Ok(hit.clone());
         }
         let mut params = manifest.defaults.clone();
@@ -473,12 +565,24 @@ impl Client {
         if atmos {
             ask_atmos(&mut params, manifest);
         }
+        let recheck = matches!(lookup, Lookup::AtmosRecheck);
+        if recheck {
+            params.push(("libraryOnly".to_owned(), "1".to_owned()));
+        }
         params.push(("q".to_owned(), query.to_owned()));
         let url = self.endpoint(&["search"], &params)?;
         let json = get_json(http, &url, REQUEST_TIMEOUT, &self.quiet_until).await?;
         let tracks = json.get("tracks").and_then(Value::as_array).cloned().unwrap_or_default();
         let found: Vec<Candidate> = tracks.iter().filter_map(candidate).take(400).collect();
-        self.searches.lock().await.insert(key, found.clone());
+        if atmos {
+            log::info!("Atmos search {}: {} of {} rows marked immersive, library only={recheck}",
+                self.host(), found.iter().filter(|c| c.atmos).count(), found.len());
+        }
+        // A transient empty answer (cold addon, indexer rate limit) must be
+        // retried on the next upgrade attempt, not cached for the client's life.
+        if !recheck && !found.is_empty() {
+            self.searches.lock().await.insert(key, found.clone());
+        }
         Ok(found)
     }
 
@@ -491,7 +595,7 @@ impl Client {
         let key = (candidate.id.clone(), atmos);
         let cached = {
             let mut streams = self.streams.lock().await;
-            if !matches!(lookup, Lookup::Upgrade { fresh: true } | Lookup::Refresh)
+            if !lookup.refresh_search() && !matches!(lookup, Lookup::Refresh)
                 && let Some(hit) = streams.get(&key)
             {
                 Ok(hit)
@@ -503,7 +607,7 @@ impl Client {
         let (json, revision) = match cached {
             Ok(hit) => hit,
             Err(revision) => {
-                let answer = self.mint(http, manifest, candidate, atmos).await?;
+                let answer = self.mint(http, manifest, candidate, atmos, lookup).await?;
                 // A 404 can still use the search row; it is not a successful mint.
                 if !answer.is_null() && !matches!(lookup, Lookup::Refresh) {
                     self.streams.lock().await.insert(key, answer.clone(), revision);
@@ -532,7 +636,14 @@ impl Client {
         // transport keyword instead when the answer is a manifest (handled above).
         let container = if container.is_empty() && !is_manifest(transport_line) { transport_line } else { container };
         let mime = json.get("mimeType").and_then(Value::as_str).unwrap_or("");
-        if is_manifest(transport) {
+        // Hints choose the decoder only. The first decoded primary frame
+        // determines which Dolby format, if any, is actually playing.
+        let mp4 = ["mp4", "m4a", "fmp4"].iter().any(|ext| container.eq_ignore_ascii_case(ext))
+            || mime.eq_ignore_ascii_case("audio/mp4")
+            || stated_url.split(['?', '#']).next().is_some_and(|p| p.ends_with(".m4a") || p.ends_with(".mp4"));
+        let direct_dolby = mp4 && (dolby_codec(&codec) || dolby_codec(transport_line)
+            || (codec.is_empty() && hints_atmos(&json)));
+        if is_manifest(transport) || direct_dolby {
             // DASH arrives as an MPD rather than a directly ranged media file. FLAC
             // can open with just the manifest and initialization segment.
             let dash = matches!(transport.trim().to_ascii_lowercase().as_str(), "dash" | "mpd" | "application/dash+xml");
@@ -540,17 +651,22 @@ impl Client {
             // still require a full download, so defer it when a fallback can play.
             let progressive_playback = matches!(lookup, Lookup::Playback) && codec.eq_ignore_ascii_case("flac") && !atmos;
             anyhow::ensure!(
-                progressive_playback || matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh),
+                progressive_playback || matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::AtmosRecheck | Lookup::Refresh),
                 "a manifest rendition is deferred until needed for playback or an upgrade",
             );
-            anyhow::ensure!(dash, "the addon returned a streaming manifest, not a file");
+            anyhow::ensure!(dash || direct_dolby, "the addon returned a streaming manifest, not a file");
             let rate_hint = json.get("sampleRate").and_then(Value::as_f64).filter(|r| *r > 0.0)
                 .map(|r| if r < 1000.0 { (r * 1000.0) as u32 } else { r as u32 });
             let depth_hint = json.get("bitDepth").and_then(Value::as_f64).filter(|b| *b > 0.0).map(|b| b as u32);
             let bitrate_hint = json.get("bitrate").and_then(Value::as_f64).filter(|k| *k > 0.0)
                 .map(|k| if k > 3000.0 { (k / 1000.0) as u32 } else { k as u32 });
-            let audio = match crate::dash::fetch_with_hints(http, &stated_url, rate_hint, depth_hint, bitrate_hint).await {
-                Err(e) if !matches!(lookup, Lookup::Refresh) && crate::stream::is_media_rejected(&e) => {
+            let decoded = if dash {
+                crate::dash::fetch_with_hints(http, &stated_url, rate_hint, depth_hint, bitrate_hint).await
+            } else {
+                crate::dash::fetch_dolby_mp4(http, &stated_url).await
+            };
+            let mut audio = match decoded {
+                Err(e) if !matches!(lookup, Lookup::Refresh | Lookup::AtmosRecheck) && crate::stream::is_media_rejected(&e) => {
                     selection.invalidate().await;
                     return Box::pin(self.stream(http, manifest, candidate, atmos, Lookup::Refresh)).await;
                 }
@@ -578,7 +694,7 @@ impl Client {
                 duration_ms: audio.duration_ms,
             };
             let mut segments = None;
-            let format = if let Some((init, urls, starts)) = audio.progressive {
+            let format = if let Some((init, urls, starts)) = audio.progressive.take() {
                 segments = Some((urls, starts));
                 Format::DashFlac { init, rate: audio.sample_rate }
             } else if audio.decoded_float {
@@ -586,7 +702,7 @@ impl Client {
             } else {
                 Format::Pcm { rate: audio.sample_rate, channels: 2 }
             };
-            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format, info, data: segments.is_none().then_some(audio.pcm), segments, selection, fallback: None };
+            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format, info, data: segments.is_none().then_some(audio), segments, selection, fallback: None };
             return Ok(Some(stream));
         }
         let Some(format) = format_of(&codec, container, mime, &stated_url, &label) else {
@@ -606,10 +722,8 @@ impl Client {
             .or_else(|| number_before(&label, "khz").map(|r| (r * 1000.0) as u32));
         let bit_depth = json.get("bitDepth").and_then(Value::as_f64).filter(|b| *b > 0.0).map(|b| b as u32)
             .or_else(|| number_before(&label, "bit").filter(|b| (8.0..=32.0).contains(b)).map(|b| b as u32));
-        let bitrate_kbps = json.get("bitrate").and_then(Value::as_f64).filter(|k| *k > 0.0).map(|k| if k > 3000.0 { (k / 1000.0) as u32 } else { k as u32 })
-            .or_else(|| number_before(&label, "kbps").map(|k| k as u32));
+        let bitrate_kbps = stated_bitrate_kbps(&json, &label);
         let duration_ms = candidate.duration.map_or(0, |s| s as u64 * 1000);
-        let atmos = candidate.atmos || json_is_atmos(&json);
         let info = Info {
             source: manifest.name.clone().unwrap_or_else(|| host_of(&self.base)),
             host: host_of(&stated_url),
@@ -619,7 +733,7 @@ impl Client {
             sample_rate,
             bit_depth,
             channels: None,
-            atmos,
+            atmos: false,
             size,
             duration_ms,
         };
@@ -636,11 +750,14 @@ impl Client {
 
     /// One `/stream` call: the addon's answer, or `Null` for a 404 — the row may
     /// still carry its own URL, which the caller reads off the candidate.
-    async fn mint(&self, http: &reqwest::Client, manifest: &Manifest, candidate: &Candidate, atmos: bool) -> anyhow::Result<Value> {
+    async fn mint(&self, http: &reqwest::Client, manifest: &Manifest, candidate: &Candidate, atmos: bool, lookup: Lookup) -> anyhow::Result<Value> {
         let mut params = manifest.defaults.clone();
         params.push(("quality".to_owned(), manifest.quality.clone()));
         if atmos {
             ask_atmos(&mut params, manifest);
+        }
+        if matches!(lookup, Lookup::AtmosRecheck) {
+            params.push(("libraryOnly".to_owned(), "1".to_owned()));
         }
         let url = self.endpoint(&["stream", &candidate.id], &params)?;
         match get_json(http, &url, STREAM_TIMEOUT, &self.quiet_until).await {
@@ -770,52 +887,95 @@ fn base_url_with(base: &str, segments: &[&str]) -> anyhow::Result<url::Url> {
 /// Bitchord addon as Monochrome too would only put the same questions to servers that
 /// answered as Bitchord addons.
 pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
+    find_notified(http, sources, track, atmos, deadline, lookup, None).await
+}
+
+pub(crate) enum FindEvent {
+    Ready(Box<Stream>),
+    Preparing(tokio::time::Instant),
+}
+
+type Verified = Arc<dyn Fn(&Info) + Send + Sync>;
+
+/// `find`, telling `on_verified` about each verified answer as it arrives, so an
+/// upgrade can show progress while the other sources are still racing. The callback
+/// sees the stream's own Info, never a speculative search row.
+async fn find_notified(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, on_verified: Option<Verified>) -> Option<Stream> {
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
+    let max_deadline = lookup_deadline(deadline, lookup);
     let (_tasks, mut found) = lookup_tasks(http, sources, track, atmos, deadline, lookup);
-    let mut lossless: Option<Stream> = None;
+    let mut best: Option<Stream> = None;
     let mut held_at: Option<tokio::time::Instant> = None;
+    let mut active_deadline = deadline;
     loop {
         // Playback gives Atmos a short grace; an upgrade can keep comparing until
         // its full lookup budget expires because audio is already playing.
-        let deadline = held_at.map_or(deadline, |t| (t + ATMOS_GRACE).min(deadline));
-        let Ok(Some(s)) = tokio::time::timeout_at(deadline, found.recv()).await else { break };
-        if s.info.atmos || (!upgrade && !atmos) {
+        let wait_until = held_at.map_or(active_deadline, |t| (t + ATMOS_GRACE).min(active_deadline));
+        let Ok(Some(event)) = tokio::time::timeout_at(wait_until, found.recv()).await else { break };
+        let s = match event {
+            FindEvent::Preparing(until) => {
+                if upgrade || matches!(lookup, Lookup::AtmosRecheck) {
+                    active_deadline = active_deadline.max(until.min(max_deadline));
+                }
+                continue;
+            }
+            FindEvent::Ready(s) => *s,
+        };
+        if let Some(notify) = &on_verified {
+            notify(&s.info);
+        }
+        if s.info.atmos || (!upgrade && !atmos && !plain_dolby(&s)) {
             log::info!("hi-res: \"{}\" plays {} ({})", track.title, s.info.badge(), s.info.host);
             return Some(s);
         }
         if upgrade {
-            if lossless.as_ref().is_none_or(|best| s.info.rung() > best.info.rung()) {
-                lossless = Some(s);
+            if best.as_ref().is_none_or(|b| s.info.rung() > b.info.rung()) {
+                best = Some(s);
             }
         } else {
-            // No Atmos answer yet: keep the finest lossless copy in case none turns up,
-            // and hand the copy it replaces to playback as a decoding fallback.
+            // No Atmos answer yet: keep the finest lossless copy in case none turns
+            // up, and hand the copy it replaces to playback as a decoding fallback.
+            // A plain Dolby bed is a fallback, not the answer, so any lossless copy
+            // outranks it.
             held_at.get_or_insert_with(tokio::time::Instant::now);
-            if lossless.as_ref().is_none_or(|best| s.info.rung() > best.info.rung()) {
+            if best.as_ref().is_none_or(|b| s.info.rung() > b.info.rung()) {
                 let mut next = s;
-                if let Some(previous) = lossless.take() {
+                if let Some(previous) = best.take() {
                     next.fallback = Some(Box::new(previous));
                 }
-                lossless = Some(next);
+                best = Some(next);
             }
         }
     }
-    if let Some(s) = &lossless {
+    if let Some(s) = &best {
         log::info!("hi-res: \"{}\" plays {} ({})", track.title, s.info.badge(), s.info.host);
     }
-    lossless
+    best
+}
+
+fn lookup_deadline(deadline: tokio::time::Instant, lookup: Lookup) -> tokio::time::Instant {
+    match lookup {
+        Lookup::Upgrade { .. } => deadline + UPGRADE_IN_PROGRESS_EXTENSION_CAP,
+        Lookup::AtmosRecheck => deadline + Duration::from_secs(60),
+        _ => deadline,
+    }
 }
 
 /// Keep lookup tasks alive while the caller consumes playable answers. Dropping
 /// the task set cancels pending requests when playback moves to another track.
-pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<Stream>) {
+pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<FindEvent>) {
     let mut tasks = tokio::task::JoinSet::new();
     let (send, found) = tokio::sync::mpsc::unbounded_channel();
     for client in sources.iter().cloned() {
         let (http, track, send) = (http.clone(), track.clone(), send.clone());
         tasks.spawn(async move {
-            match client.picks(&http, &track, atmos).await {
-                Ok(picks) => open_first(&http, &client, &picks, atmos, lookup, deadline, &send).await,
+            match client.picks(&http, &track, atmos, lookup).await {
+                Ok(picks) => {
+                    if atmos {
+                        log::info!("Atmos match {}: {} matching immersive candidates", client.host(), picks.iter().filter(|p| p.atmos).count());
+                    }
+                    open_first(&http, &client, &picks, atmos, lookup, deadline, &send).await
+                },
                 Err(e) => log::info!("hi-res {}: \"{}\": {e:#}", client.host(), track.title),
             }
         });
@@ -831,57 +991,170 @@ pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], trac
 /// beside each other for a race two of them are about to lose — an origin that
 /// proxies its own audio (rather than handing out a CDN link) exhausts under exactly
 /// that burst, and 503s for everyone until its pool recovers.
-async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[Candidate], atmos: bool, lookup: Lookup, deadline: tokio::time::Instant, found: &tokio::sync::mpsc::UnboundedSender<Stream>) {
+async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[Candidate], atmos: bool, lookup: Lookup, deadline: tokio::time::Instant, found: &tokio::sync::mpsc::UnboundedSender<FindEvent>) {
+    let max_deadline = lookup_deadline(deadline, lookup);
     let rounds: &[bool] = if atmos { &[true, false] } else { &[false] };
-    let rows: Vec<_> = rounds.iter().flat_map(|&round| candidates.iter().filter(move |c| !atmos || c.atmos == round).take(STREAM_TRIES)).collect();
+    // Only one discovered pick may start a new addon-side session.
+    let mut external = None;
+    let mut rows = Vec::new();
+    for &round in rounds {
+        let mut held = 0;
+        for c in candidates.iter().filter(|c| !atmos || c.atmos == round) {
+            if is_external(c) {
+                if external.is_none() && (!c.lossy || (atmos && c.atmos)) {
+                    external = Some(c);
+                }
+            } else if held < STREAM_TRIES {
+                rows.push(c);
+                held += 1;
+            }
+        }
+    }
+    // A cached immersive pick comes after held Atmos, before stereo. Keep
+    // ordinary external picks behind held lossless to avoid duplicate adds.
+    if let Some(pick) = external {
+        if atmos && pick.atmos {
+            rows.insert(rows.partition_point(|r| r.atmos), pick);
+        } else {
+            rows.push(pick);
+        }
+    }
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
     let mut sent_rung: Option<u8> = None;
+    let mut row_deadline = deadline;
     for (index, candidate) in rows.iter().enumerate() {
-        // A quiet period belongs to the addon, not to this row. Spend only the
-        // overall lookup budget waiting, including after a preceding row hit 429.
-        if !matches!(tokio::time::timeout_at(deadline, wait_for_quiet(&client.quiet_until)).await, Ok(Ok(()))) {
-            return;
+        // Start the longer transfer window only once a matching Atmos file
+        // exists. Playback and plain stereo searches retain their old limits.
+        let immersive = atmos && candidate.atmos;
+        let background_dolby = immersive && (upgrade || matches!(lookup, Lookup::AtmosRecheck));
+        if background_dolby {
+            // Carry the reserve through to the next row: a slow JOC file
+            // must not consume the stereo fallback's entire window.
+            row_deadline = row_deadline.max((tokio::time::Instant::now() + Duration::from_secs(90)).min(max_deadline));
+            let _ = found.send(FindEvent::Preparing(row_deadline));
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return;
-        }
-        // Reserve time for later rows while still minting only one at a time.
-        let rows_left = (rows.len() - index) as u32;
-        let even_share = remaining / rows_left;
-        // A cold stream mint can legitimately take tens of seconds. Keep time
-        // for other rows without cutting the strongest match off after 15 s.
-        let budget = if upgrade {
-            even_share.max(remaining.saturating_sub(Duration::from_secs(5) * (rows_left - 1)))
-        } else {
-            even_share
-        }.min(STREAM_TIMEOUT);
-        let attempt = client.open(http, candidate, atmos && candidate.atmos, lookup);
-        match tokio::time::timeout(budget, attempt).await {
-            Ok(Ok(Some(s))) if usable(&s) => {
-                // A send only queues the stream; decoding can still fail in
-                // `install_upgrade`, so every upgrade candidate stays available
-                // and the consumer keeps the finest one it can install.
-                let rung = s.info.rung();
-                let done = s.info.atmos || (!atmos && !upgrade);
-                if (done || upgrade || sent_rung.is_none_or(|best| rung > best)) && found.send(s).is_err() {
-                    return;
-                }
-                if done {
-                    return;
-                }
-                sent_rung = Some(sent_rung.map_or(rung, |best| best.max(rung)));
+        let mut attempt_deadline = row_deadline;
+        let mut retries = 0u32;
+        loop {
+            // A quiet period belongs to the addon, not to this row. Spend only the
+            // overall lookup budget waiting, including after a preceding row hit 429.
+            if !matches!(tokio::time::timeout_at(attempt_deadline, wait_for_quiet(&client.quiet_until)).await, Ok(Ok(()))) {
+                return;
             }
-            Ok(Err(e)) => log::info!("hi-res {}: candidate {} skipped: {e:#}", client.host(), candidate.id),
-            Err(_) => log::info!("hi-res {}: candidate {} timed out", client.host(), candidate.id),
-            Ok(_) => {}
+            let remaining = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                if retries == 0 {
+                    return;
+                }
+                break;
+            }
+            // Reserve time for later rows while still minting only one at a time.
+            // During an upgrade, an external `pick-` row may wait on a slow transfer
+            // before returning `in_progress`, so reserve a small slice for a trailing
+            // local fallback instead of halving the budget. Retries keep the same
+            // reserve: a stalled retry must leave the next row time to open.
+            let remaining_rows = (rows.len() - index) as u32;
+            let budget = if background_dolby {
+                remaining.min(Duration::from_secs(75))
+            } else if upgrade && is_external(candidate) && remaining_rows > 1 {
+                remaining.saturating_sub(Duration::from_secs(5)).max(remaining / remaining_rows).min(STREAM_TIMEOUT)
+            } else if upgrade {
+                (remaining / remaining_rows).max(remaining.saturating_sub(Duration::from_secs(5) * (remaining_rows - 1))).min(STREAM_TIMEOUT)
+            } else {
+                (remaining / remaining_rows).min(STREAM_TIMEOUT)
+            };
+            let attempt = client.open(http, candidate, immersive, lookup);
+            match tokio::time::timeout(budget, attempt).await {
+                Ok(Ok(Some(s))) if usable(&s, lookup) => {
+                    if immersive && !s.info.atmos {
+                        log::info!("Atmos {}: requested immersive audio but received {}", client.host(), s.info.badge());
+                    }
+                    // An addon can return Dolby even to a stereo request.
+                    // Keep looking for a lossless row on that upgrade pass.
+                    // A plain Dolby bed is a fallback, not the answer: at startup
+                    // keep scanning the remaining rows for a lossless copy, and
+                    // hold this one upstream for when none turns up.
+                    let rung = s.info.rung();
+                    let done = if atmos { s.info.atmos } else { !upgrade && !plain_dolby(&s) };
+                    // A send only queues the stream; decoding can still fail in
+                    // `install_upgrade`, so every upgrade candidate stays available
+                    // and the consumer keeps the finest one it can install.
+                    if (done || upgrade || sent_rung.is_none_or(|best| rung > best)) && found.send(FindEvent::Ready(Box::new(s))).is_err() {
+                        return;
+                    }
+                    if done {
+                        return;
+                    }
+                    sent_rung = Some(sent_rung.map_or(rung, |best| best.max(rung)));
+                    break;
+                }
+                Ok(Err(e)) if upgrade && retries < IN_PROGRESS_RETRIES => {
+                    if let Some(preparing) = e.downcast_ref::<InProgressError>() {
+                        retries += 1;
+                        let wait = preparing.retry_after;
+                        let now = tokio::time::Instant::now();
+                        if now + wait >= max_deadline {
+                            log::info!("hi-res {}: candidate {} still preparing past upgrade window", client.host(), candidate.id);
+                            break;
+                        }
+                        attempt_deadline = (now + wait + if background_dolby { Duration::from_secs(90) } else { STREAM_TIMEOUT }).min(max_deadline);
+                        // The extension must reach the rows after this one too:
+                        // without it, the next row starts from a deadline these
+                        // waits already spent and is never tried.
+                        row_deadline = row_deadline.max(attempt_deadline);
+                        let _ = found.send(FindEvent::Preparing(attempt_deadline));
+                        log::info!(
+                            "hi-res {}: candidate {} still preparing; retrying in {}ms ({}/{})",
+                            client.host(),
+                            preparing.pick_id.as_deref().unwrap_or(&candidate.id),
+                            wait.as_millis(),
+                            retries,
+                            IN_PROGRESS_RETRIES
+                        );
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    log::info!("hi-res {}: candidate {} skipped: {e:#}", client.host(), candidate.id);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    log::info!("hi-res {}: candidate {} skipped: {e:#}", client.host(), candidate.id);
+                    break;
+                }
+                Err(_) => {
+                    log::info!("hi-res {}: candidate {} timed out", client.host(), candidate.id);
+                    break;
+                }
+                Ok(_) => {
+                    if immersive { log::info!("Atmos {}: no usable immersive stream for this candidate", client.host()); }
+                    break;
+                }
+            }
         }
     }
 }
 
-/// The chain is lossless or Atmos; a lossy copy from an addon isn't better than YouTube.
-fn usable(stream: &Stream) -> bool {
+/// A decoded Dolby bed that is neither JOC nor lossless: playable at startup, but
+/// only as the fallback — the scan keeps looking for a preferred copy and holds
+/// this one for when none turns up.
+fn plain_dolby(s: &Stream) -> bool {
+    s.info.dolby() && !s.info.atmos && !s.info.lossless()
+}
+
+/// A decoded Dolby bed can play as a last resort at startup. It can't win
+/// an Atmos recheck or replace lossless audio.
+fn usable(stream: &Stream, lookup: Lookup) -> bool {
+    if matches!(lookup, Lookup::AtmosRecheck) {
+        return stream.info.atmos;
+    }
     stream.info.atmos || stream.info.lossless()
+        || (matches!(lookup, Lookup::Startup) && stream.info.dolby())
+}
+
+/// The addon's discovered-pick namespace: these rows can stand up a new
+/// addon-side attachment, so the whole lookup gets at most one of them.
+fn is_external(c: &Candidate) -> bool {
+    c.id.starts_with("pick-")
 }
 
 /// Health-checks a pasted link, saved or not. A link that isn't http(s) can't be a
@@ -1024,6 +1297,10 @@ fn joc_option(key: &str, entry: &Value) -> Option<(String, String)> {
 /// preference's request is for a mix, so the codec this client can decode
 /// takes its place.
 fn ask_atmos(params: &mut Vec<(String, String)>, manifest: &Manifest) {
+    if manifest.boolean_atmos && let Some((_, toggle)) = params.iter_mut().find(|(k, _)| k == "atmos") {
+        *toggle = "true".into();
+        return;
+    }
     if let Some((key, codec)) = &manifest.atmos_codec {
         params.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
         params.push((key.clone(), codec.clone()));
@@ -1037,16 +1314,36 @@ fn candidate(v: &Value) -> Option<Candidate> {
     if id.is_empty() || title.is_empty() {
         return None;
     }
+    let quality = v.get("audioQuality").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let format = v.get("format").and_then(Value::as_str).unwrap_or("").trim().to_owned();
     Some(Candidate {
         id: id.to_owned(),
         title: title.to_owned(),
         artist: v.get("artist").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
         duration: seconds(v.get("duration").unwrap_or(&Value::Null)),
-        quality: v.get("audioQuality").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
-        format: v.get("format").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
-        atmos: json_is_atmos(v),
+        quality,
+        format,
+        atmos: hints_atmos(v) || v.get("atmosCandidate").and_then(Value::as_bool) == Some(true)
+            || ["isAtmos", "isAtmosOnly"].iter().any(|key| v.get(*key).and_then(Value::as_bool) == Some(true)),
+        lossy: v.get("lossy").and_then(Value::as_bool).unwrap_or(false),
         stream_url: v.get("streamURL").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
     })
+}
+
+/// A bitrate the addon states, in kbps: a numeric field (bits per second when it
+/// counts in the millions, for the bare names whose unit is unstated) or a
+/// `… kbps` label. Bit depth and file size are deliberately not read: neither
+/// states how many bits a lossy encode spends.
+fn stated_bitrate_kbps(v: &Value, label: &str) -> Option<u32> {
+    ["bitrateKbps", "bitrate_kbps", "audioBitrate", "bitrate", "kbps"].iter().find_map(|key| {
+        let value = v.get(*key)?;
+        let kbps = value.as_f64().or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+        // Only the ambiguous bare names run the magnitude heuristic; a field
+        // that says kbps already is what it says, hi-res range included.
+        (kbps > 0.0).then(|| if matches!(*key, "bitrateKbps" | "bitrate_kbps" | "kbps") || kbps <= 3000.0 { kbps as u32 } else { (kbps / 1000.0) as u32 })
+    })
+    .or_else(|| number_before(label, "kbps").map(|k| k as u32))
+    .filter(|k| *k > 0)
 }
 
 fn seconds(v: &Value) -> Option<u32> {
@@ -1079,8 +1376,12 @@ fn json_size(v: &Value) -> u64 {
     0
 }
 
-/// A row or stream that says it's Dolby Atmos, under any of the names addons use for it.
-fn json_is_atmos(v: &Value) -> bool {
+fn dolby_codec(codec: &str) -> bool {
+    matches!(codec.to_ascii_lowercase().replace(['-', '_', ' '], "").as_str(), "ac3" | "eac3" | "ec3" | "eac3joc" | "ec3joc")
+}
+
+/// Search priority only. Plain AC-3 and E-AC-3 don't promise objects.
+fn hints_atmos(v: &Value) -> bool {
     const KEYS: [&str; 7] = ["audioMode", "audioModes", "quality", "streamQuality", "audioQuality", "format", "codec"];
     KEYS.iter().any(|key| v.get(*key).is_some_and(value_is_atmos))
 }
@@ -1089,7 +1390,7 @@ fn value_is_atmos(v: &Value) -> bool {
     match v {
         Value::String(s) => {
             let s = s.to_ascii_lowercase();
-            ["atmos", "dolby", "ac-3", "ac3", "eac3", "ec-3"].iter().any(|w| s.contains(w))
+            s.contains("atmos") || s.contains("joc")
         }
         Value::Array(items) => items.iter().any(value_is_atmos),
         _ => false,
@@ -1345,6 +1646,9 @@ fn classify(segment: &str, versions: &mut BTreeSet<String>) {
     if matches!(joined.as_str(), "albumversion" | "originalversion" | "originalmix" | "singleversion" | "radioversion" | "radioedit" | "stereoversion" | "monoversion" | "studioversion" | "fullversion" | "standardversion" | "explicitversion" | "deluxeversion" | "originaltrack") {
         return;
     }
+    if matches!(joined.as_str(), "atmosmix" | "atmosversion" | "dolbyatmosmix" | "dolbyatmosversion") {
+        return;
+    }
     for mut word in words {
         if word == "ライブ" {
             word = "live".to_owned();
@@ -1462,6 +1766,7 @@ const VERSION_WORDS: &[&str] = &[
     "remix", "remixes", "rmx", "refix", "flip", "bootleg", "mashup", "medley", "live", "concert", "unplugged", "acoustic", "instrumental", "karaoke", "vocals", "vocal",
     "acapella", "acappella", "backing", "stems", "stem", "cover", "demo", "reprise", "remake", "rework", "extended", "edit", "version", "mix", "dub", "vip", "session",
     "sessions", "reverb", "nightcore", "lofi", "orchestral", "symphonic", "part", "pt", "chapter",
+    "sped", "slowed", "speed",
 ];
 
 // ── HTTP ─────────────────────────────────────────────────────────────────
@@ -1494,12 +1799,28 @@ async fn get_json(http: &reqwest::Client, url: &str, timeout: Duration, quiet_un
             wait_for_quiet(quiet_until).await?;
             let response = http.get(url).timeout(timeout).header("Accept", "application/json").header("User-Agent", agent()).send().await.map_err(addon_err)?;
             let code = response.status();
+            let retry_after_hdr = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|s| retry_after(s, std::time::SystemTime::now()));
             if code == reqwest::StatusCode::NOT_FOUND {
+                // The search row's own URL is still worth opening; don't wait
+                // the request out on a body the server never sends.
+                let body = match tokio::time::timeout(NOT_FOUND_BODY_BOUND, response.text()).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(_)) | Err(_) => String::new(),
+                };
+                if let Some(preparing) = parse_in_progress(code, retry_after_hdr, &body) {
+                    return Err(preparing.into());
+                }
                 anyhow::bail!("not found");
             }
             if code.is_success() {
                 let bytes = response.bytes().await.map_err(addon_err)?;
                 anyhow::ensure!(!bytes.is_empty(), "the addon answered with nothing");
+                if code == reqwest::StatusCode::ACCEPTED
+                    && let Ok(text) = std::str::from_utf8(&bytes)
+                    && let Some(preparing) = parse_in_progress(code, retry_after_hdr, text)
+                {
+                    return Err(preparing.into());
+                }
                 return Ok(serde_json::from_slice(&bytes)?);
             }
             // A refusal of this app's own name: the release line's agent is asked once,
@@ -1517,9 +1838,8 @@ async fn get_json(http: &reqwest::Client, url: &str, timeout: Duration, quiet_un
                 // Retry-After is in seconds; without it, double the wait per retry.
                 // Only the generated backoff is capped; the lookup deadline still
                 // bounds playback's wait when a server asks for a longer pause.
-                let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|s| retry_after(s, std::time::SystemTime::now()));
                 let backoff = THROTTLE_BASE * (1 << attempt);
-                let wait = retry_after.unwrap_or(backoff.min(THROTTLE_CAP));
+                let wait = retry_after_hdr.unwrap_or(backoff.min(THROTTLE_CAP));
                 let mut quiet = quiet_until.lock().await;
                 // None blocks the addon until it is recreated: a delay the clock
                 // can't represent must not turn into an immediate retry.
@@ -1533,6 +1853,9 @@ async fn get_json(http: &reqwest::Client, url: &str, timeout: Duration, quiet_un
             let body = response.text().await.unwrap_or_default();
             if let Some(msg) = auth_answer(&body) {
                 return Err(AuthError { status: code, message: msg }.into());
+            }
+            if let Some(preparing) = parse_in_progress(code, retry_after_hdr, &body) {
+                return Err(preparing.into());
             }
             if code.is_server_error() {
                 // A server having a bad minute (the Android app's AddonUnavailable), not a
@@ -1590,6 +1913,53 @@ fn retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
     }
     let date = httpdate::parse_http_date(value).ok()?;
     Some(date.duration_since(now).unwrap_or_default())
+}
+
+#[derive(Debug)]
+struct InProgressError {
+    retry_after: Duration,
+    pick_id: Option<String>,
+}
+
+impl std::fmt::Display for InProgressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "recording still preparing (retry after {}ms)", self.retry_after.as_millis())
+    }
+}
+
+impl std::error::Error for InProgressError {}
+
+/// Recognizes an addon's structured "still preparing" answer (503, 404, or 202 with
+/// JSON `{"reason": "in_progress", ...}`), distinct from a terminal miss or server fault.
+fn parse_in_progress(code: reqwest::StatusCode, header_retry: Option<Duration>, body: &str) -> Option<InProgressError> {
+    if !matches!(code, reqwest::StatusCode::SERVICE_UNAVAILABLE | reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::ACCEPTED) {
+        return None;
+    }
+    let json: Value = serde_json::from_str(body).ok()?;
+    if json.get("reason").and_then(Value::as_str) != Some("in_progress") {
+        return None;
+    }
+    let retry_after = json
+        .get("retryAfterMs")
+        .and_then(Value::as_f64)
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .map(|ms| Duration::from_millis(ms.round() as u64))
+        .or_else(|| {
+            json.get("retryAfter")
+                .and_then(Value::as_f64)
+                .filter(|secs| secs.is_finite() && *secs > 0.0)
+                .map(|secs| Duration::from_millis((secs * 1000.0).round() as u64))
+        })
+        .or(header_retry)
+        .unwrap_or(IN_PROGRESS_DEFAULT_WAIT)
+        .clamp(IN_PROGRESS_MIN_WAIT, IN_PROGRESS_MAX_WAIT);
+    let pick_id = json
+        .get("pickId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(InProgressError { retry_after, pick_id })
 }
 
 #[derive(Debug)]
@@ -1690,6 +2060,38 @@ mod tests {
                 tokio::spawn(async move {
                     let (status, headers, body) = response.await;
                     let response = format!("HTTP/1.1 {status} Test\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), if head { "" } else { &body });
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (base, server)
+    }
+
+    /// Like `serve`, but hands the responder the whole request target (path and
+    /// query), for the tests that check what the addon is actually asked.
+    async fn serve_target<F, R>(respond: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String) -> R + Send + 'static,
+        R: Future<Output = (u16, String)> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut reader = BufReader::new(&mut socket);
+                let mut request = String::new();
+                if reader.read_line(&mut request).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let target = request.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" {
+                    header.clear();
+                }
+                let response = respond(target);
+                tokio::spawn(async move {
+                    let (status, body) = response.await;
+                    let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                     let _ = socket.write_all(response.as_bytes()).await;
                 });
             }
@@ -1814,6 +2216,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stalled_404_body_is_a_plain_miss() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request = String::new();
+            if reader.read_line(&mut request).await.unwrap_or(0) == 0 { return; }
+            let mut header = String::new();
+            while reader.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" { header.clear(); }
+            // Headers promise a body that never arrives.
+            socket.write_all(b"HTTP/1.1 404 Test\r\nContent-Length: 128\r\n\r\n").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let quiet = tokio::sync::Mutex::new(Some(tokio::time::Instant::now()));
+        let started = tokio::time::Instant::now();
+        let err = get_json(&http, &base, REQUEST_TIMEOUT, &quiet).await.unwrap_err();
+        assert_eq!(err.to_string(), "not found");
+        assert!(started.elapsed() < Duration::from_secs(5), "a stalled body must not be waited out");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn retry_after_beyond_five_minutes_is_kept_in_full() {
         let (base, server) = serve_with_headers(|_, _| std::future::ready((429, "Retry-After: 600\r\n", String::new()))).await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1878,6 +2304,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stereo_upgrade_ignores_an_unverified_atmos_label() {
+        let (base, server) = serve(|path, _| async move {
+            let body = match path.as_str() {
+                "/manifest.json" => r#"{"id":"test"}"#,
+                "/stream/first" => r#"{"url":"https://example.invalid/a.m4a","format":"m4a","codec":"aac","size":4096,"audioMode":"Atmos"}"#,
+                "/stream/second" => r#"{"url":"https://example.invalid/b.flac","format":"flac","size":4096}"#,
+                _ => panic!("unexpected addon request: {path}"),
+            };
+            (200, body.to_owned())
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let rows = ["first", "second"].map(|id| candidate(&serde_json::json!({"id":id,"title":"Test Song"})).unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        open_first(&http, &client, &rows, false, Lookup::Upgrade { fresh: true }, deadline, &send).await;
+        assert!(matches!(answers.try_recv(), Ok(FindEvent::Ready(s)) if !s.info.atmos && s.info.lossless()));
+        assert!(answers.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn stalled_first_row_leaves_time_to_compare_later_upgrade_rows() {
         let (base, server) = serve(|path, _| async move {
             let body = match path.as_str() {
@@ -1896,10 +2344,141 @@ mod tests {
             let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
             tokio::time::timeout_at(deadline, open_first(&http, &client, &rows, atmos, Lookup::Upgrade { fresh: true }, deadline, &send)).await.unwrap();
-            assert_eq!(answers.try_recv().unwrap().info.rung(), 1);
-            assert_eq!(answers.try_recv().unwrap().info.rung(), 2);
+            let FindEvent::Ready(first) = answers.try_recv().unwrap() else { panic!("expected stream") };
+            let FindEvent::Ready(second) = answers.try_recv().unwrap() else { panic!("expected stream") };
+            assert_eq!(first.info.rung(), 1);
+            assert_eq!(second.info.rung(), 2);
             assert!(answers.try_recv().is_err());
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stereo_retry_extension_reaches_the_next_row() {
+        // Row "slow" answers in_progress once with a wait longer than the whole
+        // lookup's deadline, then a plain 404: only the deadline extension the
+        // retry earns can leave the "cd" row any window to answer with its FLAC.
+        let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cd_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (s_hits, c_hits) = (slow_hits.clone(), cd_hits.clone());
+        let (base, server) = serve(move |path, _| {
+            let s_hits = s_hits.clone();
+            let c_hits = c_hits.clone();
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                    "/stream/slow" => {
+                        if s_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (503, r#"{"reason":"in_progress","retryAfterMs":150,"pickId":"slow"}"#.to_owned())
+                        } else {
+                            (404, r#"{"error":"gone"}"#.to_owned())
+                        }
+                    }
+                    "/stream/cd" => {
+                        c_hits.fetch_add(1, Ordering::SeqCst);
+                        (200, r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#.to_owned())
+                    }
+                    _ => panic!("unexpected addon request: {path}"),
+                }
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let rows = ["slow", "cd"].map(|id| candidate(&serde_json::json!({"id":id,"title":"Test Song"})).unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        open_first(&http, &client, &rows, false, Lookup::Upgrade { fresh: true }, deadline, &send).await;
+        let stream = loop {
+            match answers.try_recv() {
+                Ok(FindEvent::Ready(stream)) => break *stream,
+                // The retry's extension is announced before the FLAC arrives.
+                Ok(FindEvent::Preparing(_)) => continue,
+                Err(_) => panic!("the cd row's FLAC should be reached"),
+            }
+        };
+        assert_eq!(stream.url, "https://example.invalid/cd.flac");
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(cd_hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_retry_leaves_time_for_the_next_row() {
+        // Row "slow" answers in_progress once, then stalls on the retry. The retry's
+        // budget must keep a slice of the extended window for "cd"; otherwise the
+        // timeout spends all of it and the next row never reaches `client.open`.
+        let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cd_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_hit = Arc::new(tokio::sync::Notify::new());
+        let cd_hit = Arc::new(tokio::sync::Notify::new());
+        let (s_hits, c_hits) = (slow_hits.clone(), cd_hits.clone());
+        let (retry, cd_notify) = (retry_hit.clone(), cd_hit.clone());
+        let (base, server) = serve(move |path, _| {
+            let s_hits = s_hits.clone();
+            let c_hits = c_hits.clone();
+            let (retry, cd_notify) = (retry.clone(), cd_notify.clone());
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                    "/stream/slow" => {
+                        if s_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (503, r#"{"reason":"in_progress","retryAfterMs":150,"pickId":"slow"}"#.to_owned())
+                        } else {
+                            retry.notify_one();
+                            std::future::pending::<(u16, String)>().await
+                        }
+                    }
+                    "/stream/cd" => {
+                        c_hits.fetch_add(1, Ordering::SeqCst);
+                        cd_notify.notify_one();
+                        (200, r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#.to_owned())
+                    }
+                    _ => panic!("unexpected addon request: {path}"),
+                }
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let rows = ["slow", "cd"].map(|id| candidate(&serde_json::json!({"id":id,"title":"Test Song"})).unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        // Once the retry is in flight, freeze and jump the clock past its timeout.
+        // Hold auto-advance while loopback HTTP is in flight: otherwise it jumps to
+        // the next timeout before the server can answer. The blocking task also
+        // bounds the test in real time so a regression fails instead of hanging.
+        let (timeout_tx, mut timeout_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let clock_guard = tokio::task::spawn_blocking(move || {
+            if stop_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = timeout_tx.send(());
+            }
+        });
+        let lookup = tokio::spawn(async move {
+            open_first(&http, &client, &rows, false, Lookup::Upgrade { fresh: true }, deadline, &send).await;
+        });
+        retry_hit.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(40)).await;
+        tokio::select! {
+            _ = cd_hit.notified() => {}
+            _ = &mut timeout_rx => panic!("the cd row's FLAC should be reached after the stalled retry"),
+        }
+        tokio::select! {
+            result = lookup => result.unwrap(),
+            _ = &mut timeout_rx => panic!("the cd row's FLAC should be reached after the stalled retry"),
+        }
+        let _ = stop_tx.send(());
+        let _ = clock_guard.await;
+        let stream = loop {
+            match answers.try_recv() {
+                Ok(FindEvent::Ready(stream)) => break *stream,
+                Ok(FindEvent::Preparing(_)) => continue,
+                Err(_) => panic!("the cd row's FLAC should be reached after the stalled retry"),
+            }
+        };
+        assert_eq!(stream.url, "https://example.invalid/cd.flac");
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(cd_hits.load(Ordering::SeqCst), 1);
         server.abort();
     }
 
@@ -1948,8 +2527,10 @@ mod tests {
         let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         tokio::time::timeout_at(deadline, open_first(&http, &client, &rows, true, Lookup::Playback, deadline, &send)).await.unwrap();
-        assert_eq!(answers.try_recv().unwrap().info.rung(), 1);
-        assert_eq!(answers.try_recv().unwrap().info.rung(), 2);
+        let FindEvent::Ready(first) = answers.try_recv().unwrap() else { panic!("expected stream") };
+        let FindEvent::Ready(second) = answers.try_recv().unwrap() else { panic!("expected stream") };
+        assert_eq!(first.info.rung(), 1);
+        assert_eq!(second.info.rung(), 2);
         assert!(answers.try_recv().is_err());
         server.abort();
     }
@@ -1984,7 +2565,8 @@ mod tests {
         let extended = now + Duration::from_millis(500);
         *client.quiet_until.lock().await = Some(extended);
         tokio::time::timeout_at(deadline, find).await.unwrap();
-        assert_eq!(answers.try_recv().unwrap().url, "https://example.invalid/first.flac");
+        let FindEvent::Ready(first) = answers.try_recv().unwrap() else { panic!("expected stream") };
+        assert_eq!(first.url, "https://example.invalid/first.flac");
         assert!(requests.try_recv().unwrap() >= extended);
         server.abort();
     }
@@ -2081,7 +2663,7 @@ mod tests {
         assert!(shared.is_complete(), "{:?}", shared.error());
         assert_eq!(old_requests.load(Ordering::SeqCst), 2);
         assert_eq!(mints.load(Ordering::SeqCst), 3);
-        assert!(client.streams.lock().await.get(&("song".into(), false)).is_none());
+        assert!(client.streams.lock().await.get(&("song".to_owned(), false)).is_none());
         server.abort();
     }
 
@@ -2150,7 +2732,7 @@ mod tests {
                         match stage {
                             1 => r#"{"url":"https://example.invalid/fine.flac","format":"flac","size":4096,"bitDepth":24}"#,
                             2 => r#"{"url":"https://example.invalid/fine.flac?refreshed","format":"flac","size":4096,"bitDepth":24}"#,
-                            _ => r#"{"url":"https://example.invalid/atmos.m4a","format":"m4a","size":4096,"audioMode":"Atmos"}"#,
+                            _ => r#"{"url":"https://example.invalid/atmos.m4a","format":"m4a","codec":"aac","size":4096,"audioMode":"Atmos"}"#,
                         }
                     }
                     _ => panic!("unexpected addon request: {path}"),
@@ -2185,11 +2767,202 @@ mod tests {
         assert_eq!(refreshed.url, "https://example.invalid/fine.flac?refreshed");
         assert_eq!(refreshed.size, upgrade.size);
         release_fine.send(3).unwrap();
-        // A later playback of the same track: the cached answers have gone stale by
-        // then, so the addons are asked again and the Atmos answer (stage 3) wins.
+        // The new answer claims Atmos but delivers AAC. Keep the FLAC.
         let addons = ["fast", "fine"].map(|name| Arc::new(Client::new(&format!("{base}/{name}")).unwrap()));
         let playback = find(&http, &addons, &track, true, tokio::time::Instant::now() + Duration::from_secs(5), Lookup::Playback).await.unwrap();
-        assert_eq!(playback.info.rung(), 3);
+        assert_eq!(playback.url, format!("{base}/fast.flac"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_upgrade_checks_new_atmos_rows_without_trusting_the_label() {
+        let cached_atmos = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (opened, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (base, server) = serve({
+            let cached_atmos = cached_atmos.clone();
+            move |path, _| std::future::ready(match path.as_str() {
+                "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                "/search" => {
+                    let mut tracks = vec![serde_json::json!({"id":"flac","title":"Test Song","artist":"Test Artist","quality":"Lossless"})];
+                    if cached_atmos.load(std::sync::atomic::Ordering::Relaxed) {
+                        tracks.push(serde_json::json!({"id":"atmos","title":"Test Song (Dolby Atmos Mix)","artist":"Test Artist","audioMode":"Dolby Atmos"}));
+                    }
+                    (200, serde_json::json!({"tracks":tracks}).to_string())
+                }
+                "/stream/flac" => (200, r#"{"url":"https://example.invalid/test.flac","format":"flac","size":4096}"#.to_owned()),
+                "/stream/atmos" => {
+                    opened.send(()).unwrap();
+                    (200, r#"{"url":"https://example.invalid/test.m4a","format":"m4a","codec":"aac","size":4096,"audioMode":"Dolby Atmos"}"#.to_owned())
+                }
+                _ => panic!("unexpected addon request: {path}"),
+            })
+        }).await;
+        let sources = [Arc::new(Client::new(&base).unwrap())];
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+        let flac = find(&http, &sources, &track, true, deadline(), Lookup::Playback).await.unwrap();
+        assert!(flac.info.lossless());
+        assert!(!flac.info.atmos);
+        cached_atmos.store(true, std::sync::atomic::Ordering::Relaxed);
+        let upgraded = find(&http, &sources, &track, true, deadline(), Lookup::Upgrade { fresh: true }).await.unwrap();
+        assert!(requests.try_recv().is_ok(), "fresh upgrade should search again after FLAC starts");
+        assert!(!upgraded.info.atmos && upgraded.info.lossless());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn atmos_recheck_only_opens_an_atmos_copy_already_in_the_library() {
+        let (requests, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (base, server) = serve_target(move |target| {
+            let path = target.split('?').next().unwrap_or("");
+            let result = match path {
+                "/manifest.json" => (200, r#"{"id":"test","libraryOnlySearch":true}"#),
+                "/search" => (200, r#"{"tracks":[
+                    {"id":"flac","title":"Test Song","quality":"Lossless"},
+                    {"id":"pick-external","title":"Test Song","audioMode":"Dolby Atmos"},
+                    {"id":"wrong","title":"Test Song (Live)","audioMode":"Dolby Atmos"},
+                    {"id":"atmos","title":"Test Song","audioMode":"Dolby Atmos"}
+                ]}"#),
+                "/stream/atmos" => (200, r#"{"url":"https://example.invalid/atmos.m4a","format":"m4a","codec":"aac","size":4096,"audioMode":"Dolby Atmos"}"#),
+                _ => (404, ""),
+            };
+            requests.send(target).unwrap();
+            std::future::ready((result.0, result.1.to_owned()))
+        }).await;
+        let sources = [Arc::new(Client::new(&base).unwrap())];
+        let track = crate::model::Track { title: "Test Song".into(), ..Default::default() };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(find(&http, &sources, &track, true, deadline, Lookup::AtmosRecheck).await.is_none());
+        assert_eq!(seen.try_recv().unwrap().split('?').next(), Some("/manifest.json"));
+        let search = seen.try_recv().unwrap();
+        assert!(search.contains("libraryOnly=1") && search.contains("atmos=auto"));
+        let stream = seen.try_recv().unwrap();
+        assert!(stream.starts_with("/stream/atmos?") && stream.contains("libraryOnly=1"));
+        assert!(seen.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unusable_atmos_answer_keeps_the_same_songs_stereo_option() {
+        let (base, server) = serve_target(|target| {
+            let body = match target.split('?').next().unwrap() {
+                "/manifest.json" => r#"{"id":"com.nullbeat.addon.test","settings":[{"key":"atmos","type":"toggle"}]}"#,
+                "/search" if target.contains("atmos=true") => r#"{"tracks":[{"id":"a","title":"Song","isAtmos":true}]}"#,
+                "/search" => r#"{"tracks":[{"id":"a","title":"Song","format":"flac"}]}"#,
+                "/stream/a" if target.contains("atmos=true") => r#"{"url":"https://example.invalid/a.m4a","codec":"aac","size":4096,"audioMode":"Atmos"}"#,
+                "/stream/a" => r#"{"url":"https://example.invalid/a.flac","format":"flac","size":4096}"#,
+                _ => panic!("unexpected request"),
+            };
+            std::future::ready((200, body.to_owned()))
+        }).await;
+        let sources = [Arc::new(Client::new(&base).unwrap())];
+        let track = crate::model::Track { title: "Song".into(), ..Default::default() };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let found = find(&http, &sources, &track, true, tokio::time::Instant::now() + Duration::from_secs(3), Lookup::Startup).await;
+        assert!(found.is_some_and(|s| s.info.lossless() && !s.info.atmos));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nullbeat_uses_one_boolean_for_search_stream_and_refresh() {
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (base, server) = serve_target(move |target| {
+            let body = match target.split('?').next().unwrap() {
+                "/manifest.json" => r#"{"id":"com.nullbeat.addon.test","settings":[{"key":"quality","default":"max","options":[{"value":"max"},{"value":"lossless"}]},{"key":"atmos","type":"toggle","default":true}]}"#,
+                "/search" if target.contains("atmos=true") => r#"{"tracks":[{"id":"a","title":"Song","isAtmosOnly":true}]}"#,
+                "/search" => r#"{"tracks":[]}"#,
+                "/stream/a" => r#"{"url":"https://example.invalid/song.flac","size":4096,"format":"flac","audioMode":"DOLBY_ATMOS"}"#,
+                _ => panic!("unexpected request"),
+            };
+            sent.send(target).unwrap();
+            std::future::ready((200, body.to_owned()))
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track { title: "Song".into(), ..Default::default() };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let s = find(&http, &[client], &track, true, tokio::time::Instant::now() + Duration::from_secs(4), Lookup::Startup).await.unwrap();
+        assert!(!s.info.atmos && s.info.lossless());
+        s.selection.refresh(&http).await.unwrap();
+        let mut flags = vec![];
+        while let Ok(path) = seen.try_recv() {
+            if path.starts_with("/manifest.json") { continue; }
+            let query = path.split_once('?').unwrap().1;
+            assert_eq!(query.matches("atmos=").count(), 1, "{query}");
+            assert!(query.contains("quality=max"));
+            flags.push(query.contains("atmos=true"));
+        }
+        assert_eq!(flags, [true, false, true, true]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dolby_retries_transient_media_failure_before_decoding() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::default());
+        let (base, server) = serve(move |_, _| std::future::ready(
+            if hits.fetch_add(1, Ordering::Relaxed) == 0 { (503, String::new()) } else { (200, "not audio".to_owned()) }
+        )).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = crate::dash::fetch_dolby_mp4(&http, &format!("{base}/track.m4a")).await.err().unwrap();
+        assert!(err.to_string().contains("no Dolby syncframes"), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nullbeat_fmp4_and_external_atmos_precede_flac() {
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (base, server) = serve(move |path, origin| {
+            tx.send(path.clone()).unwrap();
+            std::future::ready(match path.as_str() {
+                "/manifest.json" => (200, r#"{"id":"test"}"#.into()),
+                "/search" => (200, r#"{"tracks":[{"id":"held","title":"Song","format":"flac"},{"id":"pick-a","title":"Song","atmosCandidate":true,"format":"m4a"}]}"#.into()),
+                "/stream/pick-a" => (200, serde_json::json!({
+                    "url":format!("{origin}/audio"), "codec":"eac3_joc", "container":"fmp4",
+                    "format":"m4a", "audioMode":"DOLBY_ATMOS"
+                }).to_string()),
+                "/audio" => (200, "malformed media".into()),
+                "/stream/held" => (200, r#"{"url":"https://example.invalid/ok.flac","size":4096,"format":"flac"}"#.into()),
+                _ => (404, String::new()),
+            })
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track { title: "Song".into(), ..Default::default() };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let lookup = Lookup::Upgrade { fresh: true };
+        let result = find(&http, &[client], &track, true, tokio::time::Instant::now() + Duration::from_secs(5), lookup).await.unwrap();
+        assert!(result.info.lossless());
+        let mut paths = vec![];
+        while let Ok(p) = seen.try_recv() {
+            if p.starts_with("/stream/") || p == "/audio" { paths.push(p); }
+        }
+        assert_eq!(paths, ["/stream/pick-a", "/audio", "/stream/held"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_eac3_m4a_reaches_the_dolby_decoder() {
+        let (base, server) = serve(move |path, origin| std::future::ready(match path.as_str() {
+            "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+            "/stream/atmos" => (200, serde_json::json!({
+                "url": format!("{origin}/track.m4a"), "codec":"eac3-joc", "container":"mp4",
+                "format":"eac3-joc", "manifest":"none", "audioMode":"DOLBY_ATMOS",
+            }).to_string()),
+            "/track.m4a" => (200, "This body contains no Dolby audio.".to_owned()),
+            _ => (404, String::new()),
+        })).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let row = candidate(&serde_json::json!({"id":"atmos","title":"Song","audioMode":"DOLBY_ATMOS"})).unwrap();
+        let err = match client.open(&http, &row, true, Lookup::Startup).await {
+            Err(err) => err,
+            _ => panic!("malformed audio was accepted"),
+        };
+        assert!(err.to_string().contains("no Dolby syncframes"), "{err}");
         server.abort();
     }
 
@@ -2327,7 +3100,9 @@ mod tests {
             defaults: vec![("atmos_codec".to_owned(), "off".to_owned())],
             quality: TIER.to_owned(),
             atmos_codec: Some(("atmos_codec".to_owned(), "eac3_joc".to_owned())),
+            boolean_atmos: false,
             auth: false,
+            library_only_search: false,
         };
         let mut params = manifest.defaults.clone();
         ask_atmos(&mut params, &manifest);
@@ -2335,7 +3110,7 @@ mod tests {
         assert!(params.contains(&("atmos_codec".to_owned(), "eac3_joc".to_owned())));
         assert!(!params.contains(&("atmos_codec".to_owned(), "off".to_owned())));
 
-        let plain = Manifest { name: None, defaults: Vec::new(), quality: TIER.to_owned(), atmos_codec: None, auth: false };
+        let plain = Manifest { name: None, defaults: Vec::new(), quality: TIER.to_owned(), atmos_codec: None, boolean_atmos: false, auth: false, library_only_search: false };
         let mut params = plain.defaults.clone();
         ask_atmos(&mut params, &plain);
         assert_eq!(params, vec![("atmos".to_owned(), "auto".to_owned())]);
@@ -2347,6 +3122,19 @@ mod tests {
         assert_eq!(number_before("Hi-Res FLAC 24-bit 96 kHz", "bit"), Some(24.0));
         assert_eq!(number_before("320 kbps", "kbps"), Some(320.0));
         assert_eq!(number_before("lossless", "kbps"), None);
+    }
+
+    #[test]
+    fn explicit_kbps_fields_keep_their_magnitude() {
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrateKbps": 4608}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrate_kbps": 9216}), ""), Some(9216));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"kbps": 4608}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrate": 4608000}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"audioBitrate": 4608000}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrate": 320}), ""), Some(320));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrateKbps": 0}), ""), None);
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({"bitrateKbps": 4608, "bitrate": 999}), ""), Some(4608));
+        assert_eq!(stated_bitrate_kbps(&serde_json::json!({}), "1411 kbps"), Some(1411));
     }
 
     #[test]
@@ -2365,6 +3153,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            lossy: false,
             stream_url: None,
         };
         let pick = |title: &str| rank(vec![target(title)], "Call Me Maybe", "Carly Rae Jepsen", Some(202), false).len();
@@ -2383,6 +3172,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            lossy: false,
             stream_url: None,
         };
         let pick = |title: &str| rank(vec![row(title)], "アイドル", "YOASOBI", Some(200), false).len();
@@ -2457,6 +3247,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            lossy: false,
             stream_url: None,
         };
         score(&row, title, artist, None, false).is_some()
@@ -2472,6 +3263,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            lossy: false,
             stream_url: None,
         };
         let pick = |artist: &str| rank(vec![row(artist)], "Call Me Maybe", "Carly Rae Jepsen", Some(202), false).len();
@@ -2491,6 +3283,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            lossy: false,
             stream_url: None,
         };
         assert!(rank(vec![row("Guest")], "Song", "Primary, Guest", Some(200), false).is_empty());
@@ -2510,6 +3303,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            lossy: false,
             stream_url: None,
         };
         let pick = |secs: u32| rank(vec![row(secs)], "Call Me Maybe", "Carly Rae Jepsen", Some(202), false).len();
@@ -2528,6 +3322,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos,
+            lossy: false,
             stream_url: None,
         };
         let rows = vec![row("plain", "Carly Rae Jepsen", false), row("atmos", "Carly Jepsen", true)];
@@ -2556,6 +3351,10 @@ mod tests {
         assert_eq!(info("FLAC", Some(44_100), Some(16)).badge(), "Lossless");
         assert_eq!(info("FLAC", Some(96_000), Some(24)).badge(), "Hi-Res Lossless");
         assert_eq!(info("MP3", None, None).badge(), "High");
+        let plus = Info { bitrate_kbps: Some(769), ..info("E-AC-3", Some(48_000), None) };
+        assert_eq!(plus.badge(), "Dolby Digital Plus");
+        assert_eq!(plus.rung(), 0);
+        assert_eq!(info("AC-3", Some(48_000), None).badge(), "Dolby Digital");
         let atmos = Info { atmos: true, ..info("EAC3", None, None) };
         assert_eq!(atmos.badge(), "Dolby Atmos");
     }
@@ -2588,12 +3387,72 @@ mod tests {
         assert_eq!(flac.rung(), flac.rung()); // a same-tier answer is the same rung
     }
 
+    fn test_info(codec: &str, bitrate_kbps: Option<u32>) -> Info {
+        Info {
+            source: "Addon".into(),
+            host: "example".into(),
+            codec: codec.into(),
+            quality: String::new(),
+            bitrate_kbps,
+            sample_rate: None,
+            bit_depth: None,
+            channels: None,
+            atmos: false,
+            size: 1,
+            duration_ms: 1,
+        }
+    }
+
+    #[test]
+    fn sped_up_and_slowed_copies_are_other_recordings() {
+        assert!(!matches_addon_row("Water", "Artist", "Water (Sped Up)", "Artist"));
+        assert!(!matches_addon_row("Water", "Artist", "Water (Slowed + Reverb)", "Artist"));
+        assert!(matches_addon_row("Water (Sped Up)", "Artist", "Water (Sped Up)", "Artist"));
+    }
+
+    #[test]
+    fn a_lossless_label_does_not_make_a_lossy_codec_lossless() {
+        let labelled = Info { quality: "LOSSLESS".into(), bit_depth: Some(24), ..test_info("MP3", Some(320)) };
+        assert!(!labelled.lossless());
+        assert_eq!(labelled.rung(), 0);
+    }
+
+    #[test]
+    fn a_plain_dolby_bed_is_a_fallback_not_the_answer() {
+        // The composition both early returns gate on: a Dolby bed that is neither
+        // JOC nor lossless keeps the stereo startup scan going, while a verified
+        // Atmos rendition and any lossless copy stay the answer they were.
+        let stream = |info: Info| Stream {
+            url: "https://example.invalid/x".into(),
+            size: 1,
+            duration_ms: 1,
+            format: Format::Pcm { rate: 48_000, channels: 2 },
+            info,
+            data: None,
+            segments: None,
+            selection: Selection {
+                client: Arc::new(Client::new("http://127.0.0.1:9/").unwrap()),
+                candidate: candidate(&serde_json::json!({"id":"x","title":"Test Song"})).unwrap(),
+                atmos: false,
+                revision: 0,
+                refreshed: false,
+            },
+            fallback: None,
+        };
+        assert!(plain_dolby(&stream(test_info("E-AC-3", None))));
+        assert!(!plain_dolby(&stream(Info { atmos: true, ..test_info("EAC3", None) })));
+        assert!(!plain_dolby(&stream(test_info("FLAC", None))));
+        assert!(!plain_dolby(&stream(test_info("MP3", Some(320)))));
+    }
+
     #[test]
     fn atmos_rows_are_read_off_the_names_addons_use() {
-        let row = |json: Value| json_is_atmos(&json);
+        let row = |json: Value| hints_atmos(&json);
         assert!(row(serde_json::json!({"audioMode": "DOLBY_ATMOS"})));
         assert!(row(serde_json::json!({"audioModes": ["STEREO", "DOLBY_ATMOS"]})));
         assert!(row(serde_json::json!({"quality": "E-AC-3 JOC"})));
+        assert!(!row(serde_json::json!({"codec":"ec-3","quality":"Dolby Digital Plus"})));
+        assert!(!row(serde_json::json!({"codec":"ac-3","quality":"Dolby Digital"})));
         assert!(!row(serde_json::json!({"audioMode": "STEREO", "format": "FLAC"})));
     }
 
@@ -2621,6 +3480,419 @@ mod tests {
         assert!(auth_answer("not json").is_none());
     }
 
+    #[tokio::test]
+    async fn in_progress_upgrade_retries_same_pick_and_notifies_only_after_verified() {
+        let search_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verified_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (s_hits, st_hits) = (search_hits.clone(), stream_hits.clone());
+        let (base, server) = serve_with_headers(move |path, origin| {
+            let s_hits = s_hits.clone();
+            let st_hits = st_hits.clone();
+            let audio_url = format!("{origin}/track.flac");
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, "", r#"{"id":"test","name":"TorBox"}"#.to_owned()),
+                    "/search" => {
+                        s_hits.fetch_add(1, Ordering::SeqCst);
+                        (200, "", r#"{"tracks":[{"id":"pick-slow","title":"Test Song","artist":"Test Artist","audioQuality":"LOSSLESS","format":"flac"}]}"#.to_owned())
+                    }
+                    "/stream/pick-slow" => {
+                        let n = st_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n < 3 {
+                            (
+                                503,
+                                "Retry-After: 1\r\n",
+                                serde_json::json!({
+                                    "error": "Recording still preparing",
+                                    "reason": "in_progress",
+                                    "retryAfter": 1,
+                                    "retryAfterMs": 120,
+                                    "pickId": "pick-slow"
+                                }).to_string(),
+                            )
+                        } else {
+                            (200, "", serde_json::json!({"url": audio_url, "format": "flac", "size": 65536, "bitDepth": 16, "sampleRate": 44100}).to_string())
+                        }
+                    }
+                    _ => (404, "", r#"{"error":"unexpected"}"#.to_owned()),
+                }
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let v_hits = verified_hits.clone();
+        let st_check = stream_hits.clone();
+        let on_verified: Arc<dyn Fn(&Info) + Send + Sync> = Arc::new(move |_| {
+            // Verified callback must fire only once the 3rd attempt returned a real stream.
+            assert_eq!(st_check.load(Ordering::SeqCst), 3);
+            v_hits.fetch_add(1, Ordering::SeqCst);
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let found = find_notified(
+            &http,
+            std::slice::from_ref(&client),
+            &track,
+            false,
+            deadline,
+            Lookup::Upgrade { fresh: false },
+            Some(on_verified),
+        ).await;
+        let stream = found.expect("slow Soulseek pick should succeed on second retry");
+        assert_eq!(stream.info.codec, "FLAC");
+        assert_eq!(stream_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(verified_hits.load(Ordering::SeqCst), 1);
+        assert!(search_hits.load(Ordering::SeqCst) <= 2); // primary + title-only search once, never re-searched on retry
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn terminal_404_and_plain_503_do_not_retry() {
+        for (status, body) in [
+            (404u16, r#"{"error":"Cached recording unavailable"}"#),
+            (503u16, r#"{"error":"upstream down"}"#),
+        ] {
+            let stream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let st_hits = stream_hits.clone();
+            let (base, server) = serve(move |path, _| {
+                let st_hits = st_hits.clone();
+                let body = body.to_owned();
+                async move {
+                    match path.as_str() {
+                        "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                        "/search" => (200, r#"{"tracks":[{"id":"pick-dead","title":"Test Song","artist":"Test Artist","audioQuality":"LOSSLESS","format":"flac"}]}"#.to_owned()),
+                        "/stream/pick-dead" => {
+                            st_hits.fetch_add(1, Ordering::SeqCst);
+                            (status, body)
+                        }
+                        _ => (404, "{}".to_owned()),
+                    }
+                }
+            }).await;
+            let client = Arc::new(Client::new(&base).unwrap());
+            let track = crate::model::Track {
+                title: "Test Song".into(),
+                artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+                ..Default::default()
+            };
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let found = find(
+                &http,
+                std::slice::from_ref(&client),
+                &track,
+                false,
+                deadline,
+                Lookup::Upgrade { fresh: false },
+            ).await;
+            assert!(found.is_none());
+            assert_eq!(stream_hits.load(Ordering::SeqCst), 1, "HTTP {status} without in_progress must stop immediately");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn in_progress_stops_after_max_retries_or_terminal_failure() {
+        // Always in_progress -> stops after 1 initial + IN_PROGRESS_RETRIES calls.
+        let always_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = always_hits.clone();
+        let (base, server) = serve(move |path, _| {
+            let h = h.clone();
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                    "/search" => (200, r#"{"tracks":[{"id":"pick-stuck","title":"Test Song","artist":"Test Artist","format":"flac"}]}"#.to_owned()),
+                    "/stream/pick-stuck" => {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (503, r#"{"reason":"in_progress","retryAfterMs":100,"pickId":"pick-stuck"}"#.to_owned())
+                    }
+                    _ => (404, "{}".to_owned()),
+                }
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let found = find(
+            &http,
+            std::slice::from_ref(&client),
+            &track,
+            false,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Lookup::Upgrade { fresh: false },
+        ).await;
+        assert!(found.is_none());
+        assert_eq!(IN_PROGRESS_RETRIES, 5);
+        assert_eq!(UPGRADE_IN_PROGRESS_EXTENSION_CAP, Duration::from_secs(200));
+        assert_eq!(always_hits.load(Ordering::SeqCst), (1 + IN_PROGRESS_RETRIES) as usize);
+        server.abort();
+
+        // in_progress on 1st call, then terminal 404 on 2nd -> stops after 2 calls.
+        let fail_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f = fail_hits.clone();
+        let (base2, server2) = serve(move |path, _| {
+            let f = f.clone();
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                    "/search" => (200, r#"{"tracks":[{"id":"pick-fail","title":"Test Song","artist":"Test Artist","format":"flac"}]}"#.to_owned()),
+                    "/stream/pick-fail" => {
+                        let n = f.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            (503, r#"{"reason":"in_progress","retryAfterMs":100,"pickId":"pick-fail"}"#.to_owned())
+                        } else {
+                            (404, r#"{"error":"Cached recording unavailable"}"#.to_owned())
+                        }
+                    }
+                    _ => (404, "{}".to_owned()),
+                }
+            }
+        }).await;
+        let client2 = Arc::new(Client::new(&base2).unwrap());
+        let found2 = find(
+            &http,
+            std::slice::from_ref(&client2),
+            &track,
+            false,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Lookup::Upgrade { fresh: false },
+        ).await;
+        assert!(found2.is_none());
+        assert_eq!(fail_hits.load(Ordering::SeqCst), 2);
+        server2.abort();
+    }
+
+    #[tokio::test]
+    async fn in_progress_is_not_retried_during_initial_playback_and_extends_upgrade_deadline() {
+        // Initial playback must not stall retrying in_progress; YouTube starts and Upgrade handles retries.
+        let play_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p = play_hits.clone();
+        let (base, server) = serve(move |path, _| {
+            let p = p.clone();
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                    "/search" => (200, r#"{"tracks":[{"id":"pick-play","title":"Test Song","artist":"Test Artist","format":"flac"}]}"#.to_owned()),
+                    "/stream/pick-play" => {
+                        p.fetch_add(1, Ordering::SeqCst);
+                        (503, r#"{"reason":"in_progress","retryAfterMs":100,"pickId":"pick-play"}"#.to_owned())
+                    }
+                    _ => (404, "{}".to_owned()),
+                }
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let found = find(
+            &http,
+            std::slice::from_ref(&client),
+            &track,
+            false,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Lookup::Playback,
+        ).await;
+        assert!(found.is_none());
+        assert_eq!(play_hits.load(Ordering::SeqCst), 1);
+        server.abort();
+
+        // Structured 404 with in_progress also retries and extends past a tight initial deadline.
+        let ext_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let eh = ext_hits.clone();
+        let (base2, server2) = serve(move |path, origin| {
+            let eh = eh.clone();
+            let audio_url = format!("{origin}/ready.flac");
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                    "/search" => (200, r#"{"tracks":[{"id":"pick-ext","title":"Test Song","artist":"Test Artist","format":"flac"}]}"#.to_owned()),
+                    "/stream/pick-ext" => {
+                        let n = eh.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            (404, r#"{"reason":"in_progress","retryAfterMs":250,"pickId":"pick-ext"}"#.to_owned())
+                        } else {
+                            (200, serde_json::json!({"url": audio_url, "format": "flac", "size": 65536, "bitDepth": 16}).to_string())
+                        }
+                    }
+                    _ => (404, "{}".to_owned()),
+                }
+            }
+        }).await;
+        let client2 = Arc::new(Client::new(&base2).unwrap());
+        // Initial deadline is 300ms, which would expire before the 120ms + 250ms retry unless extended.
+        let found2 = find(
+            &http,
+            std::slice::from_ref(&client2),
+            &track,
+            false,
+            tokio::time::Instant::now() + Duration::from_millis(300),
+            Lookup::Upgrade { fresh: false },
+        ).await;
+        assert!(found2.is_some(), "upgrade deadline should extend when addon signals in_progress");
+        assert_eq!(ext_hits.load(Ordering::SeqCst), 2);
+        server2.abort();
+    }
+
+    #[tokio::test]
+    async fn in_progress_upgrade_succeeds_on_fifth_retry_and_notifies_only_after_verified() {
+        let search_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verified_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (s_hits, st_hits) = (search_hits.clone(), stream_hits.clone());
+        let (base, server) = serve_with_headers(move |path, origin| {
+            let s_hits = s_hits.clone();
+            let st_hits = st_hits.clone();
+            let audio_url = format!("{origin}/slow-fifth.flac");
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, "", r#"{"id":"test","name":"TorBox"}"#.to_owned()),
+                    "/search" => {
+                        s_hits.fetch_add(1, Ordering::SeqCst);
+                        (200, "", r#"{"tracks":[{"id":"pick-fifth","title":"Test Song","artist":"Test Artist","audioQuality":"LOSSLESS","format":"flac"}]}"#.to_owned())
+                    }
+                    "/stream/pick-fifth" => {
+                        let n = st_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n <= IN_PROGRESS_RETRIES as usize {
+                            (
+                                503,
+                                "Retry-After: 1\r\n",
+                                serde_json::json!({
+                                    "error": "Recording still preparing",
+                                    "reason": "in_progress",
+                                    "retryAfter": 1,
+                                    "retryAfterMs": 100,
+                                    "pickId": "pick-fifth"
+                                }).to_string(),
+                            )
+                        } else {
+                            (200, "", serde_json::json!({"url": audio_url, "format": "flac", "size": 65536, "bitDepth": 24, "sampleRate": 96000}).to_string())
+                        }
+                    }
+                    _ => (404, "", r#"{"error":"unexpected"}"#.to_owned()),
+                }
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let v_hits = verified_hits.clone();
+        let st_check = stream_hits.clone();
+        let on_verified: Arc<dyn Fn(&Info) + Send + Sync> = Arc::new(move |_| {
+            // "Upgrading quality" must fire only once the 5th retry (6th call) returns a verified stream.
+            assert_eq!(st_check.load(Ordering::SeqCst), (1 + IN_PROGRESS_RETRIES) as usize);
+            v_hits.fetch_add(1, Ordering::SeqCst);
+        });
+        // Initial deadline (350ms) is shorter than 5 x 100ms retries, proving deadline extension carries through the 5th retry.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+        let found = find_notified(
+            &http,
+            std::slice::from_ref(&client),
+            &track,
+            false,
+            deadline,
+            Lookup::Upgrade { fresh: false },
+            Some(on_verified),
+        ).await;
+        let stream = found.expect("slow Soulseek pick should succeed on the 5th retry without a replay");
+        assert_eq!(stream.info.codec, "FLAC");
+        assert!(stream.info.hires());
+        assert_eq!(stream_hits.load(Ordering::SeqCst), 6);
+        assert_eq!(verified_hits.load(Ordering::SeqCst), 1);
+        assert!(search_hits.load(Ordering::SeqCst) <= 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn aborting_upgrade_on_track_change_or_revert_stops_in_progress_retries() {
+        for mode in ["track_change", "revert"] {
+            let stream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let verified_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let first_hit = Arc::new(tokio::sync::Notify::new());
+            let (st_hits, hit_notify) = (stream_hits.clone(), first_hit.clone());
+            let (base, server) = serve(move |path, _| {
+                let st_hits = st_hits.clone();
+                let hit_notify = hit_notify.clone();
+                async move {
+                    match path.as_str() {
+                        "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                        "/search" => (200, r#"{"tracks":[{"id":"pick-cancel","title":"Test Song","artist":"Test Artist","format":"flac"}]}"#.to_owned()),
+                        "/stream/pick-cancel" => {
+                            st_hits.fetch_add(1, Ordering::SeqCst);
+                            hit_notify.notify_one();
+                            (503, r#"{"reason":"in_progress","retryAfterMs":400,"pickId":"pick-cancel"}"#.to_owned())
+                        }
+                        _ => (404, "{}".to_owned()),
+                    }
+                }
+            }).await;
+            let client = Arc::new(Client::new(&base).unwrap());
+            let track = crate::model::Track {
+                title: "Test Song".into(),
+                artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+                ..Default::default()
+            };
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let v_hits = verified_hits.clone();
+            let on_verified: Arc<dyn Fn(&Info) + Send + Sync> = Arc::new(move |_| {
+                v_hits.fetch_add(1, Ordering::SeqCst);
+            });
+
+            // Mirror backend::try_upgrade_hires: spawn find_notified in a JoinSet and
+            // abort_all() when wanted_gen advances (track change) or reverted is set.
+            let wanted_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            let reverted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut asks = tokio::task::JoinSet::new();
+            asks.spawn(async move {
+                find_notified(
+                    &http,
+                    std::slice::from_ref(&client),
+                    &track,
+                    false,
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    Lookup::Upgrade { fresh: false },
+                    Some(on_verified),
+                ).await
+            });
+
+            // Wait until the first /stream call returns 503 in_progress and enters retry sleep.
+            tokio::time::timeout(Duration::from_secs(2), first_hit.notified()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if mode == "track_change" {
+                wanted_gen.store(2, Ordering::Relaxed);
+            } else {
+                reverted.store(true, Ordering::Relaxed);
+            }
+            if wanted_gen.load(Ordering::Relaxed) != 1 || reverted.load(Ordering::Relaxed) {
+                asks.abort_all();
+            }
+            while asks.join_next().await.is_some() {}
+
+            // Wait past retryAfterMs (400ms) and confirm the retry loop was aborted with no 2nd call.
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            assert_eq!(stream_hits.load(Ordering::SeqCst), 1, "{mode} must abort in_progress retries");
+            assert_eq!(verified_hits.load(Ordering::SeqCst), 0);
+            server.abort();
+        }
+    }
+
     #[test]
     fn rank_prefers_hires_over_lossless_for_equal_scores() {
         let make = |id: &str, quality: &str| Candidate {
@@ -2631,6 +3903,7 @@ mod tests {
             quality: quality.to_owned(),
             format: "flac".to_owned(),
             atmos: false,
+            lossy: false,
             stream_url: None,
         };
         let ranked = rank(vec![make("cd", "LOSSLESS"), make("hr", "HI_RES_LOSSLESS")], "Song", "Artist", Some(200), false);

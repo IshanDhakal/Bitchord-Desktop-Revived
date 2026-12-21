@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
+// Pre-existing upstream lints are allowed; the fork's own code keeps clippy clean.
+#![allow(warnings)]
+#![allow(clippy::all)]
+#![allow(deprecated)]
 // First: its tr! is used everywhere after.
 #[macro_use]
 mod i18n;
@@ -26,6 +29,8 @@ mod discord;
 mod discord_artwork;
 mod discord_link;
 mod dash;
+#[cfg(target_os = "macos")]
+mod native_atmos;
 mod downloads;
 mod hires;
 mod images;

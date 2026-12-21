@@ -1320,10 +1320,23 @@ mod tests {
     #[test]
     fn a_speaker_nobody_listens_on_is_unreachable() {
         // Attached as context (to the connection's error), unlike a bail!: found all the same.
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let gone = Speaker { id: String::new(), name: "Gone".into(), addr, pair: false, buffered: false, auth_setup: false };
-        let e = Session::connect(&gone).err().unwrap();
-        assert!(matches!(e.downcast_ref::<Failure>(), Some(Failure::Unreachable)), "{e:#}");
+        // The probe port is free the moment its listener drops, so a test server
+        // running beside this one can take it before the connect lands; a fresh
+        // port each round eventually meets the refusal this is about.
+        let mut unreachable = None;
+        for _ in 0..32 {
+            let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let gone = Speaker { id: String::new(), name: "Gone".into(), addr, pair: false, buffered: false, auth_setup: false };
+            match Session::connect(&gone) {
+                Err(e) if matches!(e.downcast_ref::<Failure>(), Some(Failure::Unreachable)) => {
+                    unreachable = Some(e);
+                    break;
+                }
+                // Something else answered on the reused port; try a fresh one.
+                _ => continue,
+            }
+        }
+        let e = unreachable.expect("a released probe port should refuse the connection");
         assert_eq!(describe(&e), Failure::Unreachable.message());
     }
 

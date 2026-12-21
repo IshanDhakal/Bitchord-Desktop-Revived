@@ -7,6 +7,20 @@ fn main() {
     // older macOS, which it checks before tapping.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,CoreAudio");
+        println!("cargo:rerun-if-changed=macos/atmos.m");
+        let object = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("atmos.o");
+        let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+            "aarch64" => "arm64",
+            "x86_64" => "x86_64",
+            _ => panic!("unsupported macOS architecture"),
+        };
+        assert!(std::process::Command::new("xcrun")
+            .args(["clang", "-arch", arch, "-mmacosx-version-min=11.0", "-fobjc-arc", "-c", "macos/atmos.m", "-o"])
+            .arg(&object).status().unwrap().success());
+        println!("cargo:rustc-link-arg={}", object.display());
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=CoreMedia");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()

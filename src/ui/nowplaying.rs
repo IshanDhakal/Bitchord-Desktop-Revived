@@ -1829,8 +1829,19 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
             !s.trim().is_empty() && app.hires_enabled.get(i).copied().unwrap_or(true)
         });
         let any_upgrade_source = addons_ready || app.mono_servers_on || app.monochrome || app.jiosaavn;
-        if hires_playing || any_upgrade_source {
+        let song_format = app.playing_id().is_some_and(|id| !crate::local::is_local(id)
+            && (app.audio_info.as_ref().is_some_and(|(_, i)| i.dolby())
+                || app.backend.song_choice(app.generation, id) != crate::backend::SongChoice::Follow));
+        if hires_playing || any_upgrade_source || song_format {
             menu_divider(ui);
+            // Also reachable while a pending upgrade hides the badge or a
+            // fallback stream has no badge at all.
+            if song_format {
+                submenu_row(ui, tr!("player-format-menu"), "", None, true, |ui| {
+                    ui.set_width(236.0);
+                    song_format_rows(ui, app);
+                });
+            }
             if hires_playing {
                 if widgets::menu_action(ui, Some(icon::MUSIC), "Revert quality") {
                     app.actions.push(Action::RevertQuality);
@@ -2060,144 +2071,176 @@ fn output_only_label(active: &crate::audio::ActiveOutput) -> Option<&'static str
     }
 }
 
+/// What the quality area shows: a verified upgrade in progress wins over an
+/// already-shown mark, lossy or not, because that mark is about to change.
+enum QualityBadge<'a> {
+    None,
+    Upgrading,
+    Info(&'a crate::hires::Info),
+}
+
+fn quality_badge(audio_info: Option<&crate::hires::Info>, upgrading: bool) -> QualityBadge<'_> {
+    if upgrading {
+        QualityBadge::Upgrading
+    } else if let Some(info) = audio_info {
+        QualityBadge::Info(info)
+    } else {
+        QualityBadge::None
+    }
+}
+
 /// How wide the quality mark is, so a line can leave room for it.
 pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
-    let Some((_, info)) = app.audio_info.as_ref() else {
-        if app.upgrading_quality {
-            let label = "Upgrading quality";
+    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
+        QualityBadge::Upgrading => {
+            let label = tr!("player-quality-upgrading");
             let text = widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
-            return text + glyph_side(small) + 5.0;
+            text + glyph_side(small) + 5.0
         }
-        let active = app.audio.active_output();
-        if let Some(label) = output_only_label(&active) {
-            return widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
+        QualityBadge::Info(info) => {
+            let gh = glyph_side(small);
+            if info.atmos && !app.mixing() {
+                return gh * quality_icon_aspect(true);
+            }
+            let label = if app.mixing() { tr!("player-quality-mixing") } else { info.badge() };
+            let text = widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
+            if has_quality_glyph(info) { text + gh * quality_mark_aspect(info.atmos) + 5.0 } else { text }
         }
-        return 0.0;
-    };
-    let gh = glyph_side(small);
-    if info.atmos && !app.mixing() {
-        return gh * quality_icon_aspect(true);
+        QualityBadge::None => output_only_label(&app.audio.active_output())
+            .map_or(0.0, |label| widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x),
     }
-    let label = if app.mixing() { "Mixing" } else { info.badge() };
-    let text = widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
-    if has_quality_glyph(info) { text + gh * quality_mark_aspect(info.atmos) + 5.0 } else { text }
 }
 
 /// The quality mark — a glyph and the stream's name, tinted with the theme — drawn at
 /// `at`; a click opens its details. Returns how much room it took.
 pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -> f32 {
-    if app.audio_info.is_none() && app.upgrading_quality {
-        // A background upgrade at work: the wave pulses while the addons are asked.
-        let font = badge_font(small);
-        let gh = glyph_side(small);
-        let now = ui.input(|i| i.time);
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-        let pulse = ((now * 3.5).sin() * 0.5 + 0.5) as f32;
-        let alpha = 0.35 + 0.65 * pulse;
-        let accent = app.accent_color();
-        let ink = theme::with_alpha(theme::lerp_color(accent, Color32::WHITE, 0.20), alpha);
-        let mark = theme::with_alpha(accent, alpha);
-        let g = widgets::galley(ui, "Upgrading quality", font, ink, 200.0);
-        let w = audio_badge_width(ui, app, small);
-        let h = g.size().y.max(gh);
-        let rect = Rect::from_min_size(at, vec2(w, h));
-        let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::hover());
-        named(resp, "Audio quality").on_hover_text("Checking hi-res addons and upgrading audio quality...");
-        let mut x = at.x;
-        super::glyphs::draw(ui, pos2(x + gh / 2.0, at.y + h / 2.0), gh, super::glyphs::WAVE, mark);
-        x += gh + 5.0;
-        ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
-        return w;
-    }
-    let Some((_, info)) = app.audio_info.as_ref() else {
-        let active = app.audio.active_output();
-        let Some(label) = output_only_label(&active) else { return 0.0 };
-        let font = badge_font(small);
-        let g = widgets::galley(ui, label, font, Color32::WHITE, 200.0);
-        let h = g.size().y;
-        let rect = Rect::from_min_size(at, vec2(g.size().x, h));
-        let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
-        let resp = named(resp, "Audio output").on_hover_cursor(egui::CursorIcon::PointingHand);
-        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-        let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
-        let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
-        ui.painter().galley(at, g, ink);
-        let dsp_bypassed = app.audio.status.bit_perfect();
-        // Stats carry their song's generation: one skipped past must not show for the next.
-        let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
-        super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
-        return rect.width();
-    };
-    let font = badge_font(small);
-    // A mix in progress wears its own name over the quality mark; the details keep the truth.
-    let g = widgets::galley(ui, if app.mixing() { "Mixing" } else { info.badge() }, font, Color32::WHITE, 200.0);
-    let gh = glyph_side(small);
-    // Dolby's lockup carries its own words, so it stands alone instead of beside them.
-    let lockup = info.atmos && !app.mixing();
-    let glyph = has_quality_glyph(info) && !lockup;
-    let w = audio_badge_width(ui, app, small);
-    let h = if lockup { gh } else { g.size().y.max(if glyph { gh } else { 0.0 }) };
-    let rect = Rect::from_min_size(at, vec2(w, h));
-    let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
-    let resp = named(resp, "Audio quality").on_hover_cursor(egui::CursorIcon::PointingHand);
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-    let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
-    // Lossless and Atmos wear the song's colour; anything lossy stays quiet.
-    let (ink, tint) = if info.lossless() || info.atmos {
-        let accent = app.accent_color();
-        (theme::lerp_color(accent, Color32::WHITE, 0.10 + 0.30 * hover), theme::with_alpha(accent, 0.85 + 0.15 * hover))
-    } else {
-        (theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover), theme::text_dim())
-    };
-    if lockup {
-        paint_quality_icon(ui, rect.center(), gh, true, tint, false);
-    } else {
-        let mut x = at.x;
-        if glyph {
-            let icon_w = gh * quality_mark_aspect(info.atmos);
-            paint_quality_icon(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, info.atmos, tint, true);
-            x += icon_w + 5.0;
+    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
+        QualityBadge::Upgrading => {
+            // A verified upgrade at work: the wave pulses while the copy is prepared.
+            let font = badge_font(small);
+            let gh = glyph_side(small);
+            let now = ui.input(|i| i.time);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            let pulse = ((now * 3.5).sin() * 0.5 + 0.5) as f32;
+            let alpha = 0.35 + 0.65 * pulse;
+            let accent = app.accent_color();
+            let ink = theme::with_alpha(theme::lerp_color(accent, Color32::WHITE, 0.20), alpha);
+            let mark = theme::with_alpha(accent, alpha);
+            let g = widgets::galley(ui, tr!("player-quality-upgrading"), font, ink, 200.0);
+            let w = audio_badge_width(ui, app, small);
+            let h = g.size().y.max(gh);
+            let rect = Rect::from_min_size(at, vec2(w, h));
+            // The details stay reachable while the copy is prepared: the click keeps
+            // its target on what plays now — the stream's, or the output's without a
+            // badge — rather than dropping it for the ⋯ menu.
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
+            let mut x = at.x;
+            super::glyphs::draw(ui, pos2(x + gh / 2.0, at.y + h / 2.0), gh, super::glyphs::WAVE, mark);
+            x += gh + 5.0;
+            ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
+            w
         }
-        ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
+        QualityBadge::Info(info) => {
+            let font = badge_font(small);
+            // A mix in progress wears its own name over the quality mark; the details keep the truth.
+            let g = widgets::galley(ui, if app.mixing() { tr!("player-quality-mixing") } else { info.badge() }, font, Color32::WHITE, 200.0);
+            let gh = glyph_side(small);
+            // Dolby's lockup carries its own words, so it stands alone instead of beside them.
+            let lockup = info.atmos && !app.mixing();
+            let glyph = has_quality_glyph(info) && !lockup;
+            let w = audio_badge_width(ui, app, small);
+            let h = if lockup { gh } else { g.size().y.max(if glyph { gh } else { 0.0 }) };
+            let rect = Rect::from_min_size(at, vec2(w, h));
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
+            // Lossless and Atmos wear the song's colour; anything lossy stays quiet.
+            let (ink, tint) = if info.lossless() || info.atmos {
+                let accent = app.accent_color();
+                (theme::lerp_color(accent, Color32::WHITE, 0.10 + 0.30 * hover), theme::with_alpha(accent, 0.85 + 0.15 * hover))
+            } else {
+                (theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover), theme::text_dim())
+            };
+            if lockup {
+                paint_quality_icon(ui, rect.center(), gh, true, tint, false);
+            } else {
+                let mut x = at.x;
+                if glyph {
+                    let icon_w = gh * quality_mark_aspect(info.atmos);
+                    paint_quality_icon(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, info.atmos, tint, true);
+                    x += icon_w + 5.0;
+                }
+                ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
+            }
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, app));
+            w
+        }
+        QualityBadge::None => {
+            let active = app.audio.active_output();
+            let Some(label) = output_only_label(&active) else { return 0.0 };
+            let font = badge_font(small);
+            let g = widgets::galley(ui, label, font, Color32::WHITE, 200.0);
+            let h = g.size().y;
+            let rect = Rect::from_min_size(at, vec2(g.size().x, h));
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
+            let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
+            let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
+            ui.painter().galley(at, g, ink);
+            let dsp_bypassed = app.audio.status.bit_perfect();
+            // Stats carry their song's generation: one skipped past must not show for the next.
+            let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+            super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
+            rect.width()
+        }
     }
-    let dsp_bypassed = app.audio.status.bit_perfect();
-    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
-    w
 }
 
 /// Just the quality glyph, centred on `center`, for the mini player's artist line.
 pub(super) fn audio_badge_icon_width(app: &App, small: bool) -> f32 {
-    if app.audio_info.is_none() && app.upgrading_quality {
-        return glyph_side(small);
+    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
+        QualityBadge::Upgrading => glyph_side(small),
+        QualityBadge::Info(info) if has_quality_glyph(info) => glyph_side(small) * quality_mark_aspect(info.atmos),
+        _ => 0.0,
     }
-    let Some((_, info)) = app.audio_info.as_ref().filter(|(_, i)| has_quality_glyph(i)) else { return 0.0 };
-    glyph_side(small) * quality_mark_aspect(info.atmos)
 }
 
 pub(super) fn audio_badge_icon(app: &App, ui: &mut Ui, center: egui::Pos2, small: bool) {
-    if app.audio_info.is_none() && app.upgrading_quality {
-        let gh = glyph_side(small);
-        let now = ui.input(|i| i.time);
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-        let pulse = ((now * 3.5).sin() * 0.5 + 0.5) as f32;
-        let alpha = 0.35 + 0.65 * pulse;
-        let accent = app.accent_color();
-        let mark = theme::with_alpha(accent, alpha);
-        super::glyphs::draw(ui, center, gh, super::glyphs::WAVE, mark);
-        return;
-    }
-    let Some((_, info)) = app.audio_info.as_ref().filter(|(_, i)| has_quality_glyph(i)) else { return };
+    let info = match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
+        QualityBadge::Upgrading => {
+            let gh = glyph_side(small);
+            let now = ui.input(|i| i.time);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            let pulse = ((now * 3.5).sin() * 0.5 + 0.5) as f32;
+            let alpha = 0.35 + 0.65 * pulse;
+            let accent = app.accent_color();
+            let mark = theme::with_alpha(accent, alpha);
+            let rect = Rect::from_center_size(center, vec2(gh, gh));
+            // The glyph keeps its details target while the copy is prepared, the
+            // same one the full badge's carries.
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
+            super::glyphs::draw(ui, center, gh, super::glyphs::WAVE, mark);
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
+            return;
+        }
+        QualityBadge::Info(info) if has_quality_glyph(info) => info,
+        _ => return,
+    };
     let gh = glyph_side(small);
     let rect = Rect::from_center_size(center, vec2(gh * quality_mark_aspect(info.atmos), gh));
     let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
-    let resp = named(resp, "Audio quality").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
     let accent = app.accent_color();
     let tint = theme::with_alpha(accent, 0.85 + 0.15 * hover);
     paint_quality_icon(ui, center, gh, info.atmos, tint, true);
-    let dsp_bypassed = app.audio.status.bit_perfect();
-    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, app));
 }
 
 fn stream_stats_rows(
@@ -2244,12 +2287,12 @@ fn output_path_section(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_byp
     if with_divider {
         menu_divider(ui);
     }
-    menu_caption(ui, "OUTPUT PATH");
+    menu_caption(ui, tr!("player-output-path"));
     // The full labels name Windows' ways in; this row is read next to the device
     // name, which already says whose hardware it is.
     info_row(ui, tr!("settings-mode"), if active.remote { "Network speaker" } else { active.mode.short_label() });
     if !active.device_name.is_empty() {
-        info_row(ui, "Device", &active.device_name);
+        info_row(ui, tr!("player-output-device"), &active.device_name);
     }
     if !active.remote && active.sample_rate > 0 {
         let mut fmt = rate_text(active.sample_rate);
@@ -2284,12 +2327,49 @@ fn output_path_section(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_byp
     }
 }
 
-/// What the stream is: its source, format and the numbers under those.
-fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, active: &crate::audio::ActiveOutput, dsp_bypassed: bool) {
-    ui.set_width(300.0);
+/// Shared by the quality badge and the song's options menu.
+fn song_format_rows(ui: &mut Ui, app: &App) {
+    use crate::backend::SongChoice;
+    let (Some(track), Some(listed)) = (app.playing_track(), app.current_id()) else { return };
+    let current = app.backend.song_choice(app.generation, &track.id);
+    for (choice, label) in [
+        (SongChoice::Once, tr!("player-format-once")),
+        (SongChoice::Always, tr!("player-format-always")),
+        (SongChoice::Follow, tr!("player-format-default")),
+    ] {
+        if widgets::menu_choice(ui, label, current == choice) {
+            app.backend.choose_song_quality(app.generation, track, listed, choice);
+        }
+    }
+}
+
+fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
+    ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(220.0, 336.0));
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let height = (ui.ctx().content_rect().height() - 32.0).max(60.0);
+    ui.set_max_height(height);
+    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        audio_info_contents(ui, info, app);
+    });
+}
+
+/// What an upgrading badge opens: the details of what plays now — the stream's
+/// when its information is in, the output's otherwise — so the click target stays
+/// through the upgrade rather than falling back to the ⋯ menu.
+fn upgrading_details_menu(ui: &mut Ui, app: &App) {
+    match app.audio_info.as_ref().map(|(_, i)| i) {
+        Some(info) => audio_info_menu(ui, info, app),
+        None => output_only_menu(ui, &app.audio.active_output(), app.audio.status.bit_perfect(), app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s)),
+    }
+}
+
+fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
+    let audio = &app.audio;
+    let dsp_bypassed = app.audio.status.bit_perfect();
+    let active = &audio.active_output();
+    let native = info.atmos && audio.status.native_dolby.load(std::sync::atomic::Ordering::Acquire);
     ui.add_space(4.0);
-    menu_caption(ui, "AUDIO QUALITY");
+    menu_caption(ui, &tr!("player-audio-quality").to_uppercase());
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     let g = widgets::galley(ui, info.badge(), theme::semibold(17.0), theme::text(), 200.0);
     let mut x = r.left() + 12.0;
@@ -2308,14 +2388,29 @@ fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, active: &crate::audio
         ui.painter().galley(pos2(x, r.center().y - g.size().y / 2.0), g.clone(), theme::text());
     }
     menu_divider(ui);
+    if let Some(id) = app.playing_id()
+        && !crate::local::is_local(id)
+        && (info.dolby() || app.backend.song_choice(app.generation, id) != crate::backend::SongChoice::Follow)
+    {
+        menu_caption(ui, tr!("player-format-song"));
+        song_format_rows(ui, app);
+        menu_divider(ui);
+    }
     info_row(ui, "Source", if info.source.is_empty() { &info.host } else { &info.source });
+    // Native AVPlayer plays the encoded layout; the fallback decoder, which every
+    // other path hears, downmixes it to stereo.
+    let channels = if info.atmos && !native {
+        Some(2)
+    } else {
+        info.channels.map(u16::from)
+    };
     stream_stats_rows(
         ui,
         &info.codec.to_ascii_uppercase(),
         bitrate(info),
         info.sample_rate,
         info.bit_depth,
-        info.channels.map(u16::from),
+        channels,
     );
     if info.size > 0 {
         info_row(ui, "Size", &size_text(info.size));
@@ -2323,16 +2418,26 @@ fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, active: &crate::audio
     if info.duration_ms > 0 {
         info_row(ui, "Duration", &super::fmt_time((info.duration_ms / 1000) as u32));
     }
-    if active.remote || active.sample_rate > 0 || active.mode.is_exclusive() || active.fallback_reason.is_some() {
+    if native {
+        menu_divider(ui);
+        menu_caption(ui, tr!("player-output-path"));
+        info_row(ui, tr!("player-output-playback"), tr!("player-output-native"));
+        info_row(ui, tr!("player-output-spatial"), tr!("player-output-managed"));
+        info_row(ui, tr!("player-output-device"), &active.device_name);
+    } else if active.remote || active.sample_rate > 0 || active.mode.is_exclusive() || active.fallback_reason.is_some() {
         output_path_section(ui, active, dsp_bypassed, true);
+        if info.dolby() {
+            info_row(ui, tr!("player-output-playback"), tr!("player-output-downmix"));
+        }
     }
     ui.add_space(6.0);
 }
 
 fn info_row(ui: &mut Ui, label: &str, value: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, label, theme::regular(13.0), theme::text_dim());
-    let g = widgets::galley(ui, value, theme::semibold(13.0), theme::text(), 190.0);
+    let key = ui.painter().text(pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, label, theme::regular(13.0), theme::text_dim());
+    let width = (r.right() - key.right() - 22.0).clamp(1.0, 190.0);
+    let g = widgets::galley(ui, value, theme::semibold(13.0), theme::text(), width);
     widgets::galley_tipped(ui, pos2(r.right() - 12.0 - g.size().x, r.center().y - g.size().y / 2.0), g, theme::text(), value);
 }
 
@@ -2375,8 +2480,16 @@ pub(super) fn channels_text(n: u16) -> String {
 /// whichever source. Nothing while the setting is off.
 fn nerd_stats(app: &App, ui: &Ui, art: Rect, round: bool) {
     let Some((_, stats)) = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).filter(|_| app.show_nerd_stats) else { return };
+    // AVPlayer owns the encoded Atmos stream, not the stereo decoder the stats came from.
+    let native_channels = app.audio.status.native_dolby.load(std::sync::atomic::Ordering::Acquire).then(|| {
+        app.audio_info
+            .as_ref()
+            .filter(|(g, _)| *g == app.generation)
+            .and_then(|(_, info)| info.atmos.then_some(info.channels).flatten())
+            .map(u16::from)
+    });
     let ink = theme::with_alpha(Color32::WHITE, 0.65);
-    let g = widgets::galley(ui, &stats_line(stats, &app.audio.active_output()), theme::semibold(11.0), ink, art.width() - 20.0);
+    let g = widgets::galley(ui, &stats_line(stats, &app.audio.active_output(), native_channels), theme::semibold(11.0), ink, art.width() - 20.0);
     // A disc narrows toward its foot: the line rises until it fits across.
     let foot = if round {
         let r = art.width() / 2.0;
@@ -2391,8 +2504,10 @@ fn nerd_stats(app: &App, ui: &Ui, art: Rect, round: bool) {
     ui.painter().galley(at, g, ink);
 }
 
-/// The stats as one line: `Opus · 48 kHz · 133 kbps · Stereo`.
-fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput) -> String {
+/// The stats as one line: `Opus · 48 kHz · 133 kbps · Stereo`. `native_channels`
+/// overrides the decoder's channels when the native Atmos path plays the encoded
+/// stream (`Some(None)` while its layout is unknown: omit rather than say Stereo).
+fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput, native_channels: Option<Option<u16>>) -> String {
     let mut parts = vec![s.codec.clone()];
     if let Some(bits) = s.bit_depth {
         parts.push(format!("{bits}-bit"));
@@ -2401,7 +2516,11 @@ fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput) -> 
     if let Some(kbps) = s.bitrate_kbps {
         parts.push(format!("{} kbps", thousands(kbps)));
     }
-    parts.push(channels_text(s.channels));
+    match native_channels {
+        Some(Some(channels)) => parts.push(channels_text(channels)),
+        Some(None) => {}
+        None => parts.push(channels_text(s.channels)),
+    }
     if !active.remote && (active.mode.is_exclusive() || active.fallback_reason.is_some()) {
         let mut out = if active.fallback_reason.is_some() {
             "Shared (fallback)".to_owned()
@@ -2507,7 +2626,29 @@ fn lang_name(code: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lyrics_panel_wanted, overwrite};
+    use super::{QualityBadge, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
+
+    /// A verified upgrade wins over a badge already on screen, lossy or not.
+    #[test]
+    fn upgrade_progress_shows_over_an_existing_lossy_badge() {
+        let lossy = crate::hires::Info {
+            source: "Addon".into(),
+            host: "example".into(),
+            codec: "MP3".into(),
+            quality: String::new(),
+            bitrate_kbps: Some(192),
+            sample_rate: None,
+            bit_depth: None,
+            channels: None,
+            atmos: false,
+            size: 1,
+            duration_ms: 1,
+        };
+        assert!(matches!(quality_badge(Some(&lossy), true), QualityBadge::Upgrading));
+        assert!(matches!(quality_badge(Some(&lossy), false), QualityBadge::Info(_)));
+        assert!(matches!(quality_badge(None, true), QualityBadge::Upgrading));
+        assert!(matches!(quality_badge(None, false), QualityBadge::None));
+    }
 
     /// A frame the texture's size is written into it; another size makes it anew.
     #[test]
@@ -2539,5 +2680,23 @@ mod tests {
         // Switching away from a song with lyrics keeps the panel open while loading, then closes.
         assert!(lyrics_panel_wanted(None, true));
         assert!(!lyrics_panel_wanted(Some(false), true));
+    }
+
+    #[test]
+    fn native_atmos_stats_report_the_encoded_channels() {
+        let stats = crate::stream::Stats {
+            codec: "E-AC-3".into(),
+            bit_depth: None,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: Some(768),
+        };
+        let active = crate::audio::ActiveOutput::default();
+        assert!(stats_line(&stats, &active, None).contains("Stereo"));
+        let native = stats_line(&stats, &active, Some(Some(6)));
+        assert!(native.contains("6 channels"), "{native}");
+        assert!(!native.contains("Stereo"), "{native}");
+        // Native playback with an unknown layout omits channels instead of claiming Stereo.
+        assert!(!stats_line(&stats, &active, Some(None)).contains("Stereo"));
     }
 }

@@ -262,6 +262,11 @@ pub struct EqParams {
 }
 
 impl EqParams {
+    #[cfg(target_os = "macos")]
+    pub fn enabled(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+
     pub fn set(&self, on: bool, gains: &Gains, no_clip: bool) {
         self.on.store(on, Ordering::Relaxed);
         let mut sliders = *gains;
