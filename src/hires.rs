@@ -1051,12 +1051,11 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
             // Reserve time for later rows while still minting only one at a time.
             // During an upgrade, an external `pick-` row may wait on a slow transfer
             // before returning `in_progress`, so reserve a small slice for a trailing
-            // local fallback instead of halving the first attempt's budget.
+            // local fallback instead of halving the budget. Retries keep the same
+            // reserve: a stalled retry must leave the next row time to open.
             let remaining_rows = (rows.len() - index) as u32;
             let budget = if background_dolby {
                 remaining.min(Duration::from_secs(75))
-            } else if retries > 0 {
-                remaining.min(STREAM_TIMEOUT)
             } else if upgrade && is_external(candidate) && remaining_rows > 1 {
                 remaining.saturating_sub(Duration::from_secs(5)).max(remaining / remaining_rows).min(STREAM_TIMEOUT)
             } else if upgrade {
@@ -2395,6 +2394,54 @@ mod tests {
                 // The retry's extension is announced before the FLAC arrives.
                 Ok(FindEvent::Preparing(_)) => continue,
                 Err(_) => panic!("the cd row's FLAC should be reached"),
+            }
+        };
+        assert_eq!(stream.url, "https://example.invalid/cd.flac");
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(cd_hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_retry_leaves_time_for_the_next_row() {
+        // Row "slow" answers in_progress once, then stalls on the retry. The retry's
+        // budget must keep a slice of the extended window for "cd"; otherwise the
+        // timeout spends all of it and the next row never reaches `client.open`.
+        let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cd_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (s_hits, c_hits) = (slow_hits.clone(), cd_hits.clone());
+        let (base, server) = serve(move |path, _| {
+            let s_hits = s_hits.clone();
+            let c_hits = c_hits.clone();
+            async move {
+                match path.as_str() {
+                    "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
+                    "/stream/slow" => {
+                        if s_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (503, r#"{"reason":"in_progress","retryAfterMs":150,"pickId":"slow"}"#.to_owned())
+                        } else {
+                            std::future::pending::<(u16, String)>().await
+                        }
+                    }
+                    "/stream/cd" => {
+                        c_hits.fetch_add(1, Ordering::SeqCst);
+                        (200, r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#.to_owned())
+                    }
+                    _ => panic!("unexpected addon request: {path}"),
+                }
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let rows = ["slow", "cd"].map(|id| candidate(&serde_json::json!({"id":id,"title":"Test Song"})).unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        open_first(&http, &client, &rows, false, Lookup::Upgrade { fresh: true }, deadline, &send).await;
+        let stream = loop {
+            match answers.try_recv() {
+                Ok(FindEvent::Ready(stream)) => break *stream,
+                Ok(FindEvent::Preparing(_)) => continue,
+                Err(_) => panic!("the cd row's FLAC should be reached after the stalled retry"),
             }
         };
         assert_eq!(stream.url, "https://example.invalid/cd.flac");
