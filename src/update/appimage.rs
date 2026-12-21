@@ -109,19 +109,15 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn file_leases_available() -> bool {
-        let path = std::env::temp_dir().join(format!(".appimage-lease-probe-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&path)
+        // A uniquely named probe, so a leftover file at a predictable path is
+        // never removed or clobbered; it cleans itself up when dropped.
+        let probe = tempfile::Builder::new()
+            .prefix(".appimage-lease-probe-")
+            .tempfile_in(std::env::temp_dir())
             .expect("create lease probe");
-        let fd = file.as_raw_fd();
+        let fd = probe.as_file().as_raw_fd();
         // SAFETY: fd is live and F_SETLEASE takes an integer argument.
-        let ok = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) == 0 };
-        let _ = std::fs::remove_file(&path);
-        ok
+        unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) == 0 }
     }
 
     #[test]
