@@ -4773,6 +4773,74 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
         if lf_disconnect {
             app.lastfm_sign_out();
         }
+
+        divider(ui);
+
+        let lb_busy = app.listenbrainz_busy.load(Ordering::Relaxed);
+        let lb_desc = match &app.listenbrainz_user {
+            Some(name) => format!("Scrobbling what you play to {name}'s profile."),
+            None if lb_busy && app.listenbrainz_web_busy => {
+                "Sign in to ListenBrainz in the window that opened.".to_owned()
+            }
+            None if lb_busy => "Validating your ListenBrainz user token...".to_owned(),
+            None => "Scrobble what you play to your ListenBrainz profile.".to_owned(),
+        };
+        let (mut lb_web, mut lb_disconnect, mut lb_toggle_token) = (false, false, false);
+        setting_row_wide(ui, "ListenBrainz", Some(&lb_desc), 240.0, |ui| {
+            if app.listenbrainz_user.is_some() {
+                lb_disconnect = pill(ui, tr!("settings-disconnect"), None, false).clicked();
+            } else if lb_busy {
+                ui.spinner();
+            } else {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                lb_web = pill(ui, "Sign in", None, false).clicked();
+                let tok_lbl = if app.listenbrainz_show_token { "Hide token" } else { "Use token" };
+                lb_toggle_token = pill(ui, tok_lbl, None, app.listenbrainz_show_token).clicked();
+            }
+        });
+        if lb_web {
+            app.listenbrainz_sign_in_web();
+        }
+        if lb_disconnect {
+            app.listenbrainz_sign_out();
+        }
+        if lb_toggle_token {
+            app.listenbrainz_show_token = !app.listenbrainz_show_token;
+        }
+        if app.listenbrainz_user.is_none() && !lb_busy && app.listenbrainz_show_token {
+            ui.add_space(4.0);
+            let mut submit = false;
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 36.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if pill(ui, tr!("settings-connect"), None, false).clicked() {
+                        submit = true;
+                    }
+                    let w = ui.available_width().max(160.0);
+                    let resp = ui.add_sized(
+                        vec2(w, 34.0),
+                        egui::TextEdit::singleline(&mut app.listenbrainz_token_draft)
+                            .password(true)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .hint_text("Paste User Token from listenbrainz.org/settings"),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                },
+            );
+            ui.add_space(6.0);
+            if submit {
+                let token = app.listenbrainz_token_draft.trim().to_owned();
+                if token.is_empty() {
+                    app.toast("Enter a ListenBrainz user token.");
+                } else {
+                    app.listenbrainz_sign_in_token(token);
+                }
+            }
+        }
     });
 }
 

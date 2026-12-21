@@ -42,12 +42,13 @@ scripts/bootstrap.sh   # once per session, ~3–5 min: Rust, gh, ~/gtk-local
 . scripts/env.sh       # in EVERY shell that builds or runs the app
 ```
 
-The sandbox is the same every time — don't probe it (`which`, `ls` hunts,
-`pkg-config --exists`); `docs/sandbox.md` is the source of truth. One known
-trap: plain `cargo test` can OOM the linker — build tests with
-`CARGO_PROFILE_TEST_DEBUG=false` (details in docs/sandbox.md). If you learn
-a new sandbox quirk or a faster recipe, add it to docs/sandbox.md in the
-same commit.
+Source `. scripts/env.sh` in **every** shell before building or testing, including
+one-off commands; the disk is wiped, so a fresh shell has no toolchain or
+`~/gtk-local`. The sandbox is the same every time — don't probe it (`which`,
+`ls` hunts, `pkg-config --exists`); `docs/sandbox.md` is the source of truth.
+Do not install extra packages by hand — if a dependency is missing,
+docs/sandbox.md is the source of truth. If you learn a new sandbox quirk or a
+faster recipe, add it to docs/sandbox.md in the same commit.
 
 ---
 
@@ -57,7 +58,7 @@ same commit.
 cargo check              # type-check — fast, needs no .so files
 cargo check --tests      # also type-check the tests — the quick loop
 cargo test --no-run      # compile tests — needs the .so files from bootstrap
-cargo test               # compile and run everything
+CARGO_PROFILE_TEST_DEBUG=false cargo test   # compile and run everything (plain cargo test can OOM the linker)
 cargo test module_name:: # one module's tests
 cargo build              # target/debug/bitchord — run it with env.sh sourced
 ```
@@ -124,6 +125,22 @@ Placeholders are Fluent's: `tr!("id", count = n)`.
    sign the conflicts weren't resolved by hand.
 6. `locales/` ports the same way — never hand-edit a language file here; a
    translation change belongs upstream (see *User-facing strings*).
+
+---
+
+## Fixing PR review comments
+
+- **Commit and push first, then resolve threads.** Resolving review threads
+  without a visible commit looks like the comments were closed with no code
+  change. Make the fix, commit it, push it, then resolve the threads.
+- **One logical change per commit.** Do not bundle unrelated fixes (for
+  example a retry, a seek fix, a reopen fix and a lint allow) into one
+  "resolve review" commit. Split by concern.
+- **Do not weaken tests or lints to pass the gate.** Do not add crate-level
+  `#![allow(warnings)]` / `#![allow(clippy::all)]` / `#![allow(deprecated)]`
+  to hide pre-existing diagnostics, and do not make a test skip just to make
+  it pass. Fix the cause. If a lint is pre-existing upstream debt, document
+  it and track it for removal instead of silencing the whole crate.
 
 ---
 

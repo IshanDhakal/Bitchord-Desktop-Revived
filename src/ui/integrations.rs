@@ -294,7 +294,7 @@ impl App {
             backend.spawn(async move {
                 match outcome {
                     crate::login::Outcome::Token(token) => {
-                        if let Err(e) = crate::vault::set("discord token", &b.data_dir(), token.as_bytes()) {
+                        if let Err(e) = crate::vault::set("discord token", b.data_dir(), token.as_bytes()) {
                             log::warn!("saving the Discord sign-in: {e}");
                         }
                         let service = crate::discord_link::Service::new(&b);
@@ -325,7 +325,7 @@ impl App {
         if let Some(link) = self.discord_link.take() {
             link.shutdown();
         }
-        crate::vault::delete("discord token", &self.backend.data_dir());
+        crate::vault::delete("discord token", self.backend.data_dir());
         self.discord_link_token = None;
         self.discord_link_user = None;
         self.discord_sent = None;
@@ -402,6 +402,176 @@ impl App {
         crate::lastfm::sign_out();
         self.lastfm_user = None;
         self.scrobble = None;
+    }
+
+    /// Tell ListenBrainz what's playing, and submit a listen once it has actually been
+    /// listened to for half its length or 4 minutes (songs under 30 s don't count).
+    pub(super) fn sync_listenbrainz(&mut self) {
+        let result = self.listenbrainz_result.lock().unwrap().take();
+        if let Some(r) = result {
+            self.listenbrainz_web_busy = false;
+            match r {
+                Ok(name) => {
+                    self.toast(format!("Scrobbling to ListenBrainz as {name}"));
+                    self.listenbrainz_user = Some(name);
+                    self.listenbrainz_show_token = false;
+                    self.listenbrainz_token_draft.clear();
+                    self.lb_scrobble = None;
+                }
+                Err(e) => {
+                    if !e.is_empty() {
+                        self.toast(format!("ListenBrainz sign-in failed: {e}"));
+                    }
+                }
+            }
+        }
+        if self.listenbrainz_user.is_some() && !crate::listenbrainz::session_present() {
+            self.listenbrainz_user = None;
+            self.lb_scrobble = None;
+        }
+        if self.listenbrainz_user.is_none() {
+            return;
+        }
+        let Some((track_id, artist, track, album)) = self
+            .heard_song()
+            .filter(|_| self.playing() && !self.buffering)
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.artists.first().map(|a| a.name.clone()).unwrap_or_default(),
+                    t.title.clone(),
+                    t.album.as_ref().map(|a| a.name.clone()),
+                )
+            })
+        else {
+            if let Some(st) = &mut self.lb_scrobble {
+                st.pause();
+            }
+            return;
+        };
+        if artist.trim().is_empty() || track.trim().is_empty() {
+            return;
+        }
+        let (pos, seek_rev) = self.audio.status.position_and_seek_revision();
+        let dur = Duration::from_millis(self.audio.status.duration_ms.load(Ordering::Relaxed));
+        let http = self.backend.http();
+        let now_inst = std::time::Instant::now();
+        if self.lb_scrobble.as_ref().is_none_or(|s| s.generation != self.generation) {
+            let is_new_play = self.scrobble_unscrobbled_generation == Some(self.generation);
+            // Transport-only restarts (quality revert, song/video switch, recovery)
+            // keep the same play: carry the tracking state, updating the track id.
+            let carry = !is_new_play && self.lb_scrobble.is_some();
+            if carry {
+                let st = self.lb_scrobble.as_mut().expect("checked above");
+                st.generation = self.generation;
+                st.track_id = track_id.clone();
+                st.last_pos = Some(pos);
+                st.last_tick = Some(now_inst);
+                st.seek_revision = seek_rev;
+            } else {
+                let started_at = crate::unix_secs() as i64;
+                self.lb_scrobble = Some(LbScrobbleState::new(
+                    self.generation,
+                    started_at,
+                    pos,
+                    now_inst,
+                    seek_rev,
+                    track_id.clone(),
+                ));
+                let play = crate::listenbrainz::Scrobble {
+                    artist: artist.clone(),
+                    track: track.clone(),
+                    album: album.clone(),
+                    duration: (!dur.is_zero()).then_some(dur.as_secs() as u32),
+                    timestamp: started_at,
+                };
+                let snapshot = crate::listenbrainz::session_snapshot();
+                self.backend.spawn(async move {
+                    crate::listenbrainz::now_playing(&http, &play, snapshot).await
+                });
+                return;
+            }
+        }
+        let speed = self.audio.status.speed();
+        let Some(st) = &mut self.lb_scrobble else { return };
+        st.advance(pos, now_inst, speed, seek_rev);
+        if st.should_submit(dur, speed) {
+            st.submitted = true;
+            let play = crate::listenbrainz::Scrobble {
+                artist,
+                track,
+                album,
+                duration: (!dur.is_zero()).then_some(dur.as_secs() as u32),
+                timestamp: st.started_at,
+            };
+            let snapshot = crate::listenbrainz::session_snapshot();
+            self.backend.spawn(async move { crate::listenbrainz::scrobble(&http, play, snapshot).await });
+        }
+    }
+
+    /// Sign in to ListenBrainz via embedded webview (captures `auth_token` after login).
+    pub(super) fn listenbrainz_sign_in_web(&mut self) {
+        if self.listenbrainz_busy.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.listenbrainz_web_busy = true;
+        let profile = self.backend.data_dir().join("webview-listenbrainz");
+        let profile_cleanup = profile.clone();
+        let (busy, result, http, backend) = (
+            self.listenbrainz_busy.clone(),
+            self.listenbrainz_result.clone(),
+            self.backend.http(),
+            self.backend.clone(),
+        );
+        crate::login::spawn(crate::login::Site::ListenBrainz, profile, move |outcome| {
+            let b = backend.clone();
+            backend.spawn(async move {
+                let res = match outcome {
+                    crate::login::Outcome::Token(token) => crate::listenbrainz::sign_in_with_token(&http, &token)
+                        .await
+                        .map_err(|e| format!("{e:#}")),
+                    crate::login::Outcome::Cancelled => Err(String::new()),
+                    crate::login::Outcome::Failed(e) => Err(e),
+                    crate::login::Outcome::Cookie(_) => Err("Unexpected sign-in response.".to_owned()),
+                };
+                *result.lock().unwrap() = Some(res);
+                busy.store(false, Ordering::Relaxed);
+                b.wake();
+            });
+            std::thread::spawn(move || crate::login::forget(&profile_cleanup));
+        });
+    }
+
+    /// Sign in to ListenBrainz by validating and saving a pasted User Token.
+    pub(super) fn listenbrainz_sign_in_token(&mut self, token: String) {
+        if self.listenbrainz_busy.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.listenbrainz_web_busy = false;
+        let (busy, result, http, backend) = (
+            self.listenbrainz_busy.clone(),
+            self.listenbrainz_result.clone(),
+            self.backend.http(),
+            self.backend.clone(),
+        );
+        self.backend.spawn(async move {
+            let r = crate::listenbrainz::sign_in_with_token(&http, &token)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            *result.lock().unwrap() = Some(r);
+            busy.store(false, Ordering::Relaxed);
+            backend.wake();
+        });
+    }
+
+    pub(super) fn listenbrainz_sign_out(&mut self) {
+        crate::listenbrainz::sign_out();
+        self.listenbrainz_user = None;
+        self.lb_scrobble = None;
+        self.listenbrainz_show_token = false;
+        self.listenbrainz_token_draft.clear();
+        let profile = self.backend.data_dir().join("webview-listenbrainz");
+        std::thread::spawn(move || crate::login::forget(&profile));
     }
 
     /// Update checks: shortly after launch, then every six hours. A downloaded update is
@@ -941,6 +1111,131 @@ impl App {
 pub(super) fn is_wayland(frame: &eframe::Frame) -> bool {
     use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     frame.display_handle().is_ok_and(|h| matches!(h.as_raw(), RawDisplayHandle::Wayland(_)))
+}
+
+/// Per-play ListenBrainz tracking: preserves the playback-start timestamp across
+/// pauses/seeks/speed changes and accumulates actual listening time while excluding
+/// seek jumps, pauses, and buffering.
+pub(super) struct LbScrobbleState {
+    pub(super) generation: u64,
+    pub(super) started_at: i64,
+    pub(super) track_id: String,
+    listened: Duration,
+    last_pos: Option<Duration>,
+    last_tick: Option<std::time::Instant>,
+    seek_revision: u64,
+    pub(super) submitted: bool,
+}
+
+impl LbScrobbleState {
+    /// Maximum extra playback-position advance over wall-clock time before treating
+    /// a jump as a forward seek rather than normal audio-buffer chunking.
+    const SEEK_TOLERANCE: Duration = Duration::from_millis(750);
+
+    pub(super) fn new(
+        generation: u64,
+        started_at: i64,
+        pos: Duration,
+        now: std::time::Instant,
+        seek_revision: u64,
+        track_id: String,
+    ) -> Self {
+        Self {
+            generation,
+            started_at,
+            track_id,
+            listened: Duration::ZERO,
+            last_pos: Some(pos),
+            last_tick: Some(now),
+            seek_revision,
+            submitted: false,
+        }
+    }
+
+    pub(super) fn pause(&mut self) {
+        self.last_pos = None;
+        self.last_tick = None;
+    }
+
+    pub(super) fn advance(&mut self, pos: Duration, now: std::time::Instant, speed: f32, seek_revision: u64) {
+        if seek_revision != self.seek_revision {
+            self.seek_revision = seek_revision;
+            self.last_pos = Some(pos);
+            self.last_tick = Some(now);
+            return;
+        }
+        if let (Some(prev_pos), Some(prev_tick)) = (self.last_pos, self.last_tick)
+            && pos >= prev_pos
+        {
+            let pos_dt = pos - prev_pos;
+            let wall_dt = now.saturating_duration_since(prev_tick);
+            let speed = speed.max(0.25);
+            let max_normal = wall_dt.mul_f64(f64::from(speed)) + Self::SEEK_TOLERANCE;
+            if pos_dt <= max_normal {
+                // Convert the accepted media-position delta to wall-clock time.
+                self.listened += pos_dt.div_f32(speed);
+            }
+        }
+        self.last_pos = Some(pos);
+        self.last_tick = Some(now);
+    }
+
+    pub(super) fn should_submit(&self, duration: Duration, speed: f32) -> bool {
+        let speed = speed.max(0.25);
+        let media_threshold = (duration / 2).min(Duration::from_secs(240));
+        let wall_threshold = media_threshold.div_f32(speed);
+        !self.submitted
+            && duration >= Duration::from_secs(30)
+            && self.listened >= wall_threshold
+    }
+}
+
+#[cfg(test)]
+mod lb_tests {
+    use super::*;
+
+    #[test]
+    fn seek_jump_and_midpoint_resume_do_not_trigger_submit() {
+        let dur = Duration::from_secs(240);
+        let t0 = std::time::Instant::now();
+        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0, 0, String::new());
+
+        // Play 5s normally, then seek forward to 130s in one 16ms frame.
+        st.advance(Duration::from_secs(5), t0 + Duration::from_secs(5), 1.0, 0);
+        st.advance(Duration::from_secs(130), t0 + Duration::from_millis(5_016), 1.0, 0);
+        assert_eq!(st.listened, Duration::from_secs(5));
+        assert!(!st.should_submit(dur, 1.0));
+
+        // Explicit fractional seek (500ms) with bumped seek_revision must not add listening time.
+        let mut near = LbScrobbleState::new(3, 1_766_100_200, Duration::ZERO, t0, 1, String::new());
+        near.advance(Duration::from_millis(119_500), t0 + Duration::from_millis(119_500), 1.0, 1);
+        near.advance(Duration::from_millis(120_000), t0 + Duration::from_millis(119_516), 1.0, 2);
+        assert_eq!(near.listened, Duration::from_millis(119_500));
+        assert!(!near.should_submit(dur, 1.0));
+
+        // Resuming a 240s track past its midpoint starts at zero listening time.
+        let resumed = LbScrobbleState::new(2, 1_766_100_100, Duration::from_secs(150), t0, 0, String::new());
+        assert!(!resumed.should_submit(dur, 1.0));
+    }
+
+    #[test]
+    fn pauses_preserve_started_at_and_exclude_paused_time() {
+        let dur = Duration::from_secs(240);
+        let t0 = std::time::Instant::now();
+        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0, 0, String::new());
+
+        // Listen 60s, pause for 60s, then listen another 60s -> threshold reached, started_at unchanged.
+        st.advance(Duration::from_secs(60), t0 + Duration::from_secs(60), 1.0, 0);
+        assert!(!st.should_submit(dur, 1.0));
+        st.pause();
+        st.advance(Duration::from_secs(60), t0 + Duration::from_secs(120), 1.0, 0);
+        assert_eq!(st.listened, Duration::from_secs(60));
+        assert!(!st.should_submit(dur, 1.0));
+        st.advance(Duration::from_secs(120), t0 + Duration::from_secs(180), 1.0, 0);
+        assert_eq!(st.listened, Duration::from_secs(120));
+        assert!(st.should_submit(dur, 1.0));
+        assert_eq!(st.started_at, 1_766_100_000);
+    }
 }
 
 /// Whether a tray click made `at` has waited out `wait` (the double-click time). Until

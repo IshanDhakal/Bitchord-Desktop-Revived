@@ -26,6 +26,8 @@ pub enum Site {
     /// discord.com, for Rich Presence through the linked account (fresh-iframe
     /// token capture, like ForkChord's agent shim).
     Discord,
+    /// listenbrainz.org, for scrobbling (reads `current_user.auth_token` once signed in).
+    ListenBrainz,
 }
 
 impl Site {
@@ -34,6 +36,7 @@ impl Site {
             Site::Google => FLAG,
             Site::Spotify => SPOTIFY_FLAG,
             Site::Discord => DISCORD_FLAG,
+            Site::ListenBrainz => LISTENBRAINZ_FLAG,
         }
     }
 
@@ -42,6 +45,7 @@ impl Site {
             Site::Google => tr!("login-youtube"),
             Site::Spotify => tr!("transfer-sign-in-spotify"),
             Site::Discord => tr!("login-discord"),
+            Site::ListenBrainz => tr!("login-listenbrainz"),
         }
     }
 
@@ -50,6 +54,7 @@ impl Site {
             Site::Google => "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F",
             Site::Spotify => "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
             Site::Discord => "https://discord.com/login",
+            Site::ListenBrainz => "https://listenbrainz.org/login/musicbrainz/?next=/settings/",
         }
     }
 
@@ -59,6 +64,7 @@ impl Site {
             Site::Google => "https://music.youtube.com/",
             Site::Spotify => "https://open.spotify.com/",
             Site::Discord => "https://discord.com/",
+            Site::ListenBrainz => "https://listenbrainz.org/",
         }
     }
 
@@ -67,7 +73,7 @@ impl Site {
         match self {
             Site::Google => "SAPISID",
             Site::Spotify => "sp_dc",
-            Site::Discord => "",
+            Site::Discord | Site::ListenBrainz => "",
         }
     }
 }
@@ -89,6 +95,7 @@ const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWe
 pub const FLAG: &str = "--login";
 pub const SPOTIFY_FLAG: &str = "--login-spotify";
 pub const DISCORD_FLAG: &str = "--login-discord";
+pub const LISTENBRAINZ_FLAG: &str = "--login-listenbrainz";
 
 /// Show the sign-in window in a child process; `done` is called exactly once.
 pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send + 'static) {
@@ -321,7 +328,10 @@ fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
 
 fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     if matches!(site, Site::Discord) {
-        return run_discord(site, profile_dir);
+        return run_token_window(site, profile_dir, DISCORD_TOKEN_SCRIPT);
+    }
+    if matches!(site, Site::ListenBrainz) {
+        return run_token_window(site, profile_dir, LISTENBRAINZ_TOKEN_SCRIPT);
     }
     let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
 
@@ -376,9 +386,8 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
                         outcome = Outcome::Cookie(match site {
                             Site::Spotify => c.value().to_owned(),
                             Site::Google => cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect::<Vec<_>>().join("; "),
-                            // Never reached: the Discord window has no session cookie and
-                            // `run` branches off to `run_discord` before this path.
-                            Site::Discord => String::new(),
+                            // Never reached: token-capture windows branch before this path.
+                            Site::Discord | Site::ListenBrainz => String::new(),
                         });
                         *flow = ControlFlow::Exit;
                     } else {
@@ -400,9 +409,8 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
                                 outcome = Outcome::Cookie(match site {
                                     Site::Spotify => c.value().to_owned(),
                                     Site::Google => cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect::<Vec<_>>().join("; "),
-                                    // Never reached: the Discord window has no session cookie and
-                                    // `run` branches off to `run_discord` before this path.
-                                    Site::Discord => String::new(),
+                                    // Never reached: token-capture windows branch before this path.
+                                    Site::Discord | Site::ListenBrainz => String::new(),
                                 });
                                 *flow = ControlFlow::Exit;
                             } else if n < 30 {
@@ -441,17 +449,50 @@ const DISCORD_TOKEN_SCRIPT: &str = concat!(
     "grab();window.addEventListener('load',grab);setInterval(grab,2000);})();"
 );
 
-/// The Discord window: there's no cookie to catch — the account token hides behind a
-/// fresh same-origin iframe once the app has booted (Discord takes `localStorage`
-/// away from its own window), so the page itself reads it back every two seconds and
-/// posts it through the webview's IPC channel, as ForkChord's agent shim does.
-fn run_discord(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
-    let mut event_loop = EventLoopBuilder::<String>::with_user_event().build();
+/// Reads `current_user.auth_token` from ListenBrainz's `#global-react-props` JSON once
+/// signed in (with a fallback to the token input on `/settings/`).
+const LISTENBRAINZ_EXTRACT_SCRIPT: &str = concat!(
+    "(function(){try{",
+    "if(location.hostname!=='listenbrainz.org')return;",
+    "var el=document.getElementById('global-react-props');",
+    "if(el&&el.textContent){var d=JSON.parse(el.textContent);",
+    "var t=d&&d.current_user&&d.current_user.auth_token;",
+    "if(typeof t==='string'&&t.length>=20){window.ipc.postMessage(t);return;}}",
+    "var inp=document.querySelector('input#auth-token, input[name=\"auth_token\"]');",
+    "if(inp&&typeof inp.value==='string'&&inp.value.trim().length>=20){",
+    "window.ipc.postMessage(inp.value.trim());}",
+    "}catch(e){}})();"
+);
+
+const LISTENBRAINZ_TOKEN_SCRIPT: &str = concat!(
+    "(function(){var grab=function(){try{",
+    "if(location.hostname!=='listenbrainz.org')return;",
+    "var el=document.getElementById('global-react-props');",
+    "if(el&&el.textContent){var d=JSON.parse(el.textContent);",
+    "var t=d&&d.current_user&&d.current_user.auth_token;",
+    "if(typeof t==='string'&&t.length>=20){window.ipc.postMessage(t);return;}}",
+    "var inp=document.querySelector('input#auth-token, input[name=\"auth_token\"]');",
+    "if(inp&&typeof inp.value==='string'&&inp.value.trim().length>=20){",
+    "window.ipc.postMessage(inp.value.trim());}",
+    "}catch(e){}};",
+    "grab();window.addEventListener('DOMContentLoaded',grab);window.addEventListener('load',grab);setInterval(grab,1500);})();"
+);
+
+enum TokenEvent {
+    Token(String),
+    PageLoaded(String),
+}
+
+/// Token-capture login window (Discord & ListenBrainz): injects `script` and waits until
+/// the signed-in page posts the account token over the webview's IPC channel.
+fn run_token_window(site: Site, profile_dir: PathBuf, script: &str) -> anyhow::Result<Outcome> {
+    let mut event_loop = EventLoopBuilder::<TokenEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title(site.title())
         .with_inner_size(tao::dpi::LogicalSize::new(480.0, 720.0))
         .build(&event_loop)?;
-    let proxy = event_loop.create_proxy();
+    let ipc_proxy = event_loop.create_proxy();
+    let page_proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     let store = store_id(&profile_dir);
     let mut context = WebContext::new(Some(profile_dir));
@@ -464,26 +505,48 @@ fn run_discord(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     let webview = build_in(
         crate::proxy::webview(builder, false)
             .with_ipc_handler(move |req| {
-                // The script's answer: the token, still wrapped in its JSON quotes.
+                // The script's answer: the token, still wrapped in its JSON quotes if any.
                 let token = req.body().trim().trim_matches('"');
                 // A real token is long; short answers are the page not signed in yet,
                 // or noise from something else posting on the channel.
-                if token.len() > 20 && token.bytes().all(|b| b.is_ascii_graphic()) {
-                    let _ = proxy.send_event(token.to_owned());
+                if token.len() >= 20 && token.bytes().all(|b| b.is_ascii_graphic()) {
+                    let _ = ipc_proxy.send_event(TokenEvent::Token(token.to_owned()));
                 }
             })
-            .with_initialization_script(DISCORD_TOKEN_SCRIPT)
+            .with_on_page_load_handler(move |ev, url| {
+                if matches!(ev, PageLoadEvent::Finished) {
+                    let _ = page_proxy.send_event(TokenEvent::PageLoaded(url));
+                }
+            })
+            .with_initialization_script(script)
             .with_url(site.start()),
         &window,
     )?;
 
     let mut outcome = Outcome::Cancelled;
+    let mut saw_mb_login = false;
     event_loop.run_return(|event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
-            Event::UserEvent(token) => {
+            Event::UserEvent(TokenEvent::Token(token)) => {
                 outcome = Outcome::Token(token);
                 *flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(TokenEvent::PageLoaded(url)) if matches!(site, Site::ListenBrainz) => {
+                let base = url.split(['?', '#']).next().unwrap_or(&url);
+                log::info!("listenbrainz login: loaded {base}");
+                if base.starts_with("https://metabrainz.org/login") {
+                    saw_mb_login = true;
+                } else if saw_mb_login
+                    && (base == "https://metabrainz.org/" || base == "https://metabrainz.org" || base == "https://metabrainz.org/profile")
+                {
+                    // MetaBrainz's React login form drops `?next=` and lands on its homepage
+                    // once signed in; resume ListenBrainz's OAuth flow now that the session exists.
+                    saw_mb_login = false;
+                    let _ = webview.load_url(site.start());
+                } else if base.starts_with("https://listenbrainz.org/") {
+                    let _ = webview.evaluate_script(LISTENBRAINZ_EXTRACT_SCRIPT);
+                }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *flow = ControlFlow::Exit,
             _ => {}

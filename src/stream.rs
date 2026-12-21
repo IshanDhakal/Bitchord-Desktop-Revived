@@ -21,6 +21,7 @@ const BLOCK: u64 = 256 * 1024;
 /// waits on this one alone, and it still holds seconds of audio while the next arrive.
 const FIRST: u64 = 64 * 1024;
 const WORKERS: usize = 4;
+const DASH_WORKERS: usize = 2;
 /// Tries per block before the download gives up, waiting a little longer each time
 /// (about half a minute in all): long enough to ride out a dropped connection.
 const RETRIES: u32 = 6;
@@ -661,7 +662,8 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
         }
     }
     let mut set = tokio::task::JoinSet::new();
-    for _ in 0..WORKERS {
+    let workers = if dash { DASH_WORKERS } else { WORKERS };
+    for _ in 0..workers {
         let (http, ua, shared, slot, ahead) = (http.clone(), ua.clone(), shared.clone(), slot.clone(), ahead.clone());
         set.spawn(async move {
             loop {

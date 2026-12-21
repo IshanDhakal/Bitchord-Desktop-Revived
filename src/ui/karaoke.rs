@@ -1457,17 +1457,18 @@ impl View {
                 let on = sung_now;
                 let past = css.past.map_or((1.0, 0.0), |p| (p[0], p[1]));
                 let upcoming = css.upcoming.map_or((1.0, 0.0), |p| (p[0], p[1]));
+                let completed = t >= b.start + b.dur;
                 let is_past = match first_active {
-                    Some(a) => i < a,
+                    Some(a) => i < a || completed,
                     None => lines_n > 0 && t >= first_line_start,
                 };
                 let target = if hovered || on {
                     (1.0, 0.0)
                 } else {
                     match (first_active, last_sung_now) {
-                        (Some(a), _) if i < a => past,
+                        (Some(a), _) if (i < a || completed) && !user => past,
                         (_, Some(l)) if i > l => upcoming,
-                        (None, _) if is_past => past,
+                        (None, _) if is_past && !user => past,
                         // Nothing sung yet, though the view may already be scrolling.
                         (_, None) => upcoming,
                         _ => (1.0, 0.0),
@@ -1994,8 +1995,9 @@ fn light_paint(
         // The preset's own dimming, by distance from the line being sung (upstream
         // ytm-rs's line states: `active` runs ahead for scrolling and must not pick
         // the next line's dimming early).
+        let completed = t >= b.start + b.dur;
         let past = match first_active {
-            Some(a) => i < a,
+            Some(a) => i < a || completed,
             None => lines_n > 0 && t >= first_line_start,
         };
         let dist = if past {
