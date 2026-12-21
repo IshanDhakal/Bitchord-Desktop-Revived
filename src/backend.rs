@@ -4295,9 +4295,12 @@ impl Backend {
         let reverted = self.reverted.lock().unwrap();
         let active = current.as_ref().filter(|(id, _)| id == video_id).map(|(_, s)| s.as_ref());
         let mut published = self.published.lock().unwrap();
+        // A quality choice made after the engine took the handoff can't undo it:
+        // the committed stream is what's playing. Publish it so `current` and
+        // the choice's follow-up see the copy that actually took over; commit
+        // order and `preferred_over` still drop it under a newer commit.
         if !publish_upgrade(*published, generation, order, &shared, active, mode)
             || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
-            || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
             || reverted.contains(video_id)
         {
             log::debug!("hi-res upgrade for {video_id} dropped after the engine took it: a better copy or another song won");
