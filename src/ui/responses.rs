@@ -945,11 +945,20 @@ impl App {
                     self.toast(tr!("player-quality-missing"));
                 }
             }
-            Resp::UpgradingQuality { generation, active, .. } => {
+            Resp::UpgradingQuality { generation, active, upgraded } => {
                 // The aggregate indicator only: one hold shows it, the last release
                 // hides it. It never completes an ask; the ask's own close does.
                 if generation == self.generation {
                     self.upgrading_quality = active;
+                    // A duplicate hide that landed nothing must not erase a success;
+                    // only the next active upgrade or a new song clears it.
+                    if active {
+                        self.upgraded_quality = false;
+                    } else if upgraded {
+                        self.upgraded_quality = true;
+                    }
+                    let track = self.current().map(|t| t.id.clone());
+                    super::nowplaying::record_upgrade(ctx, now, track, active, self.upgraded_quality);
                 }
             }
             Resp::ServerQueue(q) => self.adopt_server_queue(q),

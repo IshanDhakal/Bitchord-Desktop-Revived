@@ -17,10 +17,76 @@ pub(super) struct Glow {
     tex: egui::TextureHandle,
 }
 
+/// BitChord-PC's full-screen spring (fullScreenTransition.ts): critically damped,
+/// Ω = 7.5 — a ~0.45 s settle without bounce — 480 ms in and 420 ms out, restarting
+/// from wherever a reversed flight stood so rapid open/close continues smoothly.
+const OPEN_SECS: f64 = 0.480;
+const CLOSE_SECS: f64 = 0.420;
+const OMEGA: f32 = 7.5;
+
+fn spring(u: f32) -> f32 {
+    if u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    let e = (-OMEGA * u).exp();
+    (1.0 - (1.0 + OMEGA * u) * e) / (1.0 - (1.0 + OMEGA) * (-OMEGA).exp())
+}
+
+/// The flight in progress: where it stands (0 at the pill, 1 fully open) and when it
+/// began, so a direction change takes over from the current position.
+#[derive(Clone, Copy)]
+struct NpOpen {
+    on: bool,
+    from: f32,
+    t0: f64,
+}
+
+pub(super) fn open_progress(ctx: &egui::Context, on: bool) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let id = egui::Id::unique("np-open-spring");
+    // Reduce motion lands the flight at once.
+    if theme::speed() <= 0.0 {
+        let target = if on { 1.0 } else { 0.0 };
+        ctx.data_mut(|d| d.insert_temp(id, NpOpen { on, from: target, t0: now }));
+        return target;
+    }
+    let mut a = ctx.data(|d| d.get_temp::<NpOpen>(id)).unwrap_or(NpOpen { on, from: 0.0, t0: now });
+    let val = |a: NpOpen| -> f32 {
+        let dur = if a.on { OPEN_SECS } else { CLOSE_SECS };
+        let u = ((now - a.t0) / dur).clamp(0.0, 1.0) as f32;
+        let target = if a.on { 1.0 } else { 0.0 };
+        a.from + (target - a.from) * spring(u)
+    };
+    if a.on != on {
+        a.from = val(a);
+        a.on = on;
+        a.t0 = now;
+    }
+    let v = val(a);
+    ctx.data_mut(|d| d.insert_temp(id, a));
+    let dur = if a.on { OPEN_SECS } else { CLOSE_SECS };
+    if now - a.t0 < dur {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    v
+}
+
+/// The sheet's artwork flight: while it runs the sleeve is drawn where the player
+/// bar's art is, growing into the column's place (BitChord-PC's artwork FLIP).
+#[derive(Clone, Copy)]
+struct Flight {
+    pill_art: Rect,
+    t: f32,
+}
+
 pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
     use crate::preset::BgMode;
     const SWIPE_KEY: &str = "now-playing";
-    let t = theme::anim_bool_timed(ctx, "np-open", app.np_open && app.current().is_some(), 0.42);
+    let on = app.np_open && app.current().is_some();
+    let t = open_progress(ctx, on);
     if t < 1.0 {
         super::bar_swipe::reset(ctx, SWIPE_KEY);
     }
@@ -37,7 +103,26 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
     // The player brings its own transport, so it takes the whole window: the capsule
     // under it belongs to the pages it covers.
     let full = screen;
-    let rect = full.translate(vec2(0.0, full.height() * (1.0 - t)));
+    // The sheet grows out of the player bar's pill and collapses back into it, its
+    // rect interpolated between the two — and the pill's art stands down for the
+    // flight, so only the flying sleeve is seen between the two places.
+    let pill = super::shell::pill_rect(ctx, full);
+    let pill_art = super::shell::pill_art_rect(ctx, pill);
+    let flying = t < 0.999;
+    super::shell::set_flight(ctx, flying);
+    let rect = Rect::from_min_max(pill.min.lerp(full.min, t), pill.max.lerp(full.max, t));
+    let corner = (super::shell::BAR_H / 2.0) * (1.0 - t);
+    // The flight's own progress: 0 as it starts, 1 as it lands, whichever way it goes.
+    let prog = if on { t } else { 1.0 - t };
+    // The backdrop blooms in over the open's first third and dissolves back into the
+    // pill over the close; the whole sheet fades only in the close's last part, so the
+    // real pill shows through as the copy lands on it.
+    let bloom = if on { (prog / 0.35).clamp(0.0, 1.0) } else { 1.0 - ((prog - 0.38) / 0.54).clamp(0.0, 1.0) };
+    let root = if on { 1.0 } else { 1.0 - ((prog - 0.85) / 0.15).clamp(0.0, 1.0) };
+    // Chrome — everything but the artwork — rises in over the open's last stretch and
+    // falls away first on the close.
+    let chrome = root * (if on { ((prog - 0.16) / 0.62).clamp(0.0, 1.0) } else { 1.0 - (prog / 0.42).clamp(0.0, 1.0) });
+    let dy = if on { 14.0 * (1.0 - ((prog - 0.12) / 0.72).clamp(0.0, 1.0)) } else { 10.0 * (prog / 0.5).clamp(0.0, 1.0) };
     let look = app.look();
     let b = &look.background;
     let video_only = app.fullscreen && app.video_full;
@@ -60,7 +145,14 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
             let painter = ui.painter_at(rect);
             let mode = app.np_bg.unwrap_or(b.mode);
             let art = matches!(mode, BgMode::Kawarp | BgMode::CoverStatic);
-            if mode == BgMode::CoverFullbleed {
+            let veil = bloom * root;
+            if veil < 1.0 {
+                // While the sheet is still mostly the pill the backdrop is a veil of
+                // the view's own colour the glass shows through — the shader pass the
+                // painter cannot alpha joins once the sheet has landed.
+                painter.rect_filled(rect, corner, theme::with_alpha(look.solid(), veil));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            } else if mode == BgMode::CoverFullbleed {
                 // The cover itself fills the screen behind a scrim. With the lyrics-only
                 // layout on a wide window it fills the height on the left instead and
                 // fades out toward the lyrics (reCover).
@@ -103,15 +195,29 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
                 painter.rect_filled(rect, 0.0, theme::lerp_color(theme::bg(), app.accent_color(), 0.25));
             }
             let k = b.scrim / 0.3;
-            super::shell::vgradient(ui.painter(), rect, theme::shade((0.18 * k).min(0.95)), theme::shade((0.42 * k).min(0.95)));
+            let scrim_top = theme::shade((0.18 * k).min(0.95));
+            let scrim_bottom = theme::shade((0.42 * k).min(0.95));
+            super::shell::vgradient(ui.painter(), rect, theme::with_alpha(scrim_top, veil), theme::with_alpha(scrim_bottom, veil));
             // The spectrum at the view's foot, over the scrim and behind everything the
             // view draws above it, whichever tab is showing.
             super::visualizer::draw(app, ui, rect);
             if app.ambient_light && app.shown_video().is_some() {
                 paint_glow(app, ui, rect);
             }
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(32.0, 20.0))));
-            body(app, &mut child, now);
+            // The layout stays the open view's the whole flight: only what the sheet
+            // has grown to is revealed, with the chrome faded in and settled by the
+            // spring's end.
+            let content = full.shrink2(vec2(32.0, 20.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content.translate(vec2(0.0, dy))));
+            child.set_clip_rect(rect);
+            if chrome < 1.0 {
+                child.multiply_opacity(chrome);
+                if chrome > 0.001 {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                }
+            }
+            let flight = flying.then(|| Flight { pill_art, t });
+            body(app, &mut child, now, flight);
             // A finger swiping down it closes it, as on the bar; not one dragging the
             // lyrics, the seek line or the window. After `body`, so those drags are known.
             if t >= 1.0 {
@@ -222,7 +328,7 @@ fn panel_motion(app: &App, ctx: &egui::Context, no_lyrics: bool) -> PanelMotion 
     PanelMotion { tab: state.last_panel, p, panel_vis, art_vis }
 }
 
-fn body(app: &mut App, ui: &mut Ui, now: f64) {
+fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     use crate::preset::{Layout, Side};
     // An Automix handoff keeps the outgoing song here until the next one is the louder
     // of the two (see `MixFrom`): its track, seek line and lyrics lag the queue's switch.
@@ -347,7 +453,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
         if art_vis > 0.001 {
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content));
             cui.multiply_opacity(art_vis);
-            cover_column(app, &mut cui, col_art.translate(vec2(-slide * (1.0 - art_vis), 0.0)), &track, &heard, no_lyrics, now, px);
+            cover_column(app, &mut cui, col_art.translate(vec2(-slide * (1.0 - art_vis), 0.0)), &track, &heard, no_lyrics, now, px, flight);
         } else {
             // Hidden behind the lyrics: have it loaded for when they're turned off.
             widgets::preload_cover(ui.ctx(), &track.thumbs, px);
@@ -365,7 +471,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
         let col = Rect::from_min_max(col_art.min.lerp(col_panel.min, glide), col_art.max.lerp(col_panel.max, glide));
         // One image size for the whole glide, the bigger of its two ends.
         let px = (art_side(cs, col_art).max(art_side(cs, col_panel)) * ppp) as u32;
-        cover_column(app, ui, col, &track, &heard, no_lyrics, now, px);
+        cover_column(app, ui, col, &track, &heard, no_lyrics, now, px, flight);
         if cs.side == Side::Right {
             Rect::from_min_max(content.min, pos2(col_panel.left() - 28.0, content.bottom()))
         } else {
@@ -1110,7 +1216,7 @@ fn art_side(cs: &crate::preset::CoverStyle, col: Rect) -> f32 {
 /// transport — the order the reference keeps them in. `heard`: what's heard (the song
 /// version of the video on show, the outgoing song of a handoff), for its star and
 /// menus. `px`: the size to fetch the image at (fixed while the column glides).
-fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Track, heard: &crate::model::Track, no_lyrics: bool, now: f64, px: u32) {
+fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Track, heard: &crate::model::Track, no_lyrics: bool, now: f64, px: u32, flight: Option<Flight>) {
     use crate::preset::Shape;
     // A handoff's outgoing song is still what's heard: its seek is its own.
     let hold = app.mix_hold().map(|h| (h.total, h.mix, app.mix_hold_pos(h)));
@@ -1121,12 +1227,25 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let round = cs.shape != Shape::Rounded;
     let radius = if round { side / 2.0 } else { cs.radius.clamp(0.0, side / 2.0) };
     let cr = egui::CornerRadius::same(radius.min(255.0) as u8);
-    // Settings › Appearance: the sleeve's shadow and glow can be left out entirely.
-    if app.cover_fx && cs.glow > 0.0 {
+    // BitChord-PC's artwork flight: while the sheet flies, the sleeve stands where
+    // the pill's art is and grows into the column's place, its corner coming with it
+    // from the pill's own 6 px to the sleeve's. It rides above the chrome fade — it
+    // is the pill's art travelling, not a piece of the view settling in.
+    let flying = flight.is_some();
+    let drawn = flight.map_or(art, |f| Rect::from_min_max(f.pill_art.min.lerp(art.min, f.t), f.pill_art.max.lerp(art.max, f.t)));
+    let drawn_radius = flight.map_or(radius, |f| 6.0 + (radius - 6.0) * f.t);
+    let drawn_cr = egui::CornerRadius::same(drawn_radius.min(255.0) as u8);
+    let saved = ui.opacity();
+    if flying {
+        ui.set_opacity(1.0);
+    }
+    // Settings › Appearance: the sleeve's shadow and glow can be left out entirely,
+    // and stand down while the sleeve flies rather than travelling before it.
+    if !flying && app.cover_fx && cs.glow > 0.0 {
         let s = egui::epaint::Shadow { offset: [0, 16], blur: 90, spread: 6, color: theme::with_alpha(app.accent_color(), cs.glow.min(1.0) * 0.7) };
         ui.painter().add(s.as_shape(art, cr));
     }
-    if app.cover_fx && cs.shadow > 0.0 {
+    if !flying && app.cover_fx && cs.shadow > 0.0 {
         widgets::soft_shadow(ui, art, radius.min(255.0), 60.0, cs.shadow.min(1.0));
     }
     let tint = Color32::from_gray((cs.brightness.clamp(0.1, 1.0) * 255.0) as u8);
@@ -1137,27 +1256,28 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / cs.spin_secs.max(4.0) as f64) % std::f64::consts::TAU;
         }
         let angle = if cs.shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
-        widgets::paint_disc(ui, egui::Id::unique("np-art"), art.center(), side / 2.0, &track.thumbs, angle, tint, px);
+        widgets::paint_disc(ui, egui::Id::unique("np-art"), drawn.center(), drawn.width() / 2.0, &track.thumbs, angle, tint, px);
         if cs.shape == Shape::Record {
             // Vinyl: faint grooves and a spindle hole.
             let p = ui.painter();
             for i in 1..6 {
-                p.circle_stroke(art.center(), side / 2.0 * (0.42 + i as f32 * 0.1), egui::Stroke::new(1.0, theme::shade(0.18)));
+                p.circle_stroke(drawn.center(), drawn.width() / 2.0 * (0.42 + i as f32 * 0.1), egui::Stroke::new(1.0, theme::shade(0.18)));
             }
-            p.circle_filled(art.center(), side * 0.09, theme::shade(0.35));
-            p.circle_filled(art.center(), side * 0.022, Color32::from_rgb(10, 10, 12));
+            p.circle_filled(drawn.center(), drawn.width() * 0.09, theme::shade(0.35));
+            p.circle_filled(drawn.center(), drawn.width() * 0.022, Color32::from_rgb(10, 10, 12));
         }
     } else {
-        widgets::paint_cover_xfade_px(ui, egui::Id::unique("np-art"), art, &track.thumbs, radius, 1.0, px);
+        widgets::paint_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, &track.thumbs, drawn_radius, 1.0, px);
         // The song's animated cover over the still until its first frame arrives:
         // Apple's clip for its release, or Spotify's canvas where Apple has none.
         if let Some(s) = app.animated_cover(ui.ctx(), track, px) {
-            widgets::paint_motion(ui, art, radius, &s);
+            widgets::paint_motion(ui, drawn, drawn_radius, &s);
         }
         if cs.brightness < 0.99 {
-            ui.painter().rect_filled(art, cr, theme::shade(1.0 - cs.brightness));
+            ui.painter().rect_filled(drawn, drawn_cr, theme::shade(1.0 - cs.brightness));
         }
     }
+    ui.set_opacity(saved);
     // Stats for nerds, on the foot of the sleeve: what the decoder is being fed.
     nerd_stats(app, ui, art, round);
     // The wheel over the cover sets the volume.
@@ -1312,13 +1432,6 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let badge_w = audio_badge_width(ui, app, false);
     if badge_w > 0.0 {
         audio_badge(app, ui, pos2(x0 + (w - badge_w) / 2.0, hit.bottom() + 1.0), false);
-    }
-    // While the two songs blend, its name sits between the two times.
-    let mixed = theme::anim_bool(ui.ctx(), "np-automix-on", app.mixing(), 0.3);
-    if mixed > 0.01 && badge_w == 0.0 {
-        let accent = theme::with_alpha(app.accent_color(), mixed);
-        let g = widgets::galley(ui, "Mixing", theme::semibold(10.5), accent, 80.0);
-        ui.painter().galley(pos2(x0 + (w - g.size().x) / 2.0, hit.bottom() + 3.0), g, accent);
     }
     if total > 0.0
         && let Some(p) = sresp.interact_pointer_pos()
@@ -2071,6 +2184,435 @@ fn output_only_label(active: &crate::audio::ActiveOutput) -> Option<&'static str
     }
 }
 
+// ------------------------------------------------------------------ quality wave
+//
+// BitChord-PC's LosslessWave drawn live (QualityBadge.tsx): while a quality
+// upgrade runs, three arches march around the wave silhouette, 1.6 s a lap with
+// the arches staggered; when the upgrade lands they resolve, the solid wave
+// seals in over them and the group blooms once — then the mark is the ordinary
+// one again. The paths are the glyph's own 100 × 53.36 box.
+
+/// The wave silhouette, path units (Apple's lossless glyph, traced).
+const LOSSLESS_WAVE_D: &str = "M34.91,0.02 L35.64,0.00 L36.64,0.08 L37.74,0.28 L39.04,0.69 L40.34,1.30 L41.75,2.18 L42.90,3.12 L44.25,4.46 L45.37,5.82 L47.37,8.92 L48.16,10.32 L49.47,13.02 L50.67,15.82 L51.97,19.22 L53.27,22.93 L56.51,32.83 L58.03,37.23 L59.63,41.33 L60.93,44.03 L62.02,45.83 L62.63,46.63 L63.05,47.10 L63.55,47.57 L64.05,47.95 L64.65,48.27 L65.25,48.47 L65.85,48.53 L66.45,48.48 L67.35,48.18 L68.35,47.56 L69.15,46.86 L69.86,46.10 L69.96,46.15 L71.22,48.13 L72.32,49.63 L72.29,49.73 L71.36,50.68 L70.26,51.57 L69.45,52.07 L68.25,52.66 L67.35,52.96 L66.45,53.18 L65.05,53.34 L64.15,53.35 L63.05,53.26 L61.75,52.98 L60.85,52.67 L59.75,52.16 L58.75,51.56 L57.55,50.65 L56.66,49.83 L55.71,48.83 L54.81,47.73 L54.01,46.63 L52.62,44.43 L51.54,42.43 L50.42,40.13 L49.22,37.33 L48.02,34.23 L46.92,31.13 L43.07,19.32 L41.58,15.02 L40.08,11.32 L39.37,9.82 L38.47,8.22 L37.46,6.82 L36.54,5.89 L35.64,5.29 L34.74,4.98 L34.24,4.94 L33.64,4.98 L33.14,5.09 L32.64,5.28 L31.64,5.88 L31.04,6.37 L30.14,7.28 L30.04,7.25 L28.98,5.52 L27.71,3.82 L27.67,3.72 L27.83,3.52 L28.44,2.89 L29.14,2.29 L29.94,1.70 L30.94,1.11 L31.84,0.69 L32.74,0.38 L34.04,0.10 Z M54.04,0.02 L54.85,0.00 L55.85,0.08 L57.05,0.31 L58.45,0.78 L59.15,1.10 L60.05,1.60 L61.55,2.69 L62.76,3.82 L64.17,5.42 L65.48,7.22 L66.59,9.02 L67.89,11.42 L68.88,13.52 L70.19,16.62 L71.18,19.22 L72.48,22.93 L75.56,32.47 L75.69,32.23 L76.27,29.53 L76.77,26.73 L77.32,23.13 L77.64,22.03 L77.93,21.62 L78.26,21.41 L78.66,21.31 L79.16,21.29 L79.66,21.38 L79.96,21.50 L80.39,21.82 L80.68,22.23 L80.84,22.83 L80.80,23.53 L80.09,27.93 L78.89,33.93 L78.18,36.93 L77.71,38.63 L78.33,40.23 L79.12,42.03 L79.93,43.63 L80.63,44.83 L81.44,46.03 L82.26,46.99 L82.96,47.65 L83.86,48.25 L84.76,48.56 L85.46,48.60 L86.26,48.47 L86.96,48.15 L87.66,47.67 L88.46,46.89 L89.09,46.13 L89.89,44.93 L90.87,43.13 L91.90,40.83 L92.90,38.13 L93.79,35.33 L94.59,32.43 L95.40,29.03 L96.01,26.03 L96.52,22.73 L96.63,22.33 L96.86,21.92 L97.17,21.62 L97.56,21.40 L98.07,21.29 L98.47,21.30 L99.07,21.47 L99.45,21.72 L99.79,22.13 L99.99,22.63 L100.00,23.33 L99.11,28.73 L98.50,32.03 L97.80,35.23 L97.29,37.23 L96.69,39.33 L96.00,41.43 L95.39,43.03 L94.59,44.83 L93.98,46.03 L93.10,47.53 L92.18,48.83 L91.42,49.73 L90.26,50.87 L89.36,51.57 L88.26,52.24 L87.36,52.66 L86.46,52.97 L85.16,53.25 L84.06,53.35 L83.16,53.35 L82.06,53.25 L80.66,52.95 L79.76,52.66 L78.86,52.26 L77.96,51.76 L76.96,51.06 L75.89,50.13 L75.01,49.23 L74.33,48.43 L73.44,47.23 L72.23,45.33 L71.03,43.13 L69.72,40.43 L68.52,37.63 L67.43,34.83 L66.22,31.43 L62.49,20.02 L60.98,15.62 L59.98,13.02 L59.29,11.42 L58.47,9.72 L57.67,8.32 L56.67,6.92 L55.65,5.88 L54.75,5.29 L54.25,5.09 L53.75,4.98 L52.85,4.98 L52.35,5.09 L51.65,5.37 L50.65,6.00 L49.35,7.26 L49.25,7.27 L48.08,5.42 L46.84,3.72 L47.65,2.87 L48.45,2.18 L49.25,1.61 L50.15,1.09 L51.25,0.60 L52.25,0.29 L53.25,0.09 Z M15.00,0.12 L16.64,0.03 L17.54,0.09 L18.24,0.20 L19.04,0.38 L19.94,0.68 L21.44,1.40 L22.64,2.19 L24.14,3.48 L25.47,4.92 L26.76,6.62 L27.98,8.52 L29.19,10.72 L30.26,12.92 L31.67,16.22 L32.67,18.82 L33.78,21.92 L37.41,33.13 L39.01,37.83 L40.21,40.93 L40.92,42.53 L41.63,43.93 L42.72,45.73 L43.70,46.93 L44.25,47.45 L44.95,47.96 L45.35,48.16 L45.95,48.37 L46.45,48.46 L47.05,48.46 L47.65,48.35 L48.15,48.16 L48.85,47.78 L49.45,47.33 L50.75,46.10 L51.91,47.93 L53.17,49.63 L52.45,50.44 L51.25,51.45 L50.65,51.86 L49.55,52.46 L48.55,52.85 L47.75,53.08 L46.75,53.26 L45.55,53.36 L44.75,53.34 L43.45,53.18 L42.55,52.97 L41.65,52.66 L40.74,52.26 L39.84,51.75 L39.14,51.27 L38.24,50.56 L37.36,49.73 L36.42,48.73 L35.01,46.93 L33.41,44.43 L32.12,42.03 L30.82,39.23 L29.71,36.53 L28.41,33.03 L26.92,28.63 L24.44,20.90 L24.34,21.07 L24.20,21.62 L23.62,24.43 L23.01,27.93 L22.67,30.53 L22.45,31.23 L22.15,31.63 L21.84,31.87 L21.34,32.06 L21.04,32.09 L20.54,32.06 L20.04,31.88 L19.74,31.68 L19.41,31.33 L19.20,30.83 L19.15,30.33 L19.80,26.03 L20.41,22.73 L21.10,19.42 L22.29,14.72 L20.87,11.22 L20.15,9.72 L19.37,8.32 L18.46,7.02 L17.84,6.32 L17.14,5.70 L16.24,5.19 L15.54,4.98 L14.44,4.98 L13.64,5.18 L12.93,5.50 L11.93,6.20 L11.29,6.82 L10.52,7.72 L9.70,8.92 L8.70,10.72 L7.72,12.92 L6.90,15.12 L6.02,17.92 L5.30,20.62 L4.60,23.73 L3.99,27.03 L3.48,30.63 L3.37,31.03 L3.16,31.43 L2.83,31.76 L2.53,31.94 L2.13,32.07 L1.53,32.08 L1.03,31.96 L0.63,31.73 L0.32,31.43 L0.09,31.03 L0.00,30.73 L0.00,30.03 L0.89,24.33 L1.70,20.12 L2.41,17.12 L3.32,13.92 L4.11,11.62 L5.19,9.02 L6.10,7.22 L7.22,5.42 L8.20,4.12 L9.56,2.72 L10.83,1.71 L12.03,1.01 L13.34,0.48 L14.04,0.29 Z";
+
+/// The arch centrelines the marching dashes run along.
+const LOSSLESS_ARCHES: [&str; 3] = [
+    "M1.7,30.5 C4.5,13.5 9.5,2.5 15.5,2.5 C22.5,2.5 28.5,20.0 33.5,34.5 C37.8,46.0 41.8,50.9 46.0,50.9 C48.8,50.9 50.5,49.4 51.8,48.2",
+    "M28.9,5.5 C31.2,3.4 33.0,2.5 35.0,2.5 C41.8,2.5 47.2,21.0 52.0,35.5 C56.2,46.5 60.5,50.9 65.3,50.9 C68.0,50.9 69.8,49.5 71.0,48.2",
+    "M48.1,5.5 C50.4,3.4 52.2,2.5 54.2,2.5 C61.2,2.5 66.8,21.5 71.8,36.0 C76.0,46.8 80.2,50.9 84.9,50.9 C92.0,50.9 95.8,38.0 98.3,23.0",
+];
+
+/// The wave's box, so the glyph draws as wide as the path is.
+const WAVE_ASPECT: f32 = 100.0 / 53.36;
+
+/// CSS `cubic-bezier(x1, y1, x2, y2)` easing over a linear 0..1, solved by
+/// bisection — the timing functions BitChord-PC's quality wave runs under.
+fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let coord = |t: f32, a: f32, b: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+    };
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if coord(mid, x1, x2) < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    coord((lo + hi) / 2.0, y1, y2)
+}
+
+/// BitChord-PC's `badge-pulse`: 0.9 s ease-in-out there and back, between the
+/// label's full ink and 0.35 of it.
+fn badge_pulse(now: f64) -> f32 {
+    let k = (now / 0.9).floor();
+    let u = (now / 0.9 - k) as f32;
+    let e = cubic_bezier(0.42, 0.0, 0.58, 1.0, u);
+    if (k as i64) % 2 == 0 { 1.0 - 0.65 * e } else { 0.35 + 0.65 * e }
+}
+
+static WAVE_SHAPE: std::sync::LazyLock<Vec<Vec<[f32; 2]>>> = std::sync::LazyLock::new(|| super::vector::polylines(LOSSLESS_WAVE_D));
+static ARCH_SHAPES: std::sync::LazyLock<Vec<Vec<Vec<[f32; 2]>>>> =
+    std::sync::LazyLock::new(|| LOSSLESS_ARCHES.iter().map(|d| super::vector::polylines(d)).collect());
+
+/// The wave's silhouette as an alpha mask, one byte per pixel, cached per size.
+fn wave_mask(w: usize, h: usize) -> std::sync::Arc<Vec<u8>> {
+    static MASKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<u8>>>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut masks = MASKS.lock().unwrap();
+    if let Some(m) = masks.get(&(w, h)) {
+        return m.clone();
+    }
+    let sx = w as f32 / 100.0;
+    let sy = h as f32 / 53.36;
+    let inside = |x: f32, y: f32| {
+        WAVE_SHAPE.iter().any(|poly| {
+            // ray cast: the path's own fill rule is a union of the three bumps
+            let mut hit = false;
+            let n = poly.len();
+            for i in 0..n {
+                let (a, b) = (poly[i], poly[(i + 1) % n]);
+                if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+                    hit = !hit;
+                }
+            }
+            hit
+        })
+    };
+    let mask: Vec<u8> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+            // the mask samples the path's own box, not the stretched canvas
+            inside(x / sx, y / sy) as u8 * 255
+        })
+        .collect();
+    let mask = std::sync::Arc::new(mask);
+    masks.insert((w, h), mask.clone());
+    mask
+}
+
+/// The stretch of a unit-length path the dash covers at `offset` with dash `dash`,
+/// over the 2.0 pattern the wave runs (the gap outlasts the path, so one dash at
+/// most is on it at a time).
+fn dash_windows(offset: f32, dash: f32) -> [(f32, f32); 3] {
+    let mut out = [(0.0, 0.0); 3];
+    for (i, k) in (-1..=1).enumerate() {
+        // visible where (s + offset) mod 2 falls inside the dash
+        let a = 2.0 * k as f32 - offset;
+        out[i] = (a.max(0.0).min(1.0), (a + dash).max(0.0).min(1.0));
+    }
+    out
+}
+
+/// One dash window's coverage of a stroked straight piece: alpha 1 on the line,
+/// falling to 0 at `hw` out (round caps come free of the distance).
+fn paint_segment(alpha: &mut [f32], w: usize, h: usize, a: [f32; 2], b: [f32; 2], hw: f32) {
+    let x0 = (a[0].min(b[0]) - hw).floor().max(0.0) as i32;
+    let x1 = (a[0].max(b[0]) + hw).ceil().min(w as f32 - 1.0) as i32;
+    let y0 = (a[1].min(b[1]) - hw).floor().max(0.0) as i32;
+    let y1 = (a[1].max(b[1]) + hw).ceil().min(h as f32 - 1.0) as i32;
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = [x as f32 + 0.5 - a[0], y as f32 + 0.5 - a[1]];
+            let t = if len2 > 0.0 { (p[0] * ab[0] + p[1] * ab[1]) / len2 } else { 0.0 }.clamp(0.0, 1.0);
+            let d = ((p[0] - ab[0] * t).powi(2) + (p[1] - ab[1] * t).powi(2)).sqrt();
+            let c = 1.0 - d / hw;
+            if c > 0.0 {
+                let i = y as usize * w + x as usize;
+                if alpha[i] < c {
+                    alpha[i] = c;
+                }
+            }
+        }
+    }
+}
+
+/// The wave's live phases: marching while the upgrade runs, then the 0.8 s
+/// resolve-and-seal finale after it lands.
+#[derive(Clone, Copy)]
+enum WaveAnim {
+    Upgrading,
+    Settle(f64),
+}
+
+#[derive(Clone, Default)]
+struct WaveState {
+    upgrading: bool,
+    track: Option<String>,
+    settle: Option<f64>,
+}
+
+/// Records an upgrade start or landing in the shared wave state, so the finale
+/// still plays when no badge draws during the upgrade (the window is hidden to
+/// the tray, for one).
+pub(super) fn record_upgrade(ctx: &egui::Context, now: f64, track: Option<String>, active: bool, landed: bool) {
+    let id = egui::Id::unique("quality-wave");
+    let mut s = ctx.data(|d| d.get_temp::<WaveState>(id)).unwrap_or_default();
+    if active {
+        s.upgrading = true;
+        s.track = track;
+        s.settle = None;
+    } else if s.upgrading {
+        // the finale only plays for the track whose upgrade landed
+        if landed && s.track.is_some() && s.track == track {
+            s.settle = Some(now);
+        }
+        s.upgrading = false;
+    } else if landed && s.settle.is_none() && s.track.is_some() && s.track == track {
+        // a hide arriving after a duplicate must not lose the landing
+        s.settle = Some(now);
+    } else {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, s));
+}
+
+/// What the wave is doing this frame — `None` when the mark is the ordinary one.
+/// Shared through the context so the mini player's glyph and the full badge's stay
+/// in step.
+fn wave_anim(app: &App, ui: &Ui) -> Option<WaveAnim> {
+    let now = ui.input(|i| i.time);
+    let track = app.current().map(|t| t.id.clone());
+    let id = egui::Id::unique("quality-wave");
+    let mut s = ui.ctx().data(|d| d.get_temp::<WaveState>(id)).unwrap_or_default();
+    // A new song clears the indicator before any hide for the old one is read.
+    if s.upgrading && !app.upgrading_quality {
+        s.upgrading = false;
+    }
+    let anim = if s.upgrading {
+        Some(WaveAnim::Upgrading)
+    } else {
+        let same = s.track.is_some() && s.track == track;
+        s.settle = s.settle.filter(|t| same && now - t < 0.8);
+        s.settle.map(WaveAnim::Settle)
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(id, s));
+    anim
+}
+
+/// Draws the wave glyph in its current phase at `height` tall, tinted `tint`.
+fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f64, tint: Color32) {
+    let ctx = ui.ctx();
+    let ppp = ctx.pixels_per_point();
+    let h_px = (height * ppp * 2.0).round().max(8.0) as usize;
+    let w_px = (h_px as f32 * WAVE_ASPECT).round() as usize;
+    let (sx, sy) = (w_px as f32 / 100.0, h_px as f32 / 53.36);
+    let stroke = (8.5 * sx / 2.0).max(0.75);
+    let mut alpha = vec![0.0f32; w_px * h_px];
+    let (seal, bloom) = match anim {
+        WaveAnim::Upgrading => (0.0, 1.0),
+        WaveAnim::Settle(t0) => {
+            // `lossless-seal`: the solid wave fades in over 0.18 s from 0.44 s
+            let u = ((now - t0 - 0.44) / 0.18).clamp(0.0, 1.0) as f32;
+            // `lossless-bloom`: the group scales to 1.09 at the 45% mark and back
+            let v = ((now - t0 - 0.36) / 0.42).clamp(0.0, 1.0) as f32;
+            (cubic_bezier(0.0, 0.0, 0.58, 1.0, u), 1.0 + 0.09 * if v < 0.45 { v / 0.45 } else { 1.0 - (v - 0.45) / 0.55 })
+        }
+    };
+    for (i, arch) in ARCH_SHAPES.iter().flatten().enumerate() {
+        let (offset, dash) = match anim {
+            WaveAnim::Upgrading => {
+                // `lossless-wave`: 1.6 s a lap, the arches staggered into it
+                let delay = [0.0, -1.360, -1.120][i];
+                let u = ((now + delay).rem_euclid(1.6) / 1.6) as f32;
+                (0.96 - 2.0 * cubic_bezier(0.4, 0.0, 0.25, 1.0, u), 0.96)
+            }
+            WaveAnim::Settle(t0) => {
+                // `lossless-resolve`: 0.48 s from a 0.52 offset to none, per arch
+                let delay = [0.0, 0.075, 0.150][i];
+                let u = ((now - t0 - delay) / 0.48).clamp(0.0, 1.0) as f32;
+                (0.52 * (1.0 - cubic_bezier(0.22, 1.0, 0.36, 1.0, u)), 1.0)
+            }
+        };
+        let pts: Vec<[f32; 2]> = arch.iter().map(|p| [p[0] * sx, p[1] * sy]).collect();
+        // walk the arch by its own length, painting the dash windows the offset leaves open
+        let mut lens = Vec::with_capacity(pts.len());
+        let mut total = 0.0;
+        lens.push(0.0);
+        for pair in pts.windows(2) {
+            total += ((pair[1][0] - pair[0][0]).powi(2) + (pair[1][1] - pair[0][1]).powi(2)).sqrt();
+            lens.push(total);
+        }
+        if total <= 0.0 {
+            continue;
+        }
+        for j in 0..pts.len() - 1 {
+            let (la, lb) = (lens[j] / total, lens[j + 1] / total);
+            for (a, b) in dash_windows(offset, dash) {
+                let (a, b) = (a.max(la).min(lb), b.max(la).min(lb));
+                if b <= a {
+                    continue;
+                }
+                let at = |l: f32| [pts[j][0] + (pts[j + 1][0] - pts[j][0]) * l, pts[j][1] + (pts[j + 1][1] - pts[j][1]) * l];
+                paint_segment(&mut alpha, w_px, h_px, at((a - la) / (lb - la)), at((b - la) / (lb - la)), stroke);
+            }
+        }
+    }
+    let mask = wave_mask(w_px, h_px);
+    let mut img = egui::ColorImage::new([w_px, h_px], vec![Color32::TRANSPARENT; w_px * h_px]);
+    for i in 0..alpha.len() {
+        let m = mask[i] as f32 / 255.0;
+        let a = (alpha[i] * m).max(m * seal);
+        img.pixels[i] = Color32::from_white_alpha((a * 255.0).round().clamp(0.0, 255.0) as u8);
+    }
+    let id = egui::Id::unique("quality-wave-anim");
+    let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize)>(id));
+    let mut tex = match stored {
+        Some((t, w, h)) if w == w_px && h == h_px => t,
+        _ => {
+            let t = ctx.load_texture("quality-wave-anim", img.clone(), egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px)));
+            t
+        }
+    };
+    tex.set(img, egui::TextureOptions::LINEAR);
+    let side = height * bloom;
+    let rect = Rect::from_center_size(center, vec2(side * WAVE_ASPECT, side));
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    ui.painter().image(tex.id(), rect, uv, tint);
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+// ------------------------------------------------------------------ mixing badge
+//
+// BitChord-PC's Automix clock (mixSync.ts): the cover ramps as the blend runs,
+// the quality mark staging out (over the first 0.42 of it) before the "Mixing"
+// label ripples in (over 0.45..1) so the two never sit on top of each other; the
+// letters ride a centre-outward water ripple, 1.5 s a lap with no beat grid.
+
+const COVER_SEC: f32 = 0.7;
+const PULSE_FADE_SEC: f32 = 0.9;
+const PULSE_REST: f32 = 0.1;
+const BREATH_SEC: f32 = 1.8;
+const RIPPLE_SEC: f32 = 1.5;
+
+fn mix_ease(x: f32) -> f32 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// A breath on each beat: a raised cosine squared, peaking on the beat.
+fn beat_shape(phase: f32) -> f32 {
+    let c = 0.5 + 0.5 * (std::f32::consts::TAU * phase).cos();
+    c * c
+}
+
+#[derive(Clone, Copy)]
+struct MixPulse {
+    cover: f32,
+    depth: f32,
+    phase: f32,
+    ripple: f32,
+    last: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct MixFrame {
+    cover: f32,
+    depth: f32,
+    alpha: f32,
+    ripple: f32,
+    active: bool,
+    quality_fade: f32,
+    mix_fade: f32,
+}
+
+/// Advances the shared pulse one frame and hands back what to draw. Any badge
+/// site may call it; the time-based step keeps repeated calls in one frame even.
+fn mix_frame(ctx: &egui::Context, mixing: bool, now: f64) -> MixFrame {
+    let id = egui::Id::unique("np-mix-pulse");
+    let mut p = ctx.data(|d| d.get_temp::<MixPulse>(id)).unwrap_or(MixPulse { cover: 0.0, depth: 0.0, phase: 0.0, ripple: 0.0, last: None });
+    // Reduce motion lands the blend at once: no cover ramp, no pulse, no ripple.
+    if theme::speed() <= 0.0 {
+        p.cover = if mixing { 1.0 } else { 0.0 };
+        p.depth = 0.0;
+        p.phase = 0.0;
+        p.ripple = 0.0;
+        p.last = Some(now);
+        ctx.data_mut(|d| d.insert_temp(id, p));
+        let active = mixing;
+        return MixFrame {
+            cover: p.cover,
+            depth: 0.0,
+            alpha: 1.0,
+            ripple: 0.0,
+            active,
+            quality_fade: if active { 0.0 } else { 1.0 },
+            mix_fade: if active { 1.0 } else { 0.0 },
+        };
+    }
+    let dt = p.last.map_or(0.0, |l| ((now - l) as f32).clamp(0.0, 0.1));
+    p.last = Some(now);
+    p.cover = (p.cover + dt * if mixing { 1.0 / COVER_SEC } else { -1.0 / COVER_SEC }).clamp(0.0, 1.0);
+    p.depth = (p.depth + dt * if mixing { 1.0 / PULSE_FADE_SEC } else { -1.0 / PULSE_FADE_SEC }).clamp(0.0, 1.0);
+    p.phase = (p.phase + dt / BREATH_SEC).rem_euclid(1.0);
+    p.ripple = (p.ripple + dt / RIPPLE_SEC).rem_euclid(1.0);
+    ctx.data_mut(|d| d.insert_temp(id, p));
+    let cover = mix_ease(p.cover);
+    let depth = mix_ease(p.depth);
+    let pulsed = PULSE_REST + (1.0 - PULSE_REST) * beat_shape(p.phase);
+    let active = p.cover > 0.0 || p.depth > 0.0;
+    let quality_fade = if active { mix_ease((1.0 - cover / 0.42).clamp(0.0, 1.0)) } else { 1.0 };
+    let mix_fade = if active { mix_ease(((cover - 0.45) / 0.55).clamp(0.0, 1.0)) } else { 0.0 };
+    if active {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    MixFrame { cover, depth, alpha: 1.0 + (pulsed - 1.0) * depth, ripple: p.ripple, active, quality_fade, mix_fade }
+}
+
+/// The ripple curve the letters ride (RIPPLE_STOPS), cosine-eased between stops.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Ripple {
+    y: f32,
+    opacity: f32,
+    glow: f32,
+}
+
+fn sample_mix_ripple(t: f32) -> Ripple {
+    /// (t, y, opacity, glow): the letter's lift in px, its dim, and its glow.
+    const STOPS: [(f32, f32, f32, f32); 5] = [
+        (0.0, 0.6, 0.56, 0.0),
+        (0.25, -1.9, 1.0, 1.0),
+        (0.55, 0.9, 0.72, 0.0),
+        (0.8, -0.3, 0.62, 0.0),
+        (1.0, 0.6, 0.56, 0.0),
+    ];
+    let phase = t.rem_euclid(1.0);
+    let mut i = 0;
+    while i < STOPS.len() - 2 && phase >= STOPS[i + 1].0 {
+        i += 1;
+    }
+    let (a, b) = (STOPS[i], STOPS[i + 1]);
+    let u = 0.5 - 0.5 * (std::f32::consts::PI * (phase - a.0) / (b.0 - a.0)).cos();
+    Ripple { y: a.1 + (b.1 - a.1) * u, opacity: a.2 + (b.2 - a.2) * u, glow: a.3 + (b.3 - a.3) * u }
+}
+
+/// The rippling "Mixing" label: each letter rides the ripple a step out from the
+/// centre, dimming and glowing with the accent as its crest passes. Returns the
+/// width it took.
+fn mixing_label(app: &mut App, ui: &mut Ui, at: Pos2, ink: Color32, frame: MixFrame, compact: bool) -> f32 {
+    let label = tr!("player-quality-mixing");
+    let font = badge_font(compact);
+    let lift = if compact { 0.72 } else { 1.0 };
+    let accent = app.accent_color();
+    let chars: Vec<char> = label.chars().collect();
+    let n = chars.len().max(1);
+    let mut x = at.x;
+    for (i, ch) in chars.iter().enumerate() {
+        let text = ch.to_string();
+        let g = widgets::galley(ui, &text, font.clone(), Color32::WHITE, 200.0);
+        // the centre-outward lags: 110 ms a step away from the middle letter
+        let steps = ((i as f32 - (n - 1) as f32 / 2.0).round() as i32).unsigned_abs();
+        let lag = steps as f32 * 110.0 / 1500.0;
+        let s = sample_mix_ripple(frame.ripple - lag);
+        let y = s.y * lift * frame.depth;
+        let alpha = (1.0 + (s.opacity - 1.0) * frame.depth) * frame.mix_fade;
+        let at_char = pos2(x, at.y + y);
+        let glow = s.glow * frame.depth;
+        if glow > 0.02 {
+            // `text-shadow: 0 0 8px` of the accent, as each crest passes
+            if let Some((tex, glow_rect, uv)) = app.lyric_view.text_glow(ui.ctx(), g.clone(), at_char, 8.0) {
+                ui.painter().image(tex, glow_rect, uv, theme::with_alpha(accent, 0.48 * glow * frame.mix_fade));
+            }
+        }
+        ui.painter().galley_with_override_text_color(at_char, g.clone(), theme::with_alpha(ink, alpha));
+        x += g.size().x;
+    }
+    x - at.x
+}
+
 /// What the quality area shows: a verified upgrade in progress wins over an
 /// already-shown mark, lossy or not, because that mark is about to change.
 enum QualityBadge<'a> {
@@ -2091,41 +2633,53 @@ fn quality_badge(audio_info: Option<&crate::hires::Info>, upgrading: bool) -> Qu
 
 /// How wide the quality mark is, so a line can leave room for it.
 pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
+    let now = ui.input(|i| i.time);
+    let frame = mix_frame(ui.ctx(), app.mixing(), now);
     match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
         QualityBadge::Upgrading => {
             let label = tr!("player-quality-upgrading");
             let text = widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
-            text + glyph_side(small) + 5.0
+            text + glyph_side(small) * WAVE_ASPECT + 5.0
         }
         QualityBadge::Info(info) => {
             let gh = glyph_side(small);
-            if info.atmos && !app.mixing() {
+            if info.atmos && !frame.active {
                 return gh * quality_icon_aspect(true);
             }
-            let label = if app.mixing() { tr!("player-quality-mixing") } else { info.badge() };
-            let text = widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
-            if has_quality_glyph(info) { text + gh * quality_mark_aspect(info.atmos) + 5.0 } else { text }
+            // A mix in progress wears its own name in place of the mark: while the
+            // cover ramps, each keeps the share of the line it still fills.
+            let quality = widgets::galley(ui, info.badge(), badge_font(small), Color32::WHITE, 200.0).size().x * frame.quality_fade;
+            let glyph = if has_quality_glyph(info) { (gh * quality_mark_aspect(info.atmos) + 5.0) * frame.quality_fade } else { 0.0 };
+            let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x * frame.mix_fade;
+            quality + glyph + mixing
         }
-        QualityBadge::None => output_only_label(&app.audio.active_output())
-            .map_or(0.0, |label| widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x),
+        QualityBadge::None => {
+            let label = output_only_label(&app.audio.active_output());
+            let text = label.map_or(0.0, |label| widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x);
+            let mixing = if frame.mix_fade > 0.001 {
+                widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x * frame.mix_fade + if label.is_some() { 5.0 } else { 0.0 }
+            } else {
+                0.0
+            };
+            text + mixing
+        }
     }
 }
 
 /// The quality mark — a glyph and the stream's name, tinted with the theme — drawn at
 /// `at`; a click opens its details. Returns how much room it took.
-pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -> f32 {
+pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: bool) -> f32 {
+    let now = ui.input(|i| i.time);
     match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
         QualityBadge::Upgrading => {
-            // A verified upgrade at work: the wave pulses while the copy is prepared.
+            // A verified upgrade at work: the wave's arches march while the copy is
+            // prepared, and the label breathes with them.
             let font = badge_font(small);
             let gh = glyph_side(small);
-            let now = ui.input(|i| i.time);
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-            let pulse = ((now * 3.5).sin() * 0.5 + 0.5) as f32;
-            let alpha = 0.35 + 0.65 * pulse;
+            let pulse = badge_pulse(now);
             let accent = app.accent_color();
-            let ink = theme::with_alpha(theme::lerp_color(accent, Color32::WHITE, 0.20), alpha);
-            let mark = theme::with_alpha(accent, alpha);
+            let ink = theme::with_alpha(theme::lerp_color(accent, Color32::WHITE, 0.20), pulse);
+            let mark = theme::with_alpha(accent, pulse);
             let g = widgets::galley(ui, tr!("player-quality-upgrading"), font, ink, 200.0);
             let w = audio_badge_width(ui, app, small);
             let h = g.size().y.max(gh);
@@ -2136,20 +2690,23 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
             let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             let mut x = at.x;
-            super::glyphs::draw(ui, pos2(x + gh / 2.0, at.y + h / 2.0), gh, super::glyphs::WAVE, mark);
-            x += gh + 5.0;
+            let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
+            draw_lossless_wave(ui, pos2(x + gh * WAVE_ASPECT / 2.0, at.y + h / 2.0), gh, anim, now, mark);
+            x += gh * WAVE_ASPECT + 5.0;
             ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
             glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
             w
         }
         QualityBadge::Info(info) => {
+            let info = info.clone();
             let font = badge_font(small);
-            // A mix in progress wears its own name over the quality mark; the details keep the truth.
-            let g = widgets::galley(ui, if app.mixing() { tr!("player-quality-mixing") } else { info.badge() }, font, Color32::WHITE, 200.0);
+            let frame = mix_frame(ui.ctx(), app.mixing(), now);
             let gh = glyph_side(small);
             // Dolby's lockup carries its own words, so it stands alone instead of beside them.
-            let lockup = info.atmos && !app.mixing();
-            let glyph = has_quality_glyph(info) && !lockup;
+            let lockup = info.atmos && !frame.active;
+            let glyph = has_quality_glyph(&info) && !lockup;
+            let g = widgets::galley(ui, info.badge(), font.clone(), Color32::WHITE, 200.0);
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
             let w = audio_badge_width(ui, app, small);
             let h = if lockup { gh } else { g.size().y.max(if glyph { gh } else { 0.0 }) };
             let rect = Rect::from_min_size(at, vec2(w, h));
@@ -2167,80 +2724,143 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
             if lockup {
                 paint_quality_icon(ui, rect.center(), gh, true, tint, false);
             } else {
+                let qf = frame.quality_fade;
                 let mut x = at.x;
                 if glyph {
                     let icon_w = gh * quality_mark_aspect(info.atmos);
-                    paint_quality_icon(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, info.atmos, tint, true);
-                    x += icon_w + 5.0;
+                    // An upgrade just landed for this song: the arches resolve and the
+                    // wave seals in before the mark is the ordinary one again.
+                    if !info.atmos && let Some(anim) = wave_anim(app, ui) {
+                        draw_lossless_wave(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, anim, now, theme::with_alpha(tint, qf));
+                    } else {
+                        paint_quality_icon(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, info.atmos, theme::with_alpha(tint, qf), true);
+                    }
+                    x += (icon_w + 5.0) * qf;
                 }
-                ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
+                if qf > 0.005 {
+                    ui.painter().galley_with_override_text_color(pos2(x, at.y + (h - g.size().y) / 2.0), g.clone(), theme::with_alpha(ink, qf));
+                }
+                // While the two songs blend, the name ripples centre-outward over the mark.
+                if frame.mix_fade > 0.001 {
+                    let my = at.y + (h - gm.size().y) / 2.0;
+                    mixing_label(app, ui, pos2(x, my), ink, frame, small);
+                }
             }
-            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, app));
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
             w
         }
         QualityBadge::None => {
             let active = app.audio.active_output();
-            let Some(label) = output_only_label(&active) else { return 0.0 };
+            let label = output_only_label(&active);
             let font = badge_font(small);
-            let g = widgets::galley(ui, label, font, Color32::WHITE, 200.0);
-            let h = g.size().y;
-            let rect = Rect::from_min_size(at, vec2(g.size().x, h));
-            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
-            let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
-            let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
-            ui.painter().galley(at, g, ink);
-            let dsp_bypassed = app.audio.status.bit_perfect();
-            // Stats carry their song's generation: one skipped past must not show for the next.
-            let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
-            super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
-            rect.width()
+            let frame = mix_frame(ui.ctx(), app.mixing(), now);
+            let mixing = frame.mix_fade > 0.001;
+            if label.is_none() && !mixing {
+                return 0.0;
+            }
+            let g = label.map(|label| widgets::galley(ui, label, font.clone(), Color32::WHITE, 200.0));
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
+            let w = g.as_ref().map_or(0.0, |g| g.size().x) + if mixing { gm.size().x * frame.mix_fade + if g.is_some() { 5.0 } else { 0.0 } } else { 0.0 };
+            let h = g.as_ref().map_or(gm.size().y, |g| g.size().y);
+            let mut x = at.x;
+            if let Some(g) = &g {
+                let rect = Rect::from_min_size(at, vec2(w, h));
+                let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
+                let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+                let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
+                let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
+                ui.painter().galley(at, g.clone(), ink);
+                x += g.size().x;
+                let dsp_bypassed = app.audio.status.bit_perfect();
+                // Stats carry their song's generation: one skipped past must not show for the next.
+                let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+                super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
+            }
+            if mixing {
+                if g.is_some() {
+                    x += 5.0;
+                }
+                let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
+                mixing_label(app, ui, pos2(x, at.y + (h - gm.size().y) / 2.0), ink, frame, small);
+            }
+            w
         }
     }
 }
 
-/// Just the quality glyph, centred on `center`, for the mini player's artist line.
-pub(super) fn audio_badge_icon_width(app: &App, small: bool) -> f32 {
+/// Just the quality glyph, centred on `center`, for the mini player's artist line —
+/// while a blend runs, the compact rippling name in its place.
+pub(super) fn audio_badge_icon_width(ui: &Ui, app: &App, small: bool) -> f32 {
+    let now = ui.input(|i| i.time);
+    let frame = mix_frame(ui.ctx(), app.mixing(), now);
+    let gh = glyph_side(small);
     match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
-        QualityBadge::Upgrading => glyph_side(small),
-        QualityBadge::Info(info) if has_quality_glyph(info) => glyph_side(small) * quality_mark_aspect(info.atmos),
-        _ => 0.0,
+        QualityBadge::Upgrading => gh * WAVE_ASPECT,
+        QualityBadge::Info(info) => {
+            let glyph = if has_quality_glyph(info) { gh * quality_mark_aspect(info.atmos) } else { 0.0 };
+            let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x;
+            glyph * frame.quality_fade + mixing * frame.mix_fade
+        }
+        QualityBadge::None => {
+            let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x;
+            mixing * frame.mix_fade
+        }
     }
 }
 
-pub(super) fn audio_badge_icon(app: &App, ui: &mut Ui, center: egui::Pos2, small: bool) {
+pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, small: bool) {
+    let now = ui.input(|i| i.time);
+    let frame = mix_frame(ui.ctx(), app.mixing(), now);
+    let gh = glyph_side(small);
     let info = match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
         QualityBadge::Upgrading => {
-            let gh = glyph_side(small);
-            let now = ui.input(|i| i.time);
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-            let pulse = ((now * 3.5).sin() * 0.5 + 0.5) as f32;
-            let alpha = 0.35 + 0.65 * pulse;
             let accent = app.accent_color();
-            let mark = theme::with_alpha(accent, alpha);
-            let rect = Rect::from_center_size(center, vec2(gh, gh));
+            let mark = theme::with_alpha(accent, badge_pulse(now));
+            let rect = Rect::from_center_size(center, vec2(gh * WAVE_ASPECT, gh));
             // The glyph keeps its details target while the copy is prepared, the
             // same one the full badge's carries.
             let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
-            super::glyphs::draw(ui, center, gh, super::glyphs::WAVE, mark);
+            let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
+            draw_lossless_wave(ui, center, gh, anim, now, mark);
             glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
             return;
         }
-        QualityBadge::Info(info) if has_quality_glyph(info) => info,
+        QualityBadge::Info(info) if has_quality_glyph(info) => info.clone(),
+        QualityBadge::Info(_) | QualityBadge::None if frame.mix_fade > 0.001 => {
+            // No mark of its own while a blend runs: the compact name ripples in its place.
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0);
+            let accent = app.accent_color();
+            let ink = theme::lerp_color(accent, Color32::WHITE, 0.10);
+            let at = pos2(center.x - gm.size().x * frame.mix_fade / 2.0, center.y - gm.size().y / 2.0);
+            mixing_label(app, ui, at, ink, frame, true);
+            return;
+        }
         _ => return,
     };
-    let gh = glyph_side(small);
-    let rect = Rect::from_center_size(center, vec2(gh * quality_mark_aspect(info.atmos), gh));
+    let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), gh));
     let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
     let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
     let accent = app.accent_color();
-    let tint = theme::with_alpha(accent, 0.85 + 0.15 * hover);
-    paint_quality_icon(ui, center, gh, info.atmos, tint, true);
-    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, app));
+    let tint = theme::with_alpha(accent, (0.85 + 0.15 * hover) * frame.quality_fade);
+    // An upgrade just landed for this song: the arches resolve and the wave seals
+    // in before the mark is the ordinary one again.
+    if !info.atmos && let Some(anim) = wave_anim(app, ui) {
+        draw_lossless_wave(ui, center, gh, anim, now, tint);
+    } else {
+        paint_quality_icon(ui, center, gh, info.atmos, tint, true);
+    }
+    if frame.mix_fade > 0.001 {
+        // The mark fades out as the name ripples in, over the same place.
+        let gm = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0);
+        let ink = theme::lerp_color(accent, Color32::WHITE, 0.10);
+        let at = pos2(center.x - gm.size().x * frame.mix_fade / 2.0, center.y - gm.size().y / 2.0);
+        mixing_label(app, ui, at, ink, frame, true);
+    }
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
 }
 
 fn stream_stats_rows(
@@ -2698,5 +3318,92 @@ mod tests {
         assert!(!native.contains("Stereo"), "{native}");
         // Native playback with an unknown layout omits channels instead of claiming Stereo.
         assert!(!stats_line(&stats, &active, Some(None)).contains("Stereo"));
+    }
+
+    /// BitChord-PC's open spring: critically damped, so it never passes the value
+    /// it settles on, and it rises smoothly toward it.
+    #[test]
+    fn the_open_spring_settles_without_overshoot() {
+        assert_eq!(super::spring(0.0), 0.0);
+        assert_eq!(super::spring(1.0), 1.0);
+        let mut last = 0.0;
+        for i in 0..=100 {
+            let v = super::spring(i as f32 / 100.0);
+            assert!(v >= last, "the spring rises monotonically");
+            assert!(v <= 1.0, "critical damping never overshoots");
+            last = v;
+        }
+    }
+
+    /// The timing functions the quality wave runs under: in at 0, out at 1, and
+    /// never outside on the way.
+    #[test]
+    fn css_bezier_easing_reaches_both_ends_and_stays_inside() {
+        for &(x1, y1, x2, y2) in &[(0.4, 0.0, 0.25, 1.0), (0.22, 1.0, 0.36, 1.0), (0.42, 0.0, 0.58, 1.0), (0.0, 0.0, 0.58, 1.0)] {
+            assert_eq!(super::cubic_bezier(x1, y1, x2, y2, 0.0), 0.0);
+            assert_eq!(super::cubic_bezier(x1, y1, x2, y2, 1.0), 1.0);
+            assert!((0.0..=1.0).contains(&super::cubic_bezier(x1, y1, x2, y2, 0.5)), "mid stays in range");
+        }
+    }
+
+    /// The upgrading label's pulse: 0.9 s each way between its full ink and 0.35
+    /// of it, over a 1.8 s lap.
+    #[test]
+    fn the_badge_pulse_alternates_over_1_8_s() {
+        assert_eq!(super::badge_pulse(0.0), 1.0);
+        assert!((super::badge_pulse(0.9) - 0.35).abs() < 1e-9);
+        assert!((super::badge_pulse(1.8) - 1.0).abs() < 1e-9);
+        assert!((super::badge_pulse(0.45) - 0.675).abs() < 0.02, "midway is midway");
+    }
+
+    /// The ripple the "Mixing" letters ride: it loops on itself, peaks at its
+    /// quarter, and rests unlit.
+    #[test]
+    fn the_mix_ripple_loops_and_peaks_at_its_quarter() {
+        assert_eq!(super::sample_mix_ripple(0.0), super::sample_mix_ripple(1.0));
+        assert_eq!(super::sample_mix_ripple(0.0), super::Ripple { y: 0.6, opacity: 0.56, glow: 0.0 });
+        assert_eq!(super::sample_mix_ripple(0.25), super::Ripple { y: -1.9, opacity: 1.0, glow: 1.0 });
+    }
+
+    /// The Automix staging: the quality mark is all the way out before the
+    /// rippling name is in, so the two never sit on top of each other.
+    #[test]
+    fn the_quality_mark_stages_out_before_mixing_fades_in() {
+        let ctx = egui::Context::default();
+        for i in 0..=50 {
+            let f = super::mix_frame(&ctx, true, i as f64 / 60.0);
+            assert!(!(f.quality_fade > 0.0 && f.mix_fade > 0.0), "the staging windows never overlap");
+        }
+        let full = super::mix_frame(&ctx, true, 0.75);
+        assert!((full.cover - 1.0).abs() < 1e-6);
+        assert!(full.quality_fade < 1e-6);
+        assert!(full.mix_fade > 0.999);
+    }
+
+    /// The marching dash: the lap begins with the dash before the path, sweeps it
+    /// the whole way along, and ends past it — the resolve growing in from its start.
+    #[test]
+    fn the_dash_marches_in_from_the_start_and_exits_the_end() {
+        let start = super::dash_windows(0.96, 0.96);
+        assert_eq!(start[0], (0.0, 0.0));
+        assert_eq!(start[1], (0.0, 0.0));
+        assert_eq!(super::dash_windows(0.0, 0.96)[1], (0.0, 0.96));
+        let end = super::dash_windows(-1.04, 0.96);
+        assert_eq!(end[1], (1.0, 1.0));
+        assert!((super::dash_windows(0.52, 1.0)[1].1 - 0.48).abs() < 1e-6, "the resolve draws in from the start");
+    }
+
+    /// The wave's silhouette flattens to its three bumps, with the arches inside
+    /// its box.
+    #[test]
+    fn the_lossless_wave_flattens_with_its_arches_inside() {
+        assert_eq!(super::WAVE_SHAPE.len(), 3, "the wave is three interlocked bumps");
+        assert!(super::WAVE_SHAPE.iter().flatten().count() > 100);
+        assert_eq!(super::ARCH_SHAPES.len(), 3);
+        assert!(super::ARCH_SHAPES.iter().flatten().flatten().count() > 30);
+        for p in super::ARCH_SHAPES.iter().flatten().flatten() {
+            assert!((0.0..=100.0).contains(&p[0]), "arch x inside the wave's box");
+            assert!((0.0..=53.36).contains(&p[1]), "arch y inside the wave's box");
+        }
     }
 }

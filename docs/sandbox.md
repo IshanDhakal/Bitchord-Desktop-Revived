@@ -27,7 +27,10 @@ the truth.
 ## What bootstrap installs
 
 - Rust via rustup, `--profile minimal`, into `~/.cargo`. A pinned
-  toolchain (rust-toolchain.toml) is fetched by rustup on first use.
+  toolchain (rust-toolchain.toml) is fetched by rustup on first use. The
+  minimal profile carries no clippy: a lint run needs
+  `rustup component add clippy` once per session, after which
+  `cargo clippy --locked --all-targets -- -D warnings` runs like a check.
 - `gh` into `~/.local/bin` (env.sh puts it on PATH). There is no GitHub
   token in the sandbox: any gh command that needs auth won't run. For
   read-only lookups use the public REST API (`curl`, unauthenticated,

@@ -1273,7 +1273,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     }
     let ar = text_at(ui, pos2(x0, art.top() + 22.0), &artists, theme::regular(12.5), theme::text_dim(), text_w);
     // The quality glyph follows the artists, centred on their line, when there's room.
-    let bw = super::nowplaying::audio_badge_icon_width(app, true);
+    let bw = super::nowplaying::audio_badge_icon_width(ui, app, true);
     if bw > 0.0 && ar.right() + 8.0 + bw <= x1 {
         super::nowplaying::audio_badge_icon(app, ui, pos2(ar.right() + 8.0 + bw / 2.0, ar.center().y), true);
     }

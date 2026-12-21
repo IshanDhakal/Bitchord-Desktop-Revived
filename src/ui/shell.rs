@@ -1215,6 +1215,40 @@ pub fn island_band() -> f32 {
     (BAR_H + BAR_FOOT) * ISLAND_FADE
 }
 
+/// Whether the now-playing sheet is mid-flight: the bar's art stands down so the
+/// flying sleeve is the only one seen between the two places.
+pub fn set_flight(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("np-flight"), on));
+}
+
+fn in_flight(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("np-flight"))).unwrap_or(false)
+}
+
+/// The player pill's rect, where the now-playing sheet grows from and collapses
+/// back into: the island's own place while the bar is showing, else the same shape
+/// from the window's foot.
+pub fn pill_rect(ctx: &egui::Context, screen: Rect) -> Rect {
+    if let Some(cap) = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("player-island-cap"))) {
+        if cap.width() > 1.0 && cap.height() > 1.0 {
+            return cap;
+        }
+    }
+    let w = (screen.width() - 2.0 * BAR_GUTTER).clamp(240.0, 668.0);
+    Rect::from_min_size(pos2(screen.center().x - w / 2.0, screen.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H))
+}
+
+/// The pill's artwork, where the flying sleeve starts and lands: the sleeve's own
+/// place while the bar is showing, else its slot beside the pill's left.
+pub fn pill_art_rect(ctx: &egui::Context, pill: Rect) -> Rect {
+    if let Some(art) = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("player-island-art"))) {
+        if art.width() > 1.0 && art.height() > 1.0 {
+            return art;
+        }
+    }
+    Rect::from_center_size(pos2(pill.left() + 16.0 + 184.0 + 8.0 + 17.0, pill.center().y), Vec2::splat(34.0))
+}
+
 pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rect) {
     let full = ui.max_rect();
     if frosted {
@@ -1238,6 +1272,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let held = frosted && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| band.contains(p));
     let centre = held_centre(ui.ctx(), page, w, held);
     let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("player-island-cap"), cap));
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
     let fill = theme::surface_fill();
@@ -1280,6 +1315,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let right_l = cap.right() - pad - right_w;
     let lcd_l = run_l + run_w + 8.0;
     let cover = Rect::from_center_size(pos2(lcd_l + 17.0, cy), Vec2::splat(34.0));
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("player-island-art"), cover));
     let text_l = cover.right() + 8.0;
     // Hide the redundant green-dot steer pill for BitChord Connect (the output phone icon on the right already indicates it).
     let steer_here = steer
@@ -1450,7 +1486,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // Sleeve: the mark when nothing is playing; a click goes up into the player.
     match &track {
         Some(t) => {
-            widgets::paint_cover_xfade(ui, egui::Id::unique("player-bar-art"), cover, &t.thumbs, 6.0, 1.0);
+            // The sleeve keeps its click through the flight (the sheet lands over it);
+            // only its painting stands down for the flying sleeve.
+            if !in_flight(&ctx) {
+                widgets::paint_cover_xfade(ui, egui::Id::unique("player-bar-art"), cover, &t.thumbs, 6.0, 1.0);
+            }
             let ar = ui.interact(cover, ui.scope_id().with("bar-art"), Sense::click());
             let ar = named(ar, tr!("ui-open-now-playing")).on_hover_cursor(egui::CursorIcon::PointingHand);
             let ah = theme::anim_bool(&ctx, ar.id.with("h"), ar.hovered(), 0.15);

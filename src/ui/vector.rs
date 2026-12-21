@@ -6,6 +6,12 @@ use egui::{ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Ui, Vec2, pos2
 /// Paths as closed polygons in the path's own units.
 #[cfg(test)]
 fn flatten(d: &str) -> Vec<Vec<[f32; 2]>> {
+    polylines(d)
+}
+
+/// An SVG path flattened to polylines in its own units, for callers that stroke
+/// or fill the result themselves (the quality badge's animated wave).
+pub fn polylines(d: &str) -> Vec<Vec<[f32; 2]>> {
     flatten_paths(d, false)
 }
 

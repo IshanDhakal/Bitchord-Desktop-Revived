@@ -934,6 +934,8 @@ pub struct App {
     stream_stats: Option<(u64, crate::stream::Stats)>,
     /// A background upgrade from YouTube to a hi-res copy is under way.
     upgrading_quality: bool,
+    /// The last upgrade event said a copy actually landed.
+    upgraded_quality: bool,
     /// The pending "Upgrade quality" ask's identity: each ask its own, so only its
     /// own close may report a miss — the aggregate indicator never speaks for it.
     upgrade_asked: Option<u64>,
@@ -1689,6 +1691,7 @@ impl App {
             show_nerd_stats,
             stream_stats: None,
             upgrading_quality: false,
+            upgraded_quality: false,
             upgrade_asked: None,
             upgrade_ask_counter: 0,
             disable_direct_stream,
@@ -2949,7 +2952,7 @@ impl eframe::App for App {
         glass::set_blur_enabled(!self.disable_blur);
         let look = self.look();
         // Now playing is dark; once it's most of the way up, so is the player bar under it.
-        let np = theme::anim_bool_timed(&ctx, "np-open", self.np_open && self.current().is_some(), 0.42);
+        let np = nowplaying::open_progress(&ctx, self.np_open && self.current().is_some());
         let light = self.light_pages(&ctx) && np < 0.5 && !self.fullscreen;
         theme::set_mode(&ctx, light);
         #[cfg(target_os = "linux")]
@@ -2988,6 +2991,10 @@ impl eframe::App for App {
         }
         if layout != mini::Layout::Full || np <= 0.001 {
             self.visualizer.hide();
+        }
+        if np <= 0.001 {
+            // The sheet is gone: the pill's art comes back from its flight.
+            shell::set_flight(&ctx, false);
         }
         // Mid-switch to or from the mini player, the frame stays as it is.
         titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));

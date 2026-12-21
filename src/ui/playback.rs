@@ -775,6 +775,7 @@ impl App {
         // upgrade under way was for the song before it.
         self.stream_stats = None;
         self.upgrading_quality = false;
+        self.upgraded_quality = false;
         self.upgrade_asked = None;
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
@@ -1129,6 +1130,7 @@ impl App {
         // The new song's stream is already playing its own decoder; an upgrade
         // under way was for the song before it, and so was any pending ask.
         self.upgrading_quality = false;
+        self.upgraded_quality = false;
         self.upgrade_asked = None;
         let shown = match metadata.song {
             Some(song) => {
