@@ -477,6 +477,8 @@ fn has_joc(frame: &[u8], h: &filmcraft_ac3::Header) -> std::io::Result<bool> {
 struct DolbyMix {
     pcm: Vec<u8>,
     rate: u32,
+    /// Coded channels of the source layout, before the stereo downmix.
+    channels: u16,
     atmos: bool,
     codec: &'static str,
 }
@@ -528,6 +530,7 @@ fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyM
             Ok(d) => {
                 if mix.rate == 0 {
                     mix.rate = d.header.sample_rate;
+                    mix.channels = d.header.channels().max(1) as u16;
                     if d.header.is_eac3() {
                         mix.codec = "E-AC-3";
                         mix.atmos = has_joc(frame, &d.header).unwrap_or(false);
@@ -548,7 +551,7 @@ fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyM
 /// hint cannot affect the badge, upgrade ranking or native handoff.
 fn decode_dolby(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
     let mut decoder = Decoder::new();
-    let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, atmos: false, codec: "AC-3" };
+    let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
     for payload in mdat_payloads(bytes) {
         decode_primary_frames(payload, &mut decoder, &mut mix)?;
     }
@@ -561,7 +564,9 @@ fn decode_dolby(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
         native: if mix.atmos { native_source(bytes) } else { None },
         pcm: mix.pcm, sample_rate: mix.rate, duration_ms, codec: mix.codec, atmos: mix.atmos, source_size,
         bitrate_kbps: if bitrate_kbps > 0 { bitrate_kbps } else { (source_size * 8 / duration_ms) as u32 },
-        bit_depth: 0, verified_bit_depth: None, channels: 2, decoded_float: false, progressive: None,
+        // Only Atmos plays its coded layout (natively on macOS); every other
+        // Dolby path is heard as the stereo downmix above.
+        bit_depth: 0, verified_bit_depth: None, channels: if mix.atmos { mix.channels } else { 2 }, decoded_float: false, progressive: None,
     })
 }
 
@@ -581,7 +586,7 @@ fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> 
         anyhow::bail!("no Dolby syncframes in the rendition");
     };
     let mut decoder = Decoder::new();
-    let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, atmos: false, codec: "AC-3" };
+    let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
     let (buf, lens) = &payloads[&track];
     let mut start = 0;
     for &len in lens {
@@ -600,7 +605,7 @@ fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> 
         native: if mix.atmos && tracks.len() == 1 { native_source(bytes) } else { None },
         pcm: mix.pcm, sample_rate: mix.rate, duration_ms, codec: mix.codec, atmos: mix.atmos, source_size,
         bitrate_kbps: if bitrate_kbps > 0 { bitrate_kbps } else { (source_size * 8 / duration_ms) as u32 },
-        bit_depth: 0, verified_bit_depth: None, channels: 2, decoded_float: false, progressive: None,
+        bit_depth: 0, verified_bit_depth: None, channels: if mix.atmos { mix.channels } else { 2 }, decoded_float: false, progressive: None,
     })
 }
 

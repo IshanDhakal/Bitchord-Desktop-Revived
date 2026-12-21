@@ -2397,13 +2397,20 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
         menu_divider(ui);
     }
     info_row(ui, "Source", if info.source.is_empty() { &info.host } else { &info.source });
+    // Native AVPlayer plays the encoded layout; the fallback decoder, which every
+    // other path hears, downmixes it to stereo.
+    let channels = if info.atmos && !native {
+        Some(2)
+    } else {
+        info.channels.map(u16::from)
+    };
     stream_stats_rows(
         ui,
         &info.codec.to_ascii_uppercase(),
         bitrate(info),
         info.sample_rate,
         info.bit_depth,
-        if native { None } else { info.channels.map(u16::from) },
+        channels,
     );
     if info.size > 0 {
         info_row(ui, "Size", &size_text(info.size));
@@ -2473,8 +2480,16 @@ pub(super) fn channels_text(n: u16) -> String {
 /// whichever source. Nothing while the setting is off.
 fn nerd_stats(app: &App, ui: &Ui, art: Rect, round: bool) {
     let Some((_, stats)) = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).filter(|_| app.show_nerd_stats) else { return };
+    // AVPlayer owns the encoded Atmos stream, not the stereo decoder the stats came from.
+    let native_channels = app.audio.status.native_dolby.load(std::sync::atomic::Ordering::Acquire).then(|| {
+        app.audio_info
+            .as_ref()
+            .filter(|(g, _)| *g == app.generation)
+            .and_then(|(_, info)| info.atmos.then_some(info.channels).flatten())
+            .map(u16::from)
+    });
     let ink = theme::with_alpha(Color32::WHITE, 0.65);
-    let g = widgets::galley(ui, &stats_line(stats, &app.audio.active_output()), theme::semibold(11.0), ink, art.width() - 20.0);
+    let g = widgets::galley(ui, &stats_line(stats, &app.audio.active_output(), native_channels), theme::semibold(11.0), ink, art.width() - 20.0);
     // A disc narrows toward its foot: the line rises until it fits across.
     let foot = if round {
         let r = art.width() / 2.0;
@@ -2489,8 +2504,10 @@ fn nerd_stats(app: &App, ui: &Ui, art: Rect, round: bool) {
     ui.painter().galley(at, g, ink);
 }
 
-/// The stats as one line: `Opus · 48 kHz · 133 kbps · Stereo`.
-fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput) -> String {
+/// The stats as one line: `Opus · 48 kHz · 133 kbps · Stereo`. `native_channels`
+/// overrides the decoder's channels when the native Atmos path plays the encoded
+/// stream (`Some(None)` while its layout is unknown: omit rather than say Stereo).
+fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput, native_channels: Option<Option<u16>>) -> String {
     let mut parts = vec![s.codec.clone()];
     if let Some(bits) = s.bit_depth {
         parts.push(format!("{bits}-bit"));
@@ -2499,7 +2516,11 @@ fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput) -> 
     if let Some(kbps) = s.bitrate_kbps {
         parts.push(format!("{} kbps", thousands(kbps)));
     }
-    parts.push(channels_text(s.channels));
+    match native_channels {
+        Some(Some(channels)) => parts.push(channels_text(channels)),
+        Some(None) => {}
+        None => parts.push(channels_text(s.channels)),
+    }
     if !active.remote && (active.mode.is_exclusive() || active.fallback_reason.is_some()) {
         let mut out = if active.fallback_reason.is_some() {
             "Shared (fallback)".to_owned()
@@ -2605,7 +2626,7 @@ fn lang_name(code: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{QualityBadge, lyrics_panel_wanted, overwrite, quality_badge};
+    use super::{QualityBadge, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
 
     /// A verified upgrade wins over a badge already on screen, lossy or not.
     #[test]
@@ -2659,5 +2680,23 @@ mod tests {
         // Switching away from a song with lyrics keeps the panel open while loading, then closes.
         assert!(lyrics_panel_wanted(None, true));
         assert!(!lyrics_panel_wanted(Some(false), true));
+    }
+
+    #[test]
+    fn native_atmos_stats_report_the_encoded_channels() {
+        let stats = crate::stream::Stats {
+            codec: "E-AC-3".into(),
+            bit_depth: None,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: Some(768),
+        };
+        let active = crate::audio::ActiveOutput::default();
+        assert!(stats_line(&stats, &active, None).contains("Stereo"));
+        let native = stats_line(&stats, &active, Some(Some(6)));
+        assert!(native.contains("6 channels"), "{native}");
+        assert!(!native.contains("Stereo"), "{native}");
+        // Native playback with an unknown layout omits channels instead of claiming Stereo.
+        assert!(!stats_line(&stats, &active, Some(None)).contains("Stereo"));
     }
 }

@@ -2823,7 +2823,11 @@ impl Backend {
                     // What a hi-res stream is, as the decoder actually reads it.
                     if let Some(mut info) = shared2.info.clone() {
                         info.sample_rate = Some(rodio::Source::sample_rate(&decoder).get());
-                        info.channels = Some(rodio::Source::channels(&decoder).get() as u8);
+                        // Atmos keeps its coded layout: AVPlayer plays the original stream,
+                        // while the decoder is only the stereo transport fallback.
+                        if !info.atmos {
+                            info.channels = Some(rodio::Source::channels(&decoder).get() as u8);
+                        }
                         let _ = tx.send(Resp::AudioInfo { generation, info });
                     }
                     wake();
@@ -2959,7 +2963,9 @@ impl Backend {
                     let stats = stream::Stats::of(&shared2, &decoder);
                     let info = shared2.info.clone().map(|mut info| {
                         info.sample_rate = Some(stats.sample_rate);
-                        info.channels = Some(stats.channels as u8);
+                        if !info.atmos {
+                            info.channels = Some(stats.channels as u8);
+                        }
                         info
                     });
                     let metadata = Box::new(crate::audio::GaplessMetadata { song, stats, info });
@@ -4260,7 +4266,9 @@ impl Backend {
         let mut published_info = shared.info.clone();
         if let Some(info) = published_info.as_mut() {
             info.sample_rate = Some(rodio::Source::sample_rate(&decoder).get());
-            info.channels = Some(rodio::Source::channels(&decoder).get() as u8);
+            if !info.atmos {
+                info.channels = Some(rodio::Source::channels(&decoder).get() as u8);
+            }
         }
         let stats = stream::Stats::of(&shared, &decoder);
 
