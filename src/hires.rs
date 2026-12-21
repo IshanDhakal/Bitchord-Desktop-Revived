@@ -2402,17 +2402,21 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_stalled_retry_leaves_time_for_the_next_row() {
         // Row "slow" answers in_progress once, then stalls on the retry. The retry's
         // budget must keep a slice of the extended window for "cd"; otherwise the
         // timeout spends all of it and the next row never reaches `client.open`.
         let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cd_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_hit = Arc::new(tokio::sync::Notify::new());
+        let cd_hit = Arc::new(tokio::sync::Notify::new());
         let (s_hits, c_hits) = (slow_hits.clone(), cd_hits.clone());
+        let (retry, cd_notify) = (retry_hit.clone(), cd_hit.clone());
         let (base, server) = serve(move |path, _| {
             let s_hits = s_hits.clone();
             let c_hits = c_hits.clone();
+            let (retry, cd_notify) = (retry.clone(), cd_notify.clone());
             async move {
                 match path.as_str() {
                     "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
@@ -2420,11 +2424,13 @@ mod tests {
                         if s_hits.fetch_add(1, Ordering::SeqCst) == 0 {
                             (503, r#"{"reason":"in_progress","retryAfterMs":150,"pickId":"slow"}"#.to_owned())
                         } else {
+                            retry.notify_one();
                             std::future::pending::<(u16, String)>().await
                         }
                     }
                     "/stream/cd" => {
                         c_hits.fetch_add(1, Ordering::SeqCst);
+                        cd_notify.notify_one();
                         (200, r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#.to_owned())
                     }
                     _ => panic!("unexpected addon request: {path}"),
@@ -2436,7 +2442,33 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-        open_first(&http, &client, &rows, false, Lookup::Upgrade { fresh: true }, deadline, &send).await;
+        // Once the retry is in flight, freeze and jump the clock past its timeout.
+        // Hold auto-advance while loopback HTTP is in flight: otherwise it jumps to
+        // the next timeout before the server can answer. The blocking task also
+        // bounds the test in real time so a regression fails instead of hanging.
+        let (timeout_tx, mut timeout_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let clock_guard = tokio::task::spawn_blocking(move || {
+            if stop_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = timeout_tx.send(());
+            }
+        });
+        let lookup = tokio::spawn(async move {
+            open_first(&http, &client, &rows, false, Lookup::Upgrade { fresh: true }, deadline, &send).await;
+        });
+        retry_hit.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(40)).await;
+        tokio::select! {
+            _ = cd_hit.notified() => {}
+            _ = &mut timeout_rx => panic!("the cd row's FLAC should be reached after the stalled retry"),
+        }
+        tokio::select! {
+            result = lookup => result.unwrap(),
+            _ = &mut timeout_rx => panic!("the cd row's FLAC should be reached after the stalled retry"),
+        }
+        let _ = stop_tx.send(());
+        let _ = clock_guard.await;
         let stream = loop {
             match answers.try_recv() {
                 Ok(FindEvent::Ready(stream)) => break *stream,
