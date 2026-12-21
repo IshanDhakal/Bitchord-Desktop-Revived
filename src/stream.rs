@@ -211,6 +211,21 @@ pub struct Shared {
     failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Ranking ladder for background quality upgrades:
+/// YouTube fallback / low-bitrate (0) < 256+ kbps lossy e.g. JioSaavn 320 AAC (1)
+/// < CD Lossless (2) < Hi-Res Lossless (3) < Dolby Atmos (4).
+pub(crate) fn upgrade_tier(info: Option<&crate::hires::Info>) -> u8 {
+    let Some(info) = info else { return 0 };
+    let base = info.rung();
+    if base > 0 {
+        base + 1
+    } else if info.bitrate_kbps.is_some_and(|k| k >= 256) {
+        1
+    } else {
+        0
+    }
+}
+
 impl Shared {
     /// A buffer for `total` bytes. `head_only` (a prefetch) fetches just the start until
     /// a reader opens it.
@@ -369,11 +384,12 @@ impl Shared {
 
     pub fn accepts(&self, candidate: Option<&crate::hires::Info>, mode: UpgradeMode) -> bool {
         let Some(new) = candidate else { return false };
-        let current = self.info.as_ref().map_or(0, crate::hires::Info::rung);
+        let current = upgrade_tier(self.info.as_ref());
+        let new_tier = upgrade_tier(Some(new));
         match mode {
-            UpgradeMode::Better => new.rung() > current,
-            UpgradeMode::Lossless => new.lossless() && !new.atmos && (current == 3 || new.rung() > current),
-            UpgradeMode::DolbyFallback => new.atmos && current == 0,
+            UpgradeMode::Better => new_tier > current,
+            UpgradeMode::Lossless => new.lossless() && !new.atmos && (current == 4 || new_tier > current),
+            UpgradeMode::DolbyFallback => new.atmos && current <= 1,
         }
     }
 

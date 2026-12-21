@@ -233,12 +233,16 @@ fn decoration_bracket(text: &str) -> Option<(usize, usize)> {
 /// Where a `" - Remastered 2011"` style tail starts, if it names packaging.
 fn dash_tail(text: &str) -> Option<usize> {
     let mut from = 0;
-    while let Some(at) = [" - ", " – "].iter().filter_map(|d| text[from..].find(d).map(|at| from + at)).next() {
+    while let Some((at, len)) = [" - ", " – "]
+        .iter()
+        .filter_map(|d| text[from..].find(d).map(|pos| (from + pos, d.len())))
+        .min_by_key(|&(pos, _)| pos)
+    {
         let tail = &text[at..];
         if DASH_WORDS.iter().any(|w| has_word(tail, w)) {
             return Some(at);
         }
-        from = at + 3;
+        from = at + len;
     }
     None
 }
@@ -792,6 +796,11 @@ impl Monochrome {
         self.inner.lock().unwrap().added = added;
     }
 
+    /// Added custom Monochrome servers configured by the listener.
+    pub fn has_added_servers(&self) -> bool {
+        !self.inner.lock().unwrap().added.is_empty()
+    }
+
     /// The servers `which` names. The added ones run as their known kind, and as a relay
     /// too when it isn't sure yet, since a pasted link may be either.
     fn servers_for(&self, which: Which) -> Vec<Server> {
@@ -1259,6 +1268,16 @@ mod tests {
         let (base, _) = link_parts("https://monochrome.example/site/").unwrap();
         assert_eq!(base, "https://monochrome.example/site");
         assert!(link_parts("ftp://x").is_none());
+    }
+
+    #[test]
+    fn dash_tail_handles_en_dash_without_panicking() {
+        // En-dash (" – ") is 5 UTF-8 bytes; non-packaging tails must not slice mid-char.
+        assert_eq!(core("Afreen Afreen \u{2013} Coke Studio"), "afreen afreen coke studio");
+        assert_eq!(core("Afreen Afreen \u{2013} Unplugged \u{2013} Live"), "afreen afreen unplugged live");
+        assert_eq!(core("Afreen Afreen \u{2013} Unplugged \u{2013} Remastered 2020"), "afreen afreen");
+        assert_eq!(core("Song \u{2013} Intro - Official Video"), "song");
+        assert_eq!(core("Track \u{2013} Official Audio"), "track");
     }
 
     #[test]

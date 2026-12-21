@@ -1022,8 +1022,9 @@ const RADIO_MIN: usize = 4;
 /// with an upgrade in the background than waiting on a cold addon resolve.
 const HIRES_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// The background upgrade runs with sound already playing, so it can afford the slower
-/// window a cold addon resolve needs; nothing waits on this but the swap itself.
-const UPGRADE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// window a cold addon or Monochrome resolve needs; nothing waits on this but the swap itself.
+const UPGRADE_WAIT: std::time::Duration = std::time::Duration::from_secs(26);
+const DIRECT_PROVIDER_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The addon upgrade's own window, past the provider one: a manifest rendition is
 /// fetched whole on this pass, and a self-hosted addon paces that download for
 /// its origin's sake (three lanes, not six — see `dash`), so the window has to
@@ -2796,7 +2797,7 @@ impl Backend {
                     failed.push(kind);
                     log::warn!("{video_id}: the {} stream it opened won't play; trying the remaining sources", kind.label());
                     let Ok((source, stream)) = this.resolve(
-                        &video_id, false, re_resolve.as_ref(), !this.disable_direct.load(Ordering::Relaxed),
+                        &video_id, false, re_resolve.as_ref(), this.allow_direct(),
                         false, &failed, &mut deferred_addons,
                     ).await else { break };
                     let (retry, _, deferred, next_fallback) = this.start_stream(&video_id, Found::Url(source, stream), false, deferred_addons);
@@ -3210,15 +3211,16 @@ impl Backend {
             return Ok((Found::Saved(shared), None));
         }
         // With "play YouTube first" on, the addons are left to the background upgrade
-        // instead of the play path.
-        let allow_hires = !self.disable_direct.load(Ordering::Relaxed);
+        // instead of the play path — unless YouTube itself is turned off, in which case
+        // pre-YouTube sources are the only way to play the track.
+        let allow_hires = self.allow_direct();
         let mut deferred = None;
         let (source, s) = self.resolve(video_id, false, track, allow_hires, prefetch, &[], &mut deferred).await?;
         Ok((Found::Url(source, s), deferred))
     }
 
     async fn startup_addon(&self, video_id: &str, deferred: &(Vec<Arc<hires::Client>>, Track)) -> Option<Found> {
-        if self.disable_direct.load(Ordering::Relaxed) || !self.source_on(MusicSource::Addons) || self.reverted.lock().unwrap().contains(video_id) {
+        if !self.allow_direct() || !self.source_on(MusicSource::Addons) || self.reverted.lock().unwrap().contains(video_id) {
             return None;
         }
         let (sources, track) = deferred;
@@ -3462,12 +3464,16 @@ impl Backend {
         {
             // Snapshotted first: the read guard must not live across the awaits below.
             let sources = self.sources.read().unwrap().clone();
+            let has_addons = !self.hires.read().unwrap().is_empty();
+            let has_mono_servers = self.monochrome.has_added_servers();
             let has_fallback = youtube || sources.iter().any(|&(kind, on)| on && !matches!(kind, MusicSource::Addons | MusicSource::Youtube));
             let lookup = if prefetch { hires::Lookup::Prefetch } else if has_fallback || !failed.is_empty() { hires::Lookup::Playback } else { hires::Lookup::Startup };
-            for (kind, on) in sources {
+            for (i, &(kind, on)) in sources.iter().enumerate() {
                 if !on || kind == MusicSource::Youtube || failed.contains(&kind) {
                     continue;
                 }
+                let has_fallback_after = has_runnable_fallback_after(youtube, &sources[i + 1..], failed, has_addons, has_mono_servers);
+                let provider_wait = if has_fallback_after { DIRECT_PROVIDER_WAIT } else { UPGRADE_WAIT };
                 let started = std::time::Instant::now();
                 let found = match kind {
                     MusicSource::Addons if deferred_addons.is_some() => continue,
@@ -3482,9 +3488,9 @@ impl Backend {
                         }
                         found
                     }
-                    MusicSource::MonoServers => tokio::time::timeout(HIRES_WAIT, self.from_mono(providers::Which::Added, track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
-                    MusicSource::Monochrome => tokio::time::timeout(HIRES_WAIT, self.from_mono(providers::Which::Builtin, track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
-                    MusicSource::JioSaavn => tokio::time::timeout(HIRES_WAIT, self.from_jiosaavn(track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                    MusicSource::MonoServers => tokio::time::timeout(provider_wait, self.from_mono(providers::Which::Added, track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                    MusicSource::Monochrome => tokio::time::timeout(provider_wait, self.from_mono(providers::Which::Builtin, track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                    MusicSource::JioSaavn => tokio::time::timeout(provider_wait, self.from_jiosaavn(track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
                     MusicSource::Youtube => continue,
                 };
                 if let Some((source, s)) = found {
@@ -3702,7 +3708,7 @@ impl Backend {
     async fn lookup_hires(&self, sources: &[Arc<hires::Client>], track: &Track, lookup: hires::Lookup) -> Option<ResolvedStream> {
         let enabled;
         let sources = if matches!(lookup, hires::Lookup::Startup) {
-            if !self.source_on(MusicSource::Addons) || self.disable_direct.load(Ordering::Relaxed) {
+            if !self.source_on(MusicSource::Addons) || !self.allow_direct() {
                 return None;
             }
             // Settings recreate clients when links change. Match the full link,
@@ -4154,10 +4160,10 @@ impl Backend {
             return false;
         }
 
-        // Only a song override can replace Atmos (rung 3) with stereo.
-        let playing_rung = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
-            .and_then(|(_, s)| s.info.as_ref()).map_or(0, hires::Info::rung);
-        if (playing_rung == 3 && !lossless) || (fallback && playing_rung != 0) {
+        // Only a song override can replace Atmos (tier 4) with stereo.
+        let playing_tier = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
+            .map_or(0, |(_, s)| stream::upgrade_tier(s.info.as_ref()));
+        if (playing_tier == 4 && !lossless) || (fallback && playing_tier > 1) {
             return false;
         }
 
@@ -4851,6 +4857,46 @@ impl MusicSource {
             Self::JioSaavn => "JioSaavn",
             Self::Youtube => "YouTube Music",
         }
+    }
+}
+
+/// Pre-YouTube sources are asked before resolving YouTube whenever direct playback is
+/// enabled, or whenever YouTube Music itself is turned off (there is no YouTube stream to
+/// play first and upgrade after).
+fn allow_direct_sources(disable_direct: bool, youtube_on: bool) -> bool {
+    !disable_direct || !youtube_on
+}
+
+fn can_run_source(kind: MusicSource, has_addons: bool, has_mono_servers: bool) -> bool {
+    match kind {
+        MusicSource::Addons => has_addons,
+        MusicSource::MonoServers => has_mono_servers,
+        MusicSource::Monochrome | MusicSource::JioSaavn => true,
+        MusicSource::Youtube => false,
+    }
+}
+
+/// Only count later enabled sources that actually have configured targets to run, so
+/// unconfigured Addons or MonoServers rows don't truncate the active provider's wait budget.
+fn has_runnable_fallback_after(
+    youtube: bool,
+    rest: &[(MusicSource, bool)],
+    failed: &[MusicSource],
+    has_addons: bool,
+    has_mono_servers: bool,
+) -> bool {
+    youtube
+        || rest.iter().any(|&(k, later_on)| {
+            later_on && !failed.contains(&k) && can_run_source(k, has_addons, has_mono_servers)
+        })
+}
+
+impl Backend {
+    fn allow_direct(&self) -> bool {
+        allow_direct_sources(
+            self.disable_direct.load(Ordering::Relaxed),
+            self.source_on(MusicSource::Youtube),
+        )
     }
 }
 
@@ -5653,5 +5699,60 @@ mod upgrade_tests {
         assert!(show.is_none());
         // The new attempt still completes into exactly one Hide.
         assert!(matches!(progress.end(9, new, true), Some(UpgradeEvent::Hide { upgraded: true })));
+    }
+}
+
+#[cfg(test)]
+mod source_upgrade_tests {
+    use super::*;
+
+    fn info(codec: &str, bitrate_kbps: Option<u32>, sample_rate: Option<u32>, bit_depth: Option<u32>, atmos: bool) -> hires::Info {
+        hires::Info {
+            source: "Test".into(),
+            host: "example".into(),
+            codec: codec.into(),
+            quality: String::new(),
+            bitrate_kbps,
+            sample_rate,
+            bit_depth,
+            channels: None,
+            atmos,
+            size: 1,
+            duration_ms: 1,
+        }
+    }
+
+    #[test]
+    fn upgrade_tier_allows_jiosaavn_320_over_youtube_and_keeps_hierarchy() {
+        let saavn160 = info("AAC", Some(160), Some(44_100), None, false);
+        let saavn320 = info("AAC", Some(320), Some(44_100), None, false);
+        let flac = info("FLAC", None, Some(44_100), Some(16), false);
+        let hires = info("FLAC", None, Some(96_000), Some(24), false);
+        let atmos = info("EAC3", None, Some(48_000), None, true);
+
+        assert_eq!(stream::upgrade_tier(None), 0);
+        assert_eq!(stream::upgrade_tier(Some(&saavn160)), 0);
+        assert!(stream::upgrade_tier(Some(&saavn320)) > stream::upgrade_tier(None));
+        assert!(stream::upgrade_tier(Some(&flac)) > stream::upgrade_tier(Some(&saavn320)));
+        assert!(stream::upgrade_tier(Some(&hires)) > stream::upgrade_tier(Some(&flac)));
+        assert!(stream::upgrade_tier(Some(&atmos)) > stream::upgrade_tier(Some(&hires)));
+    }
+
+    #[test]
+    fn allow_direct_sources_enabled_when_youtube_is_off() {
+        assert!(allow_direct_sources(false, true));
+        assert!(!allow_direct_sources(true, true));
+        assert!(allow_direct_sources(true, false));
+        assert!(allow_direct_sources(false, false));
+    }
+
+    #[test]
+    fn fallback_after_ignores_unconfigured_addons_and_mono_servers() {
+        let rest = [(MusicSource::MonoServers, true), (MusicSource::Addons, true), (MusicSource::Youtube, false)];
+        assert!(!has_runnable_fallback_after(false, &rest, &[], false, false));
+        assert!(has_runnable_fallback_after(false, &rest, &[], true, false));
+        assert!(has_runnable_fallback_after(false, &rest, &[], false, true));
+        assert!(has_runnable_fallback_after(true, &rest, &[], false, false));
+        assert!(!has_runnable_fallback_after(false, &rest, &[MusicSource::Addons], true, false));
     }
 }
