@@ -3204,6 +3204,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            lossy: false,
             stream_url: None,
         };
         assert!(rank(vec![row("Guest")], "Song", "Primary, Guest", Some(200), false).is_empty());
@@ -3823,6 +3824,7 @@ mod tests {
             quality: quality.to_owned(),
             format: "flac".to_owned(),
             atmos: false,
+            lossy: false,
             stream_url: None,
         };
         let ranked = rank(vec![make("cd", "LOSSLESS"), make("hr", "HI_RES_LOSSLESS")], "Song", "Artist", Some(200), false);
