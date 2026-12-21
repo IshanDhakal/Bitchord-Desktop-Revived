@@ -1114,7 +1114,7 @@ impl PendingCommits {
     }
 
     fn conflicts(&self, generation: u64) -> bool {
-        self.active.values().any(|&(gen, conflict)| gen == generation && conflict)
+        self.active.values().any(|&(g, conflict)| g == generation && conflict)
     }
 }
 
