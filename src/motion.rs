@@ -116,8 +116,11 @@ pub fn play(ctx: &egui::Context, master: &str, max_width: u32) -> Arc<Motion> {
 }
 
 /// Start (or reuse) a clip that is one plain mp4 (Spotify's canvas), not Apple's HLS.
-pub fn play_mp4(ctx: &egui::Context, url: &str, max_width: u32) -> Arc<Motion> {
-    let key = format!("mp4:{max_width}:{url}");
+/// `blur` frosts each frame over its own pixels — the lyrics panel's backdrop reads
+/// its canvas dimmed, the way BitChord-PC runs `blur(3px)` on a quarter-size video —
+/// without touching another view's own decoder of the same clip.
+pub fn play_mp4(ctx: &egui::Context, url: &str, max_width: u32, blur: usize) -> Arc<Motion> {
+    let key = format!("mp4:{max_width}:{blur}:{url}");
     if let Ok(mut streams) = STREAMS.lock() {
         streams.retain(|_, w| w.strong_count() > 0);
         if let Some(m) = streams.get(&key).and_then(Weak::upgrade) {
@@ -126,7 +129,7 @@ pub fn play_mp4(ctx: &egui::Context, url: &str, max_width: u32) -> Arc<Motion> {
         let motion = Arc::new(Motion::new());
         streams.insert(key, Arc::downgrade(&motion));
         let (this, ctx, url) = (motion.clone(), ctx.clone(), url.to_owned());
-        let _ = std::thread::Builder::new().name("motion".into()).spawn(move || run_mp4(this, ctx, url, max_width));
+        let _ = std::thread::Builder::new().name("motion".into()).spawn(move || run_mp4(this, ctx, url, max_width, blur));
         return motion;
     }
     Arc::new(Motion::new())
@@ -137,15 +140,53 @@ fn run(motion: Arc<Motion>, ctx: egui::Context, master: String, max_width: u32) 
         log::info!("animated cover: no clip downloaded");
         return;
     };
-    decode(&motion, &path, &ctx, max_width);
+    decode(&motion, &path, &ctx, max_width, 0);
 }
 
-fn run_mp4(motion: Arc<Motion>, ctx: egui::Context, url: String, max_width: u32) {
+fn run_mp4(motion: Arc<Motion>, ctx: egui::Context, url: String, max_width: u32, blur: usize) {
     let Some(path) = fetch_mp4(&url) else {
         log::info!("canvas: clip didn't download");
         return;
     };
-    decode(&motion, &path, &ctx, max_width);
+    decode(&motion, &path, &ctx, max_width, blur);
+}
+
+/// A box blur, `radius` out each side, run three times over the frame's own pixels —
+/// a near-Gaussian frost. Alpha stays as it was: nothing behind the frame bleeds in.
+fn frost(rgba: &mut [u8], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; rgba.len()];
+    for _ in 0..3 {
+        blur_axis(rgba, &mut tmp, w, h, radius, false);
+        blur_axis(&tmp, rgba, w, h, radius, true);
+    }
+}
+
+/// One axis's boxes: `vertical` averages columns, else rows, edges clamped in.
+fn blur_axis(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize, vertical: bool) {
+    let (lines, line_len) = if vertical { (w, h) } else { (h, w) };
+    let step = if vertical { w * 4 } else { 4 };
+    for line in 0..lines {
+        let base = if vertical { line * 4 } else { line * w * 4 };
+        for i in 0..line_len {
+            let (lo, hi) = (i.saturating_sub(radius), (i + radius + 1).min(line_len));
+            let mut acc = [0u32; 3];
+            for k in lo..hi {
+                let p = base + k * step;
+                acc[0] += src[p] as u32;
+                acc[1] += src[p + 1] as u32;
+                acc[2] += src[p + 2] as u32;
+            }
+            let n = (hi - lo) as u32;
+            let p = base + i * step;
+            dst[p] = (acc[0] / n) as u8;
+            dst[p + 1] = (acc[1] / n) as u8;
+            dst[p + 2] = (acc[2] / n) as u8;
+            dst[p + 3] = src[p + 3];
+        }
+    }
 }
 
 fn fetch_mp4(url: &str) -> Option<PathBuf> {
@@ -561,7 +602,7 @@ fn scaled_rgba(yuv: &openh264::decoder::DecodedYUV, step: usize, colors: crate::
 
 /// The clip's frames, decoded lap after lap on its own clock, which only runs while the
 /// music plays. Stops when the sleeve is dropped.
-fn decode(motion: &Arc<Motion>, path: &std::path::Path, ctx: &egui::Context, max_width: u32) {
+fn decode(motion: &Arc<Motion>, path: &std::path::Path, ctx: &egui::Context, max_width: u32, blur: usize) {
     let Ok(bytes) = std::fs::read(path) else { return };
     let Some(track) = find(&bytes, &["moov"]).and_then(parse_track) else {
         log::info!("animated cover: the clip isn't H.264 in MP4");
@@ -607,10 +648,11 @@ fn decode(motion: &Arc<Motion>, path: &std::path::Path, ctx: &egui::Context, max
             if !wait_for(&motion.playing, &motion.stop, &mut clock, &mut last, due) {
                 break 'laps;
             }
-            let (w, h, rgba) = scaled_rgba(&yuv, (yuv.dimensions().0 / side as usize).max(1), track.colors);
+            let (w, h, mut rgba) = scaled_rgba(&yuv, (yuv.dimensions().0 / side as usize).max(1), track.colors);
             if motion.version.load(Ordering::Acquire) == 0 {
                 log::info!("animated cover: playing at {w}x{h}");
             }
+            frost(&mut rgba, w, h, blur);
             motion.publish(ctx, w, h, rgba);
         }
         // The last few, which the decoder holds back for reordering.
@@ -619,7 +661,8 @@ fn decode(motion: &Arc<Motion>, path: &std::path::Path, ctx: &egui::Context, max
             if !wait_for(&motion.playing, &motion.stop, &mut clock, &mut last, due) {
                 break 'laps;
             }
-            let (w, h, rgba) = scaled_rgba(yuv, (yuv.dimensions().0 / side as usize).max(1), track.colors);
+            let (w, h, mut rgba) = scaled_rgba(yuv, (yuv.dimensions().0 / side as usize).max(1), track.colors);
+            frost(&mut rgba, w, h, blur);
             motion.publish(ctx, w, h, rgba);
         }
         // The lap's length: the last frame gets its step before the clip starts over.
@@ -687,6 +730,28 @@ impl Ord for Pts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The canvas backdrop's frost: a frame's own pixels average toward their
+    /// neighbours, its alpha untouched.
+    #[test]
+    fn the_frost_averages_colour_and_keeps_alpha() {
+        // a 3×3 frame with a bright centre on black
+        let at = |x: usize, y: usize| (y * 3 + x) * 4;
+        let mut rgba = vec![0u8; 3 * 3 * 4];
+        for c in 0..3 {
+            rgba[at(1, 1) + c] = 255;
+        }
+        rgba[at(1, 1) + 3] = 128;
+        frost(&mut rgba, 3, 3, 1);
+        assert_eq!(rgba[at(1, 1) + 3], 128, "alpha unchanged");
+        // the centre's neighbours caught some of its brightness
+        assert!(rgba[at(1, 0) + 1] > 0 && rgba[at(1, 2) + 1] > 0, "above and below caught the centre");
+        assert!(rgba[at(0, 1) + 1] > 0 && rgba[at(2, 1) + 1] > 0, "either side caught the centre");
+        // the centre itself dimmed toward the black around it
+        assert!((0..255).contains(&rgba[at(1, 1) + 1]), "the centre dimmed");
+        // nothing ran past the frame
+        assert_eq!(rgba.len(), 3 * 3 * 4);
+    }
 
     fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
@@ -776,7 +841,7 @@ mod tests {
         let ctx = egui::Context::default();
         let motion = Arc::new(Motion::new());
         let this = motion.clone();
-        std::thread::spawn(move || decode(&this, &path, &ctx, 400));
+        std::thread::spawn(move || decode(&this, &path, &ctx, 400, 0));
         let start = Instant::now();
         while motion.latest().is_none() && start.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_millis(50));

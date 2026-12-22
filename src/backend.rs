@@ -118,7 +118,9 @@ pub enum Req {
     /// its release, with the lookup and its answer cached on disk.
     Canvas { track: Track },
     /// Spotify's canvas for the playing song; `key` is what the UI asked for.
-    SpotifyCanvas { key: String, title: String, artist: String, duration_ms: Option<u64> },
+    /// `lyrics` asks for the panel behind the lyrics rather than the sleeve's
+    /// fallback — the answer is routed to its own map.
+    SpotifyCanvas { key: String, title: String, artist: String, duration_ms: Option<u64>, lyrics: bool },
     /// A handwritten signature for `name` from the service at `endpoint`; `key` is
     /// what the UI asked for.
     ArtistSignature { key: String, endpoint: String, name: String },
@@ -544,7 +546,7 @@ pub enum Resp {
     /// song to Spotify's canvas then.
     CanvasUrl { id: String, url: Option<String> },
     /// Spotify's canvas for the playing song; `key` is what the UI asked it for.
-    SpotifyCanvas { key: String, url: Option<String> },
+    SpotifyCanvas { key: String, url: Option<String>, lyrics: bool },
     /// A signature for an artist, already whitened for the header.
     ArtistSignature { key: String, signature: Option<crate::artist_signature::Signature> },
     Radio { seed: String, tracks: Vec<Track>, autoplay: bool },
@@ -1971,12 +1973,12 @@ impl Backend {
                     let url = crate::canvas::find(&self.http(), &self.data_dir, &track).await;
                     Resp::CanvasUrl { id: track.id, url }
                 }
-                Req::SpotifyCanvas { key, title, artist, duration_ms } => {
+                Req::SpotifyCanvas { key, title, artist, duration_ms, lyrics } => {
                     let url = self.spotify_canvas(&key, &title, &artist, duration_ms).await;
                     if url.is_none() {
                         log::debug!("canvas: none for '{title}' by '{artist}'");
                     }
-                    Resp::SpotifyCanvas { key, url }
+                    Resp::SpotifyCanvas { key, url, lyrics }
                 }
                 Req::ArtistSignature { key, endpoint, name } => {
                     let signature = crate::artist_signature::lookup(&self.http(), &endpoint, &name).await;

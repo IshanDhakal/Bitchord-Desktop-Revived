@@ -1561,7 +1561,61 @@ fn playing(app: &App) -> bool {
 
 // ------------------------------------------------------------------ lyrics
 
+/// The playing song's Spotify canvas behind the lyrics (BitChord-PC's
+/// CanvasBackdrop): a muted, looping clip, dimmed and frosted so the lines stay
+/// legible — a quarter-size decode blurred in its own pixels and scaled up
+/// four-fold, the way theirs keeps a blurred video cheap — with a 5% overscan so
+/// the soft edges stay out of view, fading in over 0.6 s once its first frame is
+/// in. The clip's clock follows the music (see `motion_sprite`), and its ask is
+/// gated by the setting and Reduce motion ([`App::lyrics_canvas`]).
+fn canvas_backdrop(app: &mut App, ui: &mut Ui, rect: Rect) {
+    let Some(track) = app.current().cloned() else { return };
+    let Some(url) = app.lyrics_canvas(&track) else { return };
+    // the quarter-size decode, its blur 3 px wide in the frame's own pixels: about
+    // 12 px once scaled up four-fold
+    let max_width = (rect.width() / 4.0).round().max(64.0) as u32;
+    let key = format!("lyrics:{}", track.id);
+    let Some(sprite) = app.motion_sprite(ui.ctx(), &key, &url, max_width, 3) else { return };
+    let now = ui.input(|i| i.time);
+    // `transition-opacity duration-600`: the fade-in runs from the first frame this
+    // clip has shown, per clip
+    let fid = egui::Id::unique(("canvas-fade", &url));
+    let started = ui.ctx().data(|d| d.get_temp::<f64>(fid)).unwrap_or(now);
+    ui.ctx().data_mut(|d| d.insert_temp(fid, started));
+    let fade = cubic_bezier(0.25, 0.1, 0.25, 1.0, ((now - started) / 0.6).clamp(0.0, 1.0) as f32);
+    if fade < 1.0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    // the 5% overscan each side, clipped to the panel by the caller's own clip
+    let full = Rect::from_min_size(pos2(rect.left() - rect.width() * 0.05, rect.top() - rect.height() * 0.05), rect.size() * 1.10);
+    // object-cover: the clip fills the panel, cropping what runs past
+    let tex_aspect = sprite.size.x / sprite.size.y.max(1.0);
+    let rect_aspect = full.width() / full.height().max(1.0);
+    let uv = if rect_aspect > tex_aspect {
+        Rect::from_center_size(pos2(0.5, 0.5), vec2(1.0, tex_aspect / rect_aspect))
+    } else {
+        Rect::from_center_size(pos2(0.5, 0.5), vec2(rect_aspect / tex_aspect, 1.0))
+    };
+    // opacity-85 with a vertical mask to 0.85 at the foot, as their video wears it
+    let a = |y: f32| fade * 0.85 * (1.0 - 0.15 * y);
+    let v = |pos: Pos2, uv: Pos2, a: f32| egui::epaint::Vertex {
+        pos,
+        uv,
+        color: Color32::from_white_alpha((a * 255.0).round().clamp(0.0, 255.0) as u8),
+    };
+    let mut mesh = egui::epaint::Mesh::default();
+    let i0 = mesh.vertices.len() as u32;
+    mesh.vertices.push(v(full.min, uv.min, a(0.0)));
+    mesh.vertices.push(v(pos2(full.right(), full.top()), pos2(uv.right(), uv.top()), a(0.0)));
+    mesh.vertices.push(v(full.max, uv.max, a(1.0)));
+    mesh.vertices.push(v(pos2(full.left(), full.bottom()), pos2(uv.left(), uv.bottom()), a(1.0)));
+    mesh.indices.extend([i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3]);
+    ui.painter().add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+}
+
 fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool) {
+    // The playing song's Spotify canvas first, behind whatever the panel shows.
+    canvas_backdrop(app, ui, rect);
     // Lent out for the frame rather than cloned (the drawing needs `app` mutably).
     let Some((id, set)) = app.lyrics.take() else {
         ui.add_space(rect.height() * 0.35);
