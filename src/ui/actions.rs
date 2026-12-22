@@ -665,12 +665,23 @@ impl App {
         palette::shortcut(self, ctx);
         let keys = &self.keybinds.bindings;
         use keybinds::Cmd;
+        // Shift+N / Shift+P join the rebindable pair as extra triggers (#834): once
+        // per press, and never while a text box or other widget has the focus.
+        let shift_key = |key: egui::Key| {
+            !ctx.text_edit_focused()
+                && ctx.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. }
+                            if *k == key && m.shift && !m.ctrl && !m.alt && !m.command)
+                    })
+                })
+        };
         let (space, back, fwd, next, prev, seek_bwd, seek_fwd, lyr, queue, np, full, search, vol_up, vol_down, mute, mini) = (
             keys.matches(Cmd::TogglePlay, ctx),
             keys.matches(Cmd::Back, ctx) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)),
             keys.matches(Cmd::Forward, ctx) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2)),
-            keys.matches(Cmd::Next, ctx),
-            keys.matches(Cmd::Prev, ctx),
+            keys.matches(Cmd::Next, ctx) || shift_key(egui::Key::N),
+            keys.matches(Cmd::Prev, ctx) || shift_key(egui::Key::P),
             keys.matches(Cmd::SeekBackward, ctx),
             keys.matches(Cmd::SeekForward, ctx),
             // Once per press, like the toggles below: L and Q flip their panel, and

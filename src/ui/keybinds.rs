@@ -629,6 +629,22 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
                     x = plus.left() - 6.0;
                 }
             }
+            // Next and Previous carry an extra trigger beside the rebindable one
+            // (Shift+N / Shift+P, upstream #834); the fork's bindings hold one
+            // combination per command, so it's listed, dim, next to it.
+            let extra: &[&str] = match cmd {
+                Cmd::Next => &["N"],
+                Cmd::Prev => &["P"],
+                _ => &[],
+            };
+            if !extra.is_empty() {
+                let slash = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "/", theme::regular(13.0), theme::text_dim());
+                x = slash.left() - 6.0;
+                x = pages::keycap(ui, pos2(x, mid), extra[0]) - 6.0;
+                let plus = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
+                x = plus.left() - 6.0;
+                x = pages::keycap(ui, pos2(x, mid), tr!("settings-shift")) - 6.0;
+            }
         }
         if let Some(cmd) = reset {
             set(app, cmd, cmd.default_combo().to_owned());
