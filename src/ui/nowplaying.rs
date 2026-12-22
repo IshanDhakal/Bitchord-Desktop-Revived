@@ -1631,6 +1631,18 @@ pub(super) fn decorations<'a>(
     (roman, trans)
 }
 
+/// Feeds the romanization into a lyrics view's key, so the view is laid out again when
+/// it arrives or is switched off.
+pub(super) fn hash_roman(roman: &[Option<karaoke::Roman<'_>>], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    for r in roman {
+        match r {
+            Some(karaoke::Roman::Timed(_, s)) | Some(karaoke::Roman::Text(s)) => s.hash(h),
+            None => 0u8.hash(h),
+        }
+    }
+}
+
 fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now: f64, narrow: bool) {
     // Settings › Appearance › Lyrics renderer: the picked look's lyrics with the blur
     // and glow off, built once per look and kept on the App — the karaoke view caches
@@ -1713,12 +1725,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
                 lyrics.provider.key().hash(&mut h);
                 lyrics.unison.hash(&mut h);
                 look.hash(&mut h);
-                for r in &roman {
-                    match r {
-                        Some(karaoke::Roman::Timed(_, s)) | Some(karaoke::Roman::Text(s)) => s.hash(&mut h),
-                        None => 0u8.hash(&mut h),
-                    }
-                }
+                hash_roman(&roman, &mut h);
                 trans.hash(&mut h);
                 h.finish()
             };

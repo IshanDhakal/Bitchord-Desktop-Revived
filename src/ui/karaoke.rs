@@ -1083,6 +1083,7 @@ impl View {
         let richsync = layout.richsync;
         // Lines that aren't credits.
         let lines_n = layout.blocks.iter().filter(|b| b.line.is_some()).count();
+        let line_h = cfg.size * 1.333;
 
         // Clock: the extension shows lyrics this far ahead of the media time.
         let t = f.t + if richsync { RICHSYNC_OFFSET } else { LINE_OFFSET };
@@ -1117,7 +1118,9 @@ impl View {
             }
             animating |= st.exit.is_some();
             if st.selected && t >= b.start {
-                active_h = b.height;
+                // The pill's one-line window shows the row being sung, not the whole
+                // block: a line that wraps scrolls through it row by row.
+                active_h = if f.own.follow { b.height.min(line_h) } else { b.height };
             }
         }
 
@@ -1170,7 +1173,6 @@ impl View {
         }
         // How far down its line the singing is: the latest sung word's row, or for a
         // line-synced line, as far as its time has gone.
-        let line_h = cfg.size * 1.333;
         let row_y = |i: usize| -> Option<f32> {
             let b = &layout.blocks[i];
             if scroll_time < b.start {
