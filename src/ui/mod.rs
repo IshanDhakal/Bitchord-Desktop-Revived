@@ -896,6 +896,15 @@ pub struct App {
     hires_tests: HashMap<String, Arc<std::sync::Mutex<SourceTest>>>,
     /// Ask the addons for Dolby Atmos renditions.
     prefer_atmos: bool,
+    /// Windows source-quality preference (Auto, Atmos, Stereo).
+    #[cfg(windows)]
+    windows_quality: crate::backend::WindowsQuality,
+    /// Windows displays explicitly opted into DD+ passthrough, by endpoint id.
+    #[cfg(windows)]
+    windows_receiver_endpoints: Vec<String>,
+    /// Debounced tracker for settled Windows route/capability changes.
+    #[cfg(windows)]
+    windows_route: WindowsRouteTracker,
     /// Settings › Music sources: whether the whole Bitchord addons row is on, and
     /// JioSaavn's provider row, ported from Mochy-Music.
     addons_on: bool,
@@ -1259,6 +1268,125 @@ fn parse_gains(s: &str) -> Option<crate::audio::eq::Gains> {
     parts.next().is_none().then_some(out)
 }
 
+#[cfg(windows)]
+const WINDOWS_QUALITY_KEY: &str = "windows_quality";
+#[cfg(windows)]
+const WINDOWS_RECEIVER_ENDPOINTS_KEY: &str = "windows_receiver_endpoints";
+#[cfg(windows)]
+const WINDOWS_ROUTE_DEBOUNCE_SECS: f64 = 0.4;
+
+/// Windows source quality as saved. Automatic is the fresh default; an old
+/// `prefer_atmos=1` keeps Atmos, while `prefer_atmos=0` was saved by default and
+/// becomes Automatic unless an explicit stereo choice exists.
+#[cfg(any(windows, test))]
+fn windows_quality_key(saved: Option<&str>, legacy_prefer_atmos: Option<&str>) -> &'static str {
+    match saved {
+        Some("atmos") => "atmos",
+        Some("stereo") => "stereo",
+        Some("auto") => "auto",
+        _ => match legacy_prefer_atmos {
+            Some("1") => "atmos",
+            Some("stereo") => "stereo",
+            _ => "auto",
+        },
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_quality_from_key(key: &str) -> crate::backend::WindowsQuality {
+    use crate::backend::WindowsQuality;
+    match key {
+        "atmos" => WindowsQuality::Atmos,
+        "stereo" => WindowsQuality::Stereo,
+        _ => WindowsQuality::Auto,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_quality_key_of(quality: crate::backend::WindowsQuality) -> &'static str {
+    use crate::backend::WindowsQuality;
+    match quality {
+        WindowsQuality::Auto => "auto",
+        WindowsQuality::Atmos => "atmos",
+        WindowsQuality::Stereo => "stereo",
+    }
+}
+
+/// Remembered display endpoints, one cpal WASAPI id per line.
+#[cfg(any(windows, test))]
+fn parse_receiver_endpoints(saved: &str) -> Vec<String> {
+    saved.lines().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned).collect()
+}
+
+/// What the Windows route recheck depends on: the play, selected endpoint,
+/// spatial format, immersive eligibility, quality preference, and receiver
+/// eligibility. Source stream changes and renderer route changes are excluded.
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowsRouteKey {
+    generation: u64,
+    endpoint_id: String,
+    spatial: Option<String>,
+    immersive: bool,
+    quality: crate::backend::WindowsQuality,
+    receiver: bool,
+}
+
+/// Debounces capability changes so a transient reopen or endpoint switch only
+/// sends one current-track recheck once the state has settled.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WindowsRouteTracker {
+    last: Option<WindowsRouteKey>,
+    pending: Option<(WindowsRouteKey, f64)>,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsRouteTracker {
+    fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    fn pending_deadline(&self, debounce: f64) -> Option<f64> {
+        self.pending.as_ref().map(|(_, since)| since + debounce)
+    }
+
+    /// Returns true once the observed state has been stable for `debounce` seconds
+    /// and differs from the last settled state. A new play establishes its baseline
+    /// without notifying; late endpoint readiness after that baseline does notify.
+    fn observe(&mut self, key: WindowsRouteKey, now: f64, debounce: f64) -> bool {
+        if self.last.is_none() {
+            self.last = Some(key);
+            self.pending = None;
+            return false;
+        }
+        if !self.last.as_ref().is_some_and(|last| last.generation == key.generation) {
+            self.last = Some(key);
+            self.pending = None;
+            return false;
+        }
+        if self.last.as_ref() == Some(&key) {
+            self.pending = None;
+            return false;
+        }
+        match &self.pending {
+            Some((pending, since)) if pending == &key => {
+                if now - *since >= debounce {
+                    self.last = Some(key);
+                    self.pending = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.pending = Some((key, now));
+                false
+            }
+        }
+    }
+}
+
 /// The song an Automix handoff came from. Its last stretch is still what you hear
 /// while the next one eases in, so the player keeps showing it (with its art and
 /// lyrics) until the next song is the louder of the two rather than switching at
@@ -1335,8 +1463,26 @@ impl App {
         let hires_enabled: Vec<bool> = hires_sources.iter().map(|s| !hires_disabled.contains(s.as_str())).collect();
         let hires_on: Vec<&str> = hires_sources.iter().enumerate().filter(|(i, _)| hires_enabled[*i]).map(|(_, s)| s.as_str()).collect();
         backend.set_hires_source(&hires_on.join("\n"));
-        let prefer_atmos = get("prefer_atmos").is_some_and(|v| v == "1");
-        backend.set_prefer_atmos(prefer_atmos);
+        let saved_prefer_atmos = get("prefer_atmos");
+        #[cfg(not(windows))]
+        backend.set_prefer_atmos(saved_prefer_atmos.as_deref() == Some("1"));
+        #[cfg(windows)]
+        let windows_quality = {
+            let quality = windows_quality_from_key(windows_quality_key(
+                get(WINDOWS_QUALITY_KEY).as_deref(),
+                saved_prefer_atmos.as_deref(),
+            ));
+            backend.set_windows_quality(quality);
+            quality
+        };
+        #[cfg(windows)]
+        let windows_receiver_endpoints = parse_receiver_endpoints(&get(WINDOWS_RECEIVER_ENDPOINTS_KEY).unwrap_or_default());
+        #[cfg(windows)]
+        audio.set_receiver_endpoints(windows_receiver_endpoints.clone());
+        #[cfg(not(windows))]
+        let prefer_atmos = saved_prefer_atmos.as_deref() == Some("1");
+        #[cfg(windows)]
+        let prefer_atmos = windows_quality == crate::backend::WindowsQuality::Atmos;
         backend.load_lossless_songs(&get("lossless_songs").unwrap_or_default());
         let show_nerd_stats = get("show_nerd_stats").is_some_and(|v| v == "1");
         // The fork's own default: start every song from YouTube at once and swap the
@@ -1660,6 +1806,12 @@ impl App {
             hires_focus: false,
             hires_tests: Default::default(),
             prefer_atmos,
+            #[cfg(windows)]
+            windows_quality,
+            #[cfg(windows)]
+            windows_receiver_endpoints,
+            #[cfg(windows)]
+            windows_route: WindowsRouteTracker::default(),
             addons_on,
             youtube_on,
             source_order,
@@ -2562,6 +2714,64 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn set_windows_quality(&mut self, quality: crate::backend::WindowsQuality) {
+        self.windows_quality = quality;
+        self.prefer_atmos = quality == crate::backend::WindowsQuality::Atmos;
+        self.backend.set_windows_quality(quality);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_receiver_enabled(&self, endpoint_id: &str) -> bool {
+        !endpoint_id.is_empty() && self.windows_receiver_endpoints.iter().any(|id| id.eq_ignore_ascii_case(endpoint_id))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn set_windows_receiver_endpoint(&mut self, endpoint_id: &str, on: bool) {
+        if endpoint_id.is_empty() {
+            return;
+        }
+        if on {
+            if !self.windows_receiver_endpoints.iter().any(|id| id.eq_ignore_ascii_case(endpoint_id)) {
+                self.windows_receiver_endpoints.push(endpoint_id.to_owned());
+            }
+        } else {
+            self.windows_receiver_endpoints.retain(|id| !id.eq_ignore_ascii_case(endpoint_id));
+        }
+        self.audio.set_receiver_endpoints(self.windows_receiver_endpoints.clone());
+    }
+
+    /// Recheck the current track once after endpoint, spatial, immersive, quality
+    /// or receiver eligibility has settled into a different value.
+    #[cfg(windows)]
+    fn sync_windows_route(&mut self, ctx: &egui::Context, now: f64) {
+        if !self.audio.status.started(self.generation) {
+            self.windows_route.clear_pending();
+            return;
+        }
+        let key = {
+            let status = &self.audio.status;
+            let endpoint = status.windows_endpoint();
+            let receiver = endpoint.display && endpoint.ddplus && self.windows_receiver_enabled(&endpoint.id);
+            WindowsRouteKey {
+                generation: self.generation,
+                endpoint_id: endpoint.id,
+                spatial: endpoint.spatial,
+                immersive: status.windows_immersive(),
+                quality: self.windows_quality,
+                receiver,
+            }
+        };
+        let notify = self.windows_route.observe(key, now, WINDOWS_ROUTE_DEBOUNCE_SECS);
+        if notify {
+            if let Some(track) = self.playing_track().cloned() {
+                self.backend.windows_route_changed(self.generation, &track);
+            }
+        } else if let Some(deadline) = self.windows_route.pending_deadline(WINDOWS_ROUTE_DEBOUNCE_SECS) {
+            ctx.request_repaint_after(Duration::from_secs_f64((deadline - now).max(0.0)));
+        }
+    }
+
     /// Height of the bottom player area: the capsule's 50 points plus the margin it
     /// floats on.
     fn bar_height(&self) -> f32 {
@@ -2664,6 +2874,8 @@ impl eframe::App for App {
         self.sync_look();
         self.page_art_request();
         self.pump(ctx, now);
+        #[cfg(windows)]
+        self.sync_windows_route(ctx, now);
         // The background's colours follow the page, the now-playing state and the
         // switches, decided here so every change lands in one place — after the pump so
         // a page's art answered this pass is worn by the same pass that draws it.
@@ -3352,6 +3564,12 @@ impl eframe::App for App {
         storage.set_string("hires_source", hires_source);
         storage.set_string("hires_disabled", hires_disabled);
         storage.set_string("prefer_atmos", b(self.prefer_atmos));
+        #[cfg(windows)]
+        {
+            storage.set_string(WINDOWS_QUALITY_KEY, windows_quality_key_of(self.windows_quality).to_owned());
+            let endpoints = self.windows_receiver_endpoints.iter().map(|id| id.trim()).filter(|id| !id.is_empty()).collect::<Vec<_>>().join("\n");
+            storage.set_string(WINDOWS_RECEIVER_ENDPOINTS_KEY, endpoints);
+        }
         // A test run mustn't rewrite the listener's per-song picks; a background
         // run that opted back in with YTM_SAVE_SESSION still saves them.
         let test_run = std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none();
@@ -3810,6 +4028,138 @@ mod time_tests {
         assert_eq!(fmt_running(240.0, 236.2, true), "-0:00 / 3:56");
         // No length: the time so far, as before.
         assert_eq!(fmt_running(12.0, 0.0, true), "0:12 / 0:00");
+    }
+}
+
+#[cfg(test)]
+mod windows_audio_tests {
+    use super::{
+        WindowsRouteKey, WindowsRouteTracker, parse_receiver_endpoints, windows_quality_from_key,
+        windows_quality_key, windows_quality_key_of,
+    };
+    use crate::backend::WindowsQuality;
+
+    fn key(
+        generation: u64,
+        endpoint: &str,
+        spatial: Option<&str>,
+        immersive: bool,
+        quality: WindowsQuality,
+        receiver: bool,
+    ) -> WindowsRouteKey {
+        WindowsRouteKey {
+            generation,
+            endpoint_id: endpoint.to_owned(),
+            spatial: spatial.map(str::to_owned),
+            immersive,
+            quality,
+            receiver,
+        }
+    }
+
+    #[test]
+    fn windows_quality_migrates_old_atmos_and_defaults_old_zero_to_auto() {
+        assert_eq!(windows_quality_key(None, None), "auto");
+        assert_eq!(windows_quality_key(None, Some("0")), "auto");
+        assert_eq!(windows_quality_key(None, Some("1")), "atmos");
+        assert_eq!(windows_quality_key(Some("auto"), Some("1")), "auto");
+        assert_eq!(windows_quality_key(Some("atmos"), Some("0")), "atmos");
+        assert_eq!(windows_quality_key(Some("stereo"), Some("0")), "stereo");
+        assert_eq!(windows_quality_key(Some("stereo"), Some("1")), "stereo");
+        assert_eq!(windows_quality_key(None, Some("stereo")), "stereo");
+        assert_eq!(windows_quality_key(Some("unexpected"), Some("1")), "atmos");
+    }
+
+    #[test]
+    fn windows_quality_keys_map_to_the_backend_choices() {
+        for (key, quality) in [
+            ("auto", WindowsQuality::Auto),
+            ("atmos", WindowsQuality::Atmos),
+            ("stereo", WindowsQuality::Stereo),
+        ] {
+            assert_eq!(windows_quality_from_key(key), quality);
+            assert_eq!(windows_quality_key_of(quality), key);
+        }
+        assert_eq!(windows_quality_from_key("unexpected"), WindowsQuality::Auto);
+    }
+
+    #[test]
+    fn receiver_endpoints_parse_trims_and_ignores_blank_lines() {
+        assert_eq!(parse_receiver_endpoints("\n display-a \n\n display-b\n"), ["display-a", "display-b"]);
+    }
+
+    #[test]
+    fn route_tracker_debounces_until_a_change_settles() {
+        let mut tracker = WindowsRouteTracker::default();
+        let base = key(7, "speakers", None, false, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(base.clone(), 1.0, 0.5), "baseline");
+        assert!(!tracker.observe(base.clone(), 2.0, 0.5), "steady");
+
+        let changed = key(7, "receiver", None, false, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(changed.clone(), 2.1, 0.5));
+        assert!(!tracker.observe(changed.clone(), 2.4, 0.5), "still settling");
+        let other = key(7, "display", None, false, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(other.clone(), 2.45, 0.5), "transient resets the timer");
+        assert!(!tracker.observe(other.clone(), 2.9, 0.5));
+        assert!(tracker.observe(other.clone(), 2.96, 0.5), "settled once");
+        assert!(!tracker.observe(other, 3.5, 0.5), "never twice for the same state");
+    }
+
+    #[test]
+    fn route_tracker_catches_late_readiness_and_spatial_or_immersive_changes() {
+        let mut tracker = WindowsRouteTracker::default();
+        let starting = key(1, "", None, false, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(starting, 0.0, 0.5), "baseline before the endpoint is ready");
+
+        let ready = key(1, "display-a", Some("Dolby Atmos for Home Theater"), true, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(ready.clone(), 1.0, 0.5));
+        assert!(tracker.observe(ready.clone(), 1.5, 0.5), "late endpoint readiness notifies");
+        assert!(!tracker.observe(ready, 2.0, 0.5), "no repeat");
+
+        let spatial = key(1, "display-a", Some("Windows Sonic for Headphones"), true, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(spatial.clone(), 2.1, 0.5));
+        assert!(tracker.observe(spatial.clone(), 2.6, 0.5), "spatial format change notifies");
+        assert!(!tracker.observe(spatial, 3.0, 0.5), "no repeat");
+
+        let not_immersive = key(1, "display-a", Some("Windows Sonic for Headphones"), false, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(not_immersive.clone(), 3.1, 0.5));
+        assert!(tracker.observe(not_immersive, 3.6, 0.5), "immersive eligibility change notifies");
+    }
+
+    #[test]
+    fn route_tracker_notifies_on_quality_change_and_receiver_or_endpoint_eligibility() {
+        let mut tracker = WindowsRouteTracker::default();
+        let base = key(3, "display-a", None, true, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(base, 0.0, 0.5));
+
+        let atmos = key(3, "display-a", None, true, WindowsQuality::Atmos, false);
+        assert!(!tracker.observe(atmos.clone(), 0.1, 0.5));
+        assert!(tracker.observe(atmos.clone(), 0.6, 0.5), "quality change notifies");
+        assert!(!tracker.observe(atmos.clone(), 1.0, 0.5), "no repeat");
+
+        let stereo = key(3, "display-a", None, true, WindowsQuality::Stereo, true);
+        assert!(!tracker.observe(stereo.clone(), 1.1, 0.5));
+        assert!(tracker.observe(stereo.clone(), 1.6, 0.5), "receiver eligibility notifies");
+        assert!(!tracker.observe(stereo, 2.0, 0.5), "no repeat");
+
+        let endpoint = key(3, "display-b", None, true, WindowsQuality::Stereo, false);
+        assert!(!tracker.observe(endpoint.clone(), 2.1, 0.5));
+        assert!(tracker.observe(endpoint, 2.6, 0.5), "endpoint change notifies");
+    }
+
+    #[test]
+    fn route_tracker_starts_a_new_play_without_notifying_and_clears_pending_on_pause() {
+        let mut tracker = WindowsRouteTracker::default();
+        let first = key(1, "speakers", None, false, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(first, 0.0, 0.5));
+        let changed = key(1, "receiver", None, false, WindowsQuality::Auto, false);
+        assert!(!tracker.observe(changed, 0.1, 0.5));
+        tracker.clear_pending();
+        assert_eq!(tracker.pending_deadline(0.5), None);
+
+        let second = key(2, "receiver", None, false, WindowsQuality::Atmos, false);
+        assert!(!tracker.observe(second.clone(), 0.2, 0.5), "new play baseline");
+        assert!(!tracker.observe(second, 1.0, 0.5), "baseline is stable");
     }
 }
 

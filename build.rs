@@ -23,6 +23,12 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreMedia");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // Windows N without the Media Feature Pack must still start and play PCM.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-lib=delayimp");
+            println!("cargo:rustc-link-arg=/DELAYLOAD:mf.dll");
+            println!("cargo:rustc-link-arg=/DELAYLOAD:mfplat.dll");
+        }
         winresource::WindowsResource::new()
             .set_icon("assets/icon/icon.ico")
             .set_manifest(MANIFEST)

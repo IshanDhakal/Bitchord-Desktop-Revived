@@ -31,6 +31,9 @@ mod discord_link;
 mod dash;
 #[cfg(target_os = "macos")]
 mod native_atmos;
+#[cfg(windows)]
+#[path = "native_windows/mod.rs"]
+mod native_atmos;
 mod downloads;
 mod hires;
 mod images;

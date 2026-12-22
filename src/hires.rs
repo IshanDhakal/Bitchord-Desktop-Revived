@@ -245,6 +245,31 @@ impl Lookup {
     }
 }
 
+/// Extra source-selection preference for a lookup. The default keeps the
+/// cross-platform behavior; Windows uses `lossless_first` when the route does
+/// not call for Atmos, so an unsolicited Atmos answer is held as a fallback
+/// behind lossless copies instead of ending the race immediately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FindPolicy {
+    pub lossless_first: bool,
+    /// Stereo on Windows: verified Atmos copies are skipped, even unsolicited ones.
+    pub skip_atmos: bool,
+}
+
+impl FindPolicy {
+    fn rank(self, info: &Info) -> u8 {
+        if !self.lossless_first {
+            return info.rung();
+        }
+        match info.rung() {
+            3 => 2, // Atmos downmix: above plain lossy, below lossless
+            2 => 4, // hi-res lossless
+            1 => 3, // CD lossless
+            _ => 0,
+        }
+    }
+}
+
 /// The same addon request can return a fresh media URL without running another race.
 #[derive(Clone)]
 pub struct Selection {
@@ -434,7 +459,7 @@ impl Client {
 
     /// The rows that could be `track`, best first. `atmos` also asks the addon for its
     /// Dolby Atmos renditions, so the caller can prefer one across every source.
-    async fn picks(&self, http: &reqwest::Client, track: &crate::model::Track, atmos: bool, lookup: Lookup) -> anyhow::Result<Vec<Candidate>> {
+    async fn picks(&self, http: &reqwest::Client, track: &crate::model::Track, atmos: bool, lookup: Lookup, policy: FindPolicy) -> anyhow::Result<Vec<Candidate>> {
         let manifest = self.manifest(http).await?;
         if manifest.auth {
             anyhow::bail!("{}", AUTH_DESKTOP_MSG);
@@ -487,7 +512,12 @@ impl Client {
                 // Every query's rows are kept: a strong metadata match can still
                 // answer `/stream` with a 404, and the fallback query's rows are
                 // the only recovery `open_first` has for that miss.
-                for candidate in rank(candidates, &title, &artist, track.duration, prefer_atmos) {
+                let candidates = if policy.skip_atmos {
+                    candidates.into_iter().filter(|c| !c.atmos).collect()
+                } else {
+                    candidates
+                };
+                for candidate in rank_policy(candidates, &title, &artist, track.duration, prefer_atmos, policy.lossless_first) {
                     if recheck && (!candidate.atmos || is_external(&candidate)) {
                         continue;
                     }
@@ -882,8 +912,13 @@ fn base_url_with(base: &str, segments: &[&str]) -> anyhow::Result<url::Url> {
 /// answers until the deadline. `None` means no source returned a playable copy.
 ///
 /// This speaks only the addon protocol (see `probe_link`).
+#[cfg(test)]
 pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
-    find_notified(http, sources, track, atmos, deadline, lookup, None).await
+    find_with_policy(http, sources, track, atmos, deadline, lookup, FindPolicy::default()).await
+}
+
+pub(crate) async fn find_with_policy(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, policy: FindPolicy) -> Option<Stream> {
+    find_notified_with_policy(http, sources, track, atmos, deadline, lookup, policy, None).await
 }
 
 pub(crate) enum FindEvent {
@@ -896,10 +931,15 @@ type Verified = Arc<dyn Fn(&Info) + Send + Sync>;
 /// `find`, telling `on_verified` about each verified answer as it arrives, so an
 /// upgrade can show progress while the other sources are still racing. The callback
 /// sees the stream's own Info, never a speculative search row.
+#[cfg(test)]
 async fn find_notified(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, on_verified: Option<Verified>) -> Option<Stream> {
+    find_notified_with_policy(http, sources, track, atmos, deadline, lookup, FindPolicy::default(), on_verified).await
+}
+
+async fn find_notified_with_policy(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, policy: FindPolicy, on_verified: Option<Verified>) -> Option<Stream> {
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
     let max_deadline = lookup_deadline(deadline, lookup);
-    let (_tasks, mut found) = lookup_tasks(http, sources, track, atmos, deadline, lookup);
+    let (_tasks, mut found) = lookup_tasks_with_policy(http, sources, track, atmos, deadline, lookup, policy);
     let mut best: Option<Stream> = None;
     let mut held_at: Option<tokio::time::Instant> = None;
     let mut active_deadline = deadline;
@@ -917,24 +957,39 @@ async fn find_notified(http: &reqwest::Client, sources: &[Arc<Client>], track: &
             }
             FindEvent::Ready(s) => *s,
         };
+        if policy.skip_atmos && s.info.atmos {
+            log::debug!("hi-res: skipping an Atmos copy for the Stereo preference");
+            continue;
+        }
         if let Some(notify) = &on_verified {
             notify(&s.info);
         }
-        if s.info.atmos || (!upgrade && !atmos && !plain_dolby(&s)) {
+        let atmos_done = s.info.atmos && !policy.lossless_first;
+        let plain_done = !upgrade && !atmos && !plain_dolby(&s) && !(policy.lossless_first && s.info.atmos);
+        if atmos_done || plain_done {
+            if policy.lossless_first && let Some(previous) = best.take() {
+                let mut next = s;
+                if previous.info.atmos {
+                    next.fallback = Some(Box::new(previous));
+                }
+                log::info!("hi-res: \"{}\" plays {} ({})", track.title, next.info.badge(), next.info.host);
+                return Some(next);
+            }
             log::info!("hi-res: \"{}\" plays {} ({})", track.title, s.info.badge(), s.info.host);
             return Some(s);
         }
         if upgrade {
-            if best.as_ref().is_none_or(|b| s.info.rung() > b.info.rung()) {
+            if best.as_ref().is_none_or(|b| policy.rank(&s.info) > policy.rank(&b.info)) {
                 best = Some(s);
             }
         } else {
             // No Atmos answer yet: keep the finest lossless copy in case none turns
             // up, and hand the copy it replaces to playback as a decoding fallback.
             // A plain Dolby bed is a fallback, not the answer, so any lossless copy
-            // outranks it.
+            // outranks it. With lossless_first, an unsolicited Atmos copy is held
+            // the same way until the grace window or deadline settles the race.
             held_at.get_or_insert_with(tokio::time::Instant::now);
-            if best.as_ref().is_none_or(|b| s.info.rung() > b.info.rung()) {
+            if best.as_ref().is_none_or(|b| policy.rank(&s.info) > policy.rank(&b.info)) {
                 let mut next = s;
                 if let Some(previous) = best.take() {
                     next.fallback = Some(Box::new(previous));
@@ -959,18 +1014,18 @@ fn lookup_deadline(deadline: tokio::time::Instant, lookup: Lookup) -> tokio::tim
 
 /// Keep lookup tasks alive while the caller consumes playable answers. Dropping
 /// the task set cancels pending requests when playback moves to another track.
-pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<FindEvent>) {
+pub(crate) fn lookup_tasks_with_policy(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, policy: FindPolicy) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<FindEvent>) {
     let mut tasks = tokio::task::JoinSet::new();
     let (send, found) = tokio::sync::mpsc::unbounded_channel();
     for client in sources.iter().cloned() {
         let (http, track, send) = (http.clone(), track.clone(), send.clone());
         tasks.spawn(async move {
-            match client.picks(&http, &track, atmos, lookup).await {
+            match client.picks(&http, &track, atmos, lookup, policy).await {
                 Ok(picks) => {
                     if atmos {
                         log::info!("Atmos match {}: {} matching immersive candidates", client.host(), picks.iter().filter(|p| p.atmos).count());
                     }
-                    open_first(&http, &client, &picks, atmos, lookup, deadline, &send).await
+                    open_first_with_policy(&http, &client, &picks, atmos, lookup, deadline, &send, policy).await
                 },
                 Err(e) => log::info!("hi-res {}: \"{}\": {e:#}", client.host(), track.title),
             }
@@ -987,7 +1042,12 @@ pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], trac
 /// beside each other for a race two of them are about to lose — an origin that
 /// proxies its own audio (rather than handing out a CDN link) exhausts under exactly
 /// that burst, and 503s for everyone until its pool recovers.
+#[cfg(test)]
 async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[Candidate], atmos: bool, lookup: Lookup, deadline: tokio::time::Instant, found: &tokio::sync::mpsc::UnboundedSender<FindEvent>) {
+    open_first_with_policy(http, client, candidates, atmos, lookup, deadline, found, FindPolicy::default()).await
+}
+
+async fn open_first_with_policy(http: &reqwest::Client, client: &Arc<Client>, candidates: &[Candidate], atmos: bool, lookup: Lookup, deadline: tokio::time::Instant, found: &tokio::sync::mpsc::UnboundedSender<FindEvent>, policy: FindPolicy) {
     let max_deadline = lookup_deadline(deadline, lookup);
     let rounds: &[bool] = if atmos { &[true, false] } else { &[false] };
     // Only one discovered pick may start a new addon-side session.
@@ -1062,6 +1122,10 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
             let attempt = client.open(http, candidate, immersive, lookup);
             match tokio::time::timeout(budget, attempt).await {
                 Ok(Ok(Some(s))) if usable(&s, lookup) => {
+                    if policy.skip_atmos && s.info.atmos {
+                        log::debug!("hi-res {}: skipping an Atmos copy for the Stereo preference", client.host());
+                        break;
+                    }
                     if immersive && !s.info.atmos {
                         log::info!("Atmos {}: requested immersive audio but received {}", client.host(), s.info.badge());
                     }
@@ -1070,8 +1134,12 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
                     // A plain Dolby bed is a fallback, not the answer: at startup
                     // keep scanning the remaining rows for a lossless copy, and
                     // hold this one upstream for when none turns up.
-                    let rung = s.info.rung();
-                    let done = if atmos { s.info.atmos } else { !upgrade && !plain_dolby(&s) };
+                    let rung = policy.rank(&s.info);
+                    let done = if atmos {
+                        s.info.atmos && !policy.lossless_first
+                    } else {
+                        !upgrade && !plain_dolby(&s) && !(policy.lossless_first && s.info.atmos)
+                    };
                     // A send only queues the stream; decoding can still fail in
                     // `install_upgrade`, so every upgrade candidate stays available
                     // and the consumer keeps the finest one it can install.
@@ -1529,12 +1597,25 @@ fn candidate_quality_rank(candidate: &Candidate) -> i32 {
     }
 }
 
-fn rank(mut candidates: Vec<Candidate>, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool) -> Vec<Candidate> {
+fn candidate_quality_rank_policy(candidate: &Candidate, lossless_first: bool) -> i32 {
+    if lossless_first && candidate.atmos {
+        // An unsolicited Atmos row is only a fallback when lossless is preferred.
+        return -1;
+    }
+    candidate_quality_rank(candidate)
+}
+
+#[cfg(test)]
+fn rank(candidates: Vec<Candidate>, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool) -> Vec<Candidate> {
+    rank_policy(candidates, title, artist, duration, prefer_atmos, false)
+}
+
+fn rank_policy(mut candidates: Vec<Candidate>, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool, lossless_first: bool) -> Vec<Candidate> {
     let mut scored: Vec<(Candidate, i32, i32)> = candidates
         .drain(..)
         .filter_map(|c| {
             let s = score(&c, title, artist, duration, prefer_atmos)?;
-            let q = candidate_quality_rank(&c);
+            let q = candidate_quality_rank_policy(&c, lossless_first);
             Some((c, s, q))
         })
         .collect();
@@ -3887,6 +3968,120 @@ mod tests {
             assert_eq!(verified_hits.load(Ordering::SeqCst), 0);
             server.abort();
         }
+    }
+
+    #[test]
+    fn windows_lossless_first_ranks_unsolicited_atmos_as_a_fallback() {
+        let flac = Info { codec: "FLAC".into(), sample_rate: Some(44_100), bit_depth: Some(16), ..test_info("FLAC", None) };
+        let hires = Info { sample_rate: Some(96_000), bit_depth: Some(24), ..flac.clone() };
+        let atmos = Info { codec: "E-AC-3".into(), bitrate_kbps: Some(768), atmos: true, ..test_info("E-AC-3", None) };
+        let lossy = test_info("AAC", Some(128));
+        let windows = FindPolicy { lossless_first: true, ..Default::default() };
+        assert_eq!(windows.rank(&lossy), 0);
+        assert_eq!(windows.rank(&atmos), 2, "Atmos stays a fallback above plain lossy audio");
+        assert_eq!(windows.rank(&flac), 3);
+        assert_eq!(windows.rank(&hires), 4);
+        let ordinary = FindPolicy::default();
+        assert_eq!(ordinary.rank(&flac), 1);
+        assert_eq!(ordinary.rank(&hires), 2);
+        assert_eq!(ordinary.rank(&atmos), 3, "non-Windows ordering is unchanged");
+
+        let row = |id: &str, atmos: bool, quality: &str| Candidate {
+            id: id.into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            duration: Some(200),
+            quality: quality.into(),
+            format: "flac".into(),
+            atmos,
+            lossy: false,
+            stream_url: None,
+        };
+        let ranked = rank_policy(
+            vec![row("atmos", true, ""), row("flac", false, "LOSSLESS"), row("hires", false, "HI_RES_LOSSLESS")],
+            "Song",
+            "Artist",
+            Some(200),
+            false,
+            true,
+        );
+        assert_eq!(ranked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["hires", "flac", "atmos"]);
+        let ranked = rank_policy(vec![row("flac", false, "LOSSLESS"), row("atmos", true, "")], "Song", "Artist", Some(200), true, false);
+        assert_eq!(ranked[0].id, "atmos");
+    }
+
+    #[tokio::test]
+    async fn windows_stereo_skips_atmos_candidates_in_search() {
+        let (base, server) = serve(|path, _| async move {
+            let body = match path.as_str() {
+                "/manifest.json" => r#"{"id":"test"}"#,
+                "/search" => r#"{"tracks":[
+                    {"id":"atmos","title":"Test Song","artist":"Test Artist","audioMode":"DOLBY_ATMOS"},
+                    {"id":"flac","title":"Test Song","artist":"Test Artist","quality":"LOSSLESS","format":"flac"}
+                ]}"#,
+                _ => panic!("unexpected addon request: {path}"),
+            };
+            (200, body.to_owned())
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rows = client.picks(&http, &track, false, Lookup::Playback, FindPolicy { skip_atmos: true, ..Default::default() }).await.unwrap();
+        assert!(rows.iter().all(|row| !row.atmos));
+        assert!(rows.iter().any(|row| row.id == "flac"));
+        // The ordinary lookup still keeps the unsolicited Atmos row as a candidate.
+        let rows = client.picks(&http, &track, false, Lookup::Playback, FindPolicy::default()).await.unwrap();
+        assert!(rows.iter().any(|row| row.atmos));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_without_ddplus_or_eac3_decoder_mfts_skips_atmos_and_streams_lossless_flac() {
+        let policy = crate::backend::WindowsPolicy::new(crate::backend::WindowsQuality::Auto, false, false);
+        let (requests, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (base, server) = serve_target(move |target| {
+            requests.send(target.clone()).unwrap();
+            let body = match target.split('?').next().unwrap_or("") {
+                "/manifest.json" => r#"{"id":"test","name":"Test Addon","resources":["search"]}"#,
+                "/search" => r#"{"tracks":[
+                    {"id":"atmos","title":"Test Song","artist":"Test Artist","audioMode":"Dolby Atmos"},
+                    {"id":"flac","title":"Test Song","artist":"Test Artist","quality":"Lossless","format":"flac"}
+                ]}"#,
+                "/stream/flac" => r#"{"url":"https://example.invalid/test.flac","format":"flac","size":8192}"#,
+                _ => panic!("unexpected addon request: {target}"),
+            };
+            std::future::ready((200, body.to_owned()))
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let stream = tokio::time::timeout(Duration::from_secs(2), find_with_policy(
+            &http,
+            &[client],
+            &track,
+            policy.prefer_atmos(),
+            deadline,
+            Lookup::Playback,
+            policy.find_policy(policy.prefer_atmos()),
+        )).await.expect("zero-decoder lookup timed out").expect("the lossless FLAC row should play");
+        assert_eq!(stream.info.codec, "FLAC");
+        assert!(stream.info.lossless() && !stream.info.atmos);
+        assert_eq!(stream.url, "https://example.invalid/test.flac");
+        let mut log = Vec::new();
+        while let Ok(target) = seen.try_recv() { log.push(target); }
+        assert!(log.iter().any(|t| t.split('?').next() == Some("/stream/flac")), "{log:?}");
+        assert!(!log.iter().any(|t| t.starts_with("/stream/atmos")), "{log:?}");
+        assert!(!log.iter().any(|t| t.contains("atmos=")), "{log:?}");
+        server.abort();
     }
 
     #[test]

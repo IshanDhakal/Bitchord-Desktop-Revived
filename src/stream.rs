@@ -94,6 +94,25 @@ pub enum UpgradeMode {
     Lossless,
     /// A saved preference missed on a later play. Only replace lossy audio.
     DolbyFallback,
+    /// Windows route-aware selection. With Atmos preferred the ladder is the
+    /// ordinary one; without it, lossless outranks an Atmos downmix, which
+    /// stays a fallback above lossy copies only when `allow_atmos_fallback`
+    /// is set (Auto without an immersive route, not Stereo). `automatic`
+    /// distinguishes route-following Auto from a forced Atmos/Stereo choice.
+    Windows { prefer_atmos: bool, allow_atmos_fallback: bool, automatic: bool },
+}
+
+impl UpgradeMode {
+    /// Whether a Windows upgrade prepared for `prefer_atmos` still matches the
+    /// endpoint's settled immersion. Only route-following Auto goes stale when
+    /// the route changes; forced Atmos/Stereo and other platforms stay valid.
+    #[cfg(any(windows, test))]
+    pub(crate) fn windows_route_matches(self, immersive: bool) -> bool {
+        match self {
+            Self::Windows { prefer_atmos, automatic: true, .. } => immersive == prefer_atmos,
+            _ => true,
+        }
+    }
 }
 
 /// The container and codec a stream carries.
@@ -184,7 +203,7 @@ impl Drop for Shared {
 }
 
 pub struct Shared {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub native: Option<Arc<crate::native_atmos::Source>>,
     inner: Mutex<Inner>,
     ready: Condvar,
@@ -223,6 +242,22 @@ pub(crate) fn upgrade_tier(info: Option<&crate::hires::Info>) -> u8 {
         1
     } else {
         0
+    }
+}
+
+/// The Windows route-aware ladder. When Atmos is not preferred, its stereo
+/// downmix is a fallback above lossy copies but below every lossless copy;
+/// CD lossless and hi-res keep their usual order above it.
+pub(crate) fn windows_rank(info: Option<&crate::hires::Info>, prefer_atmos: bool) -> u8 {
+    let tier = upgrade_tier(info);
+    if prefer_atmos {
+        return tier;
+    }
+    match (info, tier) {
+        (Some(info), 4) if info.atmos => 2,
+        (_, 2) => 3,
+        (_, 3) => 4,
+        _ => tier,
     }
 }
 
@@ -283,7 +318,7 @@ impl Shared {
             duration_ms,
             loudness_db,
             tempo: Arc::new(std::sync::OnceLock::new()),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             format,
             info,
@@ -303,7 +338,7 @@ impl Shared {
 
     pub fn from_rendition(audio: crate::dash::Audio, loudness: Option<f32>, format: Format, info: Option<crate::hires::Info>) -> Arc<Self> {
         let shared = Self::from_bytes_with_format(audio.pcm, audio.duration_ms, loudness, format, info);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let shared = {
             let mut shared = shared;
             Arc::get_mut(&mut shared).unwrap().native = audio.native;
@@ -390,6 +425,13 @@ impl Shared {
             UpgradeMode::Better => new_tier > current,
             UpgradeMode::Lossless => new.lossless() && !new.atmos && (current == 4 || new_tier > current),
             UpgradeMode::DolbyFallback => new.atmos && current <= 1,
+            UpgradeMode::Windows { prefer_atmos, allow_atmos_fallback, .. } => {
+                if !prefer_atmos && !allow_atmos_fallback && new.atmos {
+                    false
+                } else {
+                    windows_rank(Some(new), prefer_atmos) > windows_rank(self.info.as_ref(), prefer_atmos)
+                }
+            }
         }
     }
 
@@ -1362,6 +1404,11 @@ fn mp4_moov(mut head: &[u8]) -> Option<&[u8]> {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) mod dolby_mp4;
+#[cfg(windows)]
+pub(crate) use dolby_mp4::single_dolby_track;
+
 /// The selected sound track's sample-entry fourcc ("alac", "mp4a", ...): the file's own
 /// boxes, so eligibility never has to infer the codec from addon metadata.
 fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
@@ -1398,6 +1445,10 @@ fn parse_mp4_elst(head: &[u8]) -> Option<Mp4Elst> {
 /// rodio's decoders don't report theirs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stats {
+    #[cfg(windows)]
+    pub native_id: Option<u64>,
+    #[cfg(windows)]
+    pub encoded_channels: Option<u16>,
     pub codec: String,
     pub bit_depth: Option<u32>,
     pub sample_rate: u32,
@@ -1469,6 +1520,12 @@ impl Stats {
         let rate = rodio::Source::sample_rate(decoder).get();
         let channels = rodio::Source::channels(decoder).get();
         let mut s = Self::from_parts(&shared.format, shared.info.as_ref(), shared.total, shared.duration_ms, rate, channels);
+        #[cfg(windows)]
+        if let Some(source) = &shared.native {
+            s.native_id = Some(source.id);
+            // The decoder sees the stereo transport even on a multichannel rendition.
+            s.encoded_channels = shared.info.as_ref().and_then(|i| i.channels).map(u16::from);
+        }
         if s.bit_depth.is_none() {
             let spec = decoder.source_spec(shared);
             if spec.lossless {
@@ -1495,7 +1552,13 @@ impl Stats {
         let measured = (duration_ms > 0 && measured_size != crate::hires::UNKNOWN_SIZE)
             .then(|| (measured_size * 8 / duration_ms) as u32);
         let bitrate_kbps = info.and_then(|i| i.bitrate_kbps).or(measured);
-        Self { codec, bit_depth, sample_rate, channels, bitrate_kbps: bitrate_kbps.filter(|k| *k > 0) }
+        Self {
+            #[cfg(windows)]
+            native_id: None,
+            #[cfg(windows)]
+            encoded_channels: None,
+            codec, bit_depth, sample_rate, channels, bitrate_kbps: bitrate_kbps.filter(|k| *k > 0),
+        }
     }
 }
 
@@ -1704,6 +1767,14 @@ pub struct PcmF32Source {
     at: usize,
 }
 
+// Floating seconds can put an exact burst boundary one frame early.
+// Clamp before converting to a file offset; StreamReader seeks with i64.
+fn pcm_seek_byte(pos: Duration, rate: u32, channels: u16, sample_bytes: u64, total: u64) -> u64 {
+    let frame = pos.as_nanos() * u128::from(rate) / 1_000_000_000;
+    let stride = u64::from(channels) * sample_bytes;
+    frame.saturating_mul(u128::from(stride)).min(u128::from(total)) as u64
+}
+
 impl PcmF32Source {
     fn new(shared: Arc<Shared>, rate: u32, channels: u16) -> Self {
         let duration_ms = shared.duration_ms;
@@ -1738,8 +1809,7 @@ impl rodio::Source for PcmF32Source {
     fn sample_rate(&self) -> rodio::SampleRate { std::num::NonZeroU32::new(self.rate).unwrap_or(std::num::NonZeroU32::MIN) }
     fn total_duration(&self) -> Option<Duration> { self.duration }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        let frame = (pos.as_secs_f64() * self.rate as f64) as u64;
-        let byte = frame * self.channels as u64 * 4;
+        let byte = pcm_seek_byte(pos, self.rate, self.channels, 4, self.reader.shared.total);
         self.reader.seek(SeekFrom::Start(byte)).map_err(|e| rodio::source::SeekError::Other(std::sync::Arc::new(e)))?;
         self.at = 0;
         self.len = 0;
@@ -1798,8 +1868,7 @@ impl rodio::Source for PcmSource {
     fn sample_rate(&self) -> rodio::SampleRate { std::num::NonZeroU32::new(self.rate).unwrap_or(std::num::NonZeroU32::MIN) }
     fn total_duration(&self) -> Option<Duration> { self.duration }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        let frame = (pos.as_secs_f64() * self.rate as f64) as u64;
-        let byte = frame * self.channels as u64 * 2;
+        let byte = pcm_seek_byte(pos, self.rate, self.channels, 2, self.reader.shared.total);
         self.reader.seek(SeekFrom::Start(byte)).map_err(|e| rodio::source::SeekError::Other(std::sync::Arc::new(e)))?;
         self.at = 0;
         self.len = 0;
@@ -1822,6 +1891,33 @@ mod tests {
         );
         let actual: Vec<_> = super::PcmF32Source::new(shared, 96_000, 2).collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn pcm_seeks_land_on_exact_frame_boundaries() {
+        let markers = [(0, 0), (32, 1_536), (288, 13_824), (320, 15_360), (576, 27_648), (4_992, 239_616)];
+        let mut ints = vec![0; 239_617 * 4];
+        let mut floats = vec![0; 239_617 * 8];
+        for (i, (_, frame)) in markers.iter().enumerate() {
+            let sample = i as i16 + 1;
+            ints[frame*4..frame*4+2].copy_from_slice(&sample.to_le_bytes());
+            floats[frame*8..frame*8+4].copy_from_slice(&(sample as f32).to_le_bytes());
+        }
+        for (bytes, format, scale) in [
+            (ints, super::Format::Pcm { rate: 48_000, channels: 2 }, 32768.0),
+            (floats, super::Format::PcmF32 { rate: 48_000, channels: 2 }, 1.0),
+        ] {
+            let data = super::Shared::from_bytes_with_format(bytes, 0, None, format, None);
+            let mut decoder = super::decoder(data, true).unwrap();
+            for (i, (ms, _)) in markers.iter().enumerate() {
+                decoder.try_seek(Duration::from_millis(*ms)).unwrap();
+                assert_eq!(decoder.next(), Some((i + 1) as f32 / scale), "seek to {ms} ms");
+            }
+            decoder.try_seek(Duration::MAX).unwrap();
+            assert_eq!(decoder.next(), None);
+        }
+        assert_eq!(super::pcm_seek_byte(Duration::from_nanos(31_250), 48_000, 2, 2, 100), 4);
+        assert_eq!(super::pcm_seek_byte(Duration::from_nanos(41_667), 48_000, 2, 2, 100), 8);
     }
 
     #[test]

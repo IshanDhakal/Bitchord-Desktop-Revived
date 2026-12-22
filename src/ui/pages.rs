@@ -3103,6 +3103,47 @@ pub(super) fn format_rate_khz(hz: u32) -> String {
     }
 }
 
+#[cfg(windows)]
+fn open_windows_sound_settings() {
+    unsafe {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, w};
+        ShellExecuteW(None, w!("open"), &HSTRING::from("ms-settings:sound"), None, None, SW_SHOWNORMAL);
+    }
+}
+
+#[cfg(windows)]
+fn settings_windows_audio_extras(app: &mut App, ui: &mut Ui) {
+    let endpoint = app.audio.status.windows_endpoint();
+    if endpoint.display {
+        divider(ui);
+        let enabled = endpoint.ddplus;
+        let currently_on = app.windows_receiver_enabled(&endpoint.id);
+        let mut on = currently_on;
+        let can_toggle = enabled || currently_on;
+        let title = tr!("settings-windows-receiver-passthrough");
+        let mut desc = tr!("settings-windows-receiver-passthrough-desc").to_owned();
+        if !enabled {
+            desc.push(' ');
+            desc.push_str(tr!("settings-windows-receiver-no-ddplus"));
+        }
+        setting_row(ui, title, Some(&desc), |ui| {
+            ui.add_enabled_ui(can_toggle, |ui| {
+                if toggle(ui, &mut on, title).changed() {
+                    app.set_windows_receiver_endpoint(&endpoint.id, on);
+                }
+            });
+        });
+    }
+    divider(ui);
+    setting_row(ui, tr!("settings-windows-sound-settings"), Some(tr!("settings-windows-sound-settings-desc")), |ui| {
+        if pill(ui, tr!("settings-windows-open-sound-settings"), None, false).clicked() {
+            open_windows_sound_settings();
+        }
+    });
+}
+
 fn settings_audio_output(app: &mut App, ui: &mut Ui) {
     if !cfg!(windows) {
         return;
@@ -3224,6 +3265,8 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
             format!("{} (opens on playback)", live.device_name)
         };
         setting_row(ui, "Active output", Some(&status_text), |_ui| {});
+        #[cfg(windows)]
+        settings_windows_audio_extras(app, ui);
     });
 }
 
@@ -3233,7 +3276,10 @@ fn output_format_summary(live: &crate::audio::ActiveOutput, dsp_bypassed: bool) 
         parts.push(live.format_label.clone());
     }
     if live.channels > 0 {
-        parts.push(super::nowplaying::channels_text(live.channels));
+        parts.push(super::nowplaying::output_channels_text(live));
+    }
+    if let Some(channels) = live.program_channels {
+        parts.push(tr!("player-output-program-channels", channels = channels));
     }
     if live.bit_perfect {
         parts.push("Bit-perfect".to_owned());
@@ -3637,6 +3683,37 @@ fn live_sources(app: &App) -> String {
     }).map(|(_, s)| s.trim()).collect::<Vec<_>>().join("\n")
 }
 
+/// The three Windows source-quality choices, labelled for the existing settings row.
+#[cfg(windows)]
+fn windows_quality_label(quality: crate::backend::WindowsQuality) -> &'static str {
+    use crate::backend::WindowsQuality;
+    match quality {
+        WindowsQuality::Auto => tr!("settings-windows-quality-auto"),
+        WindowsQuality::Atmos => tr!("settings-windows-quality-atmos"),
+        WindowsQuality::Stereo => tr!("settings-windows-quality-stereo"),
+    }
+}
+
+#[cfg(windows)]
+fn windows_quality_setting(app: &mut App, ui: &mut Ui) {
+    use crate::backend::WindowsQuality;
+    setting_row(ui, tr!("settings-windows-quality"), Some(tr!("settings-windows-quality-desc")), |ui| {
+        let btn = dropdown_button(ui, windows_quality_label(app.windows_quality), 210.0, tr!("settings-windows-quality"));
+        glass::popup(egui::Popup::menu(&btn), |ui| {
+            ui.set_width(230.0);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            ui.add_space(4.0);
+            for quality in [WindowsQuality::Auto, WindowsQuality::Atmos, WindowsQuality::Stereo] {
+                if option_row(ui, windows_quality_label(quality), quality == app.windows_quality).clicked() {
+                    app.set_windows_quality(quality);
+                    ui.close();
+                }
+            }
+            ui.add_space(4.0);
+        });
+    });
+}
+
 /// Settings › Music sources: the providers ported from Mochy-Music. When one has the
 /// song, its copy plays instead of YouTube's, and its quality shows in the player.
 /// The page reads one way: how a song plays, then the sources in the order they're
@@ -3644,6 +3721,9 @@ fn live_sources(app: &App) -> String {
 /// servers themselves.
 fn settings_sources(app: &mut App, ui: &mut Ui) {
     settings_section(ui, "How songs play", None, Some("Every source on this page plays by these, whichever one a song comes from."), |ui| {
+        #[cfg(windows)]
+        windows_quality_setting(app, ui);
+        #[cfg(not(windows))]
         setting_row(ui, "Prefer Dolby Atmos", Some("Ask the addons for a Dolby Atmos copy when they offer one. Falls back to the best stereo copy when the stream's codec can't be decoded."), |ui| {
             if toggle(ui, &mut app.prefer_atmos, "Prefer Dolby Atmos").changed() {
                 app.backend.set_prefer_atmos(app.prefer_atmos);
@@ -5669,6 +5749,20 @@ fn banner_cover_uv(img_ratio: f32, box_ratio: f32) -> Rect {
         let vis_h = (img_ratio / box_ratio).clamp(0.0, 1.0);
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, vis_h))
     }
+}
+
+#[test]
+fn passthrough_summary_distinguishes_the_carrier_from_the_program() {
+    let live = crate::audio::ActiveOutput {
+        mode: crate::audio::OutputMode::WasapiExclusive, sample_rate: 192_000, channels: 2,
+        format_label: "IEC 61937 DD+".into(), program_channels: Some(6), bit_perfect: true, ..Default::default()
+    };
+    let summary = output_format_summary(&live, true);
+    assert!(!summary.contains("Stereo"), "{summary}");
+    assert!(summary.contains(&tr!("player-output-carrier-channels", channels = 2)), "{summary}");
+    assert!(summary.contains(&tr!("player-output-program-channels", channels = 6)), "{summary}");
+    let pcm = crate::audio::ActiveOutput { channels: 2, sample_rate: 48_000, ..Default::default() };
+    assert!(output_format_summary(&pcm, false).contains("Stereo"));
 }
 
 #[cfg(test)]

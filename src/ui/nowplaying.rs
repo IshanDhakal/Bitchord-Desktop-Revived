@@ -2771,10 +2771,14 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
                 let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
                 ui.painter().galley(at, g.clone(), ink);
                 x += g.size().x;
-                let dsp_bypassed = app.audio.status.bit_perfect();
                 // Stats carry their song's generation: one skipped past must not show for the next.
-                let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
-                super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
+                {
+                    let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+                    let app_ref: &App = &*app;
+                    super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
+                        output_only_menu(ui, app_ref, stats)
+                    });
+                }
             }
             if mixing {
                 if g.is_some() {
@@ -2888,16 +2892,48 @@ fn stream_stats_rows(
 }
 
 /// Output path details (plus decoded stream specs) when the current stream carries no hi-res track badge.
-fn output_only_menu(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_bypassed: bool, stats: Option<&crate::stream::Stats>) {
+fn output_only_menu(ui: &mut Ui, app: &App, stats: Option<&crate::stream::Stats>) {
+    let active = app.audio.active_output();
+    let dsp_bypassed = app.audio.status.bit_perfect();
+    #[cfg(windows)]
+    let status = &app.audio.status;
+    #[cfg(windows)]
+    let receiver_enabled = {
+        let endpoint = status.windows_endpoint();
+        app.windows_receiver_enabled(&endpoint.id)
+    };
+    // Windows shows the endpoint rows below too, so it takes the same modestly wider card.
+    #[cfg(windows)]
+    ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(220.0, 348.0));
+    #[cfg(not(windows))]
     ui.set_width(300.0);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     ui.add_space(4.0);
     if let Some(s) = stats {
         menu_caption(ui, "AUDIO STREAM");
-        stream_stats_rows(ui, &s.codec, s.bitrate_kbps, Some(s.sample_rate), s.bit_depth, Some(s.channels));
-        output_path_section(ui, active, dsp_bypassed, true);
+        let channels = Some(s.channels);
+        #[cfg(windows)]
+        let channels = s.encoded_channels.or(channels);
+        stream_stats_rows(ui, &s.codec, s.bitrate_kbps, Some(s.sample_rate), s.bit_depth, channels);
+        output_path_section(ui, &active, dsp_bypassed, true);
+        #[cfg(windows)]
+        {
+            match windows_stats(status, app.generation, s) {
+                Some(NativeStats::Windows(route)) => windows_route_rows(ui, route),
+                None if s.native_id.is_some() && status.started(app.generation) => {
+                    info_row(ui, tr!("player-output-route"), tr!("player-output-downmix"));
+                    if let Some(reason) = windows_dolby_fallback(status) {
+                        info_row(ui, tr!("player-output-dolby-fallback"), reason);
+                    }
+                }
+                _ => {}
+            }
+            windows_endpoint_rows(ui, status, receiver_enabled);
+        }
     } else {
-        output_path_section(ui, active, dsp_bypassed, false);
+        output_path_section(ui, &active, dsp_bypassed, false);
+        #[cfg(windows)]
+        windows_endpoint_rows(ui, status, receiver_enabled);
     }
     ui.add_space(6.0);
 }
@@ -2919,7 +2955,7 @@ fn output_path_section(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_byp
             fmt.push_str(&format!(" · {}", active.format_label));
         }
         if active.channels > 0 {
-            fmt.push_str(&format!(" · {}", channels_text(active.channels)));
+            fmt.push_str(&format!(" · {}", output_channels_text(active)));
         }
         info_row(ui, "Hardware format", &fmt);
         if active.buffer_ms > 0 {
@@ -2963,7 +2999,13 @@ fn song_format_rows(ui: &mut Ui, app: &App) {
 }
 
 fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
-    ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(220.0, 336.0));
+    // Windows' common endpoint names need a few more points at 125% DPI; the clamp still
+    // keeps it inside small windows.
+    #[cfg(windows)]
+    let max_width = 348.0;
+    #[cfg(not(windows))]
+    let max_width = 336.0;
+    ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(220.0, max_width));
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     let height = (ui.ctx().content_rect().height() - 32.0).max(60.0);
     ui.set_max_height(height);
@@ -2978,7 +3020,71 @@ fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
 fn upgrading_details_menu(ui: &mut Ui, app: &App) {
     match app.audio_info.as_ref().map(|(_, i)| i) {
         Some(info) => audio_info_menu(ui, info, app),
-        None => output_only_menu(ui, &app.audio.active_output(), app.audio.status.bit_perfect(), app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s)),
+        None => {
+            let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+            output_only_menu(ui, app, stats)
+        }
+    }
+}
+
+/// The Windows output path and the format it accepted, as shown beside that path.
+#[cfg(windows)]
+fn windows_route_labels(route: crate::native_atmos::Route) -> (&'static str, String) {
+    use crate::native_atmos::Route;
+    let output = match route {
+        Route::Objects => tr!("player-output-route-objects").to_owned(),
+        Route::Surround51 => tr!("player-output-route-51").to_owned(),
+        Route::Surround71 => tr!("player-output-route-71").to_owned(),
+        Route::Channels(n) => tr!("player-output-route-channels", channels = n),
+        Route::Passthrough => return (tr!("player-output-wasapi-exclusive"), tr!("player-output-route-passthrough").to_owned()),
+    };
+    (tr!("player-output-media-foundation"), output)
+}
+
+#[cfg(windows)]
+fn windows_stats(status: &crate::audio::AudioStatus, generation: u64, stats: &crate::stream::Stats) -> Option<NativeStats> {
+    stats.native_id?;
+    // Pausing releases the renderer. Only the source layout still applies.
+    if !status.started(generation) {
+        return Some(NativeStats::Layout(stats.encoded_channels));
+    }
+    status.windows_route(generation, stats.native_id).map(NativeStats::Windows)
+}
+
+#[cfg(windows)]
+fn windows_route_rows(ui: &mut Ui, route: crate::native_atmos::Route) {
+    let (path, output) = windows_route_labels(route);
+    info_row(ui, tr!("player-output-playback"), path);
+    info_row(ui, tr!("player-output-route"), &output);
+    if route == crate::native_atmos::Route::Passthrough {
+        info_row(ui, tr!("ui-volume"), tr!("player-output-receiver-volume"));
+    }
+}
+
+#[cfg(windows)]
+fn windows_endpoint_rows(ui: &mut Ui, status: &crate::audio::AudioStatus, receiver_enabled: bool) {
+    let endpoint = status.windows_endpoint();
+    let immersive = status.windows_immersive();
+    let effects_clear = status.windows_effects_clear();
+    let spatial = endpoint.spatial.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    info_row(ui, tr!("player-output-spatial-format"), spatial.unwrap_or(tr!("player-output-not-set")));
+    info_row(ui, tr!("player-output-immersive-route"), if immersive { tr!("player-output-available") } else { tr!("player-output-unavailable") });
+    info_row(ui, tr!("player-output-effects"), if effects_clear { tr!("player-output-clear") } else { tr!("player-output-active") });
+    if endpoint.display {
+        info_row(ui, tr!("player-output-display-audio"), tr!("player-output-detected"));
+        info_row(ui, tr!("player-output-ddplus-support"), if endpoint.ddplus { tr!("player-output-supported") } else { tr!("player-output-not-reported") });
+        info_row(ui, tr!("player-output-receiver-passthrough"), if receiver_enabled { tr!("player-output-on") } else { tr!("player-output-off") });
+    }
+}
+
+#[cfg(windows)]
+fn windows_dolby_fallback(status: &crate::audio::AudioStatus) -> Option<&'static str> {
+    if !status.windows_effects_clear() {
+        Some(tr!("player-output-fallback-effects"))
+    } else if !status.windows_immersive() {
+        Some(tr!("player-output-fallback-spatial"))
+    } else {
+        None
     }
 }
 
@@ -2986,7 +3092,19 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
     let audio = &app.audio;
     let dsp_bypassed = app.audio.status.bit_perfect();
     let active = &audio.active_output();
+    #[cfg(not(windows))]
     let native = info.atmos && audio.status.native_dolby.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(windows)]
+    let source = app.stream_stats.as_ref().filter(|(g, s)| *g == app.generation && s.native_id.is_some() && info.dolby()).map(|(_, s)| s);
+    #[cfg(windows)]
+    let report = source.and_then(|s| windows_stats(&audio.status, app.generation, s));
+    #[cfg(windows)]
+    let native = matches!(report, Some(NativeStats::Windows(_)));
+    #[cfg(windows)]
+    let receiver_enabled = {
+        let endpoint = audio.status.windows_endpoint();
+        app.windows_receiver_enabled(&endpoint.id)
+    };
     ui.add_space(4.0);
     menu_caption(ui, &tr!("player-audio-quality").to_uppercase());
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
@@ -3016,13 +3134,17 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
         menu_divider(ui);
     }
     info_row(ui, "Source", if info.source.is_empty() { &info.host } else { &info.source });
-    // Native AVPlayer plays the encoded layout; the fallback decoder, which every
-    // other path hears, downmixes it to stereo.
+    #[cfg(windows)]
+    menu_caption(ui, tr!("player-output-recording"));
+    // The fallback decoder downmixes to stereo even for a six-channel source.
+    #[cfg(not(windows))]
     let channels = if info.atmos && !native {
         Some(2)
     } else {
         info.channels.map(u16::from)
     };
+    #[cfg(windows)]
+    let channels = source.and_then(|s| s.encoded_channels).or_else(|| info.channels.map(u16::from)).or_else(|| source.map(|s| s.channels));
     stream_stats_rows(
         ui,
         &info.codec.to_ascii_uppercase(),
@@ -3037,14 +3159,38 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
     if info.duration_ms > 0 {
         info_row(ui, "Duration", &super::fmt_time((info.duration_ms / 1000) as u32));
     }
+    #[cfg(windows)]
+    if matches!(report, Some(NativeStats::Layout(_))) {
+        ui.add_space(6.0);
+        return;
+    }
     if native {
         menu_divider(ui);
         menu_caption(ui, tr!("player-output-path"));
-        info_row(ui, tr!("player-output-playback"), tr!("player-output-native"));
-        info_row(ui, tr!("player-output-spatial"), tr!("player-output-managed"));
+        #[cfg(windows)]
+        if let Some(NativeStats::Windows(route)) = report {
+            windows_route_rows(ui, route);
+            windows_endpoint_rows(ui, &audio.status, receiver_enabled);
+        }
+        #[cfg(not(windows))]
+        {
+            info_row(ui, tr!("player-output-playback"), tr!("player-output-native"));
+            info_row(ui, tr!("player-output-spatial"), tr!("player-output-managed"));
+        }
         info_row(ui, tr!("player-output-device"), &active.device_name);
     } else if active.remote || active.sample_rate > 0 || active.mode.is_exclusive() || active.fallback_reason.is_some() {
         output_path_section(ui, active, dsp_bypassed, true);
+        #[cfg(windows)]
+        {
+            if info.dolby() {
+                info_row(ui, tr!("player-output-route"), tr!("player-output-downmix"));
+                if let Some(reason) = windows_dolby_fallback(&audio.status) {
+                    info_row(ui, tr!("player-output-dolby-fallback"), reason);
+                }
+            }
+            windows_endpoint_rows(ui, &audio.status, receiver_enabled);
+        }
+        #[cfg(not(windows))]
         if info.dolby() {
             info_row(ui, tr!("player-output-playback"), tr!("player-output-downmix"));
         }
@@ -3055,6 +3201,11 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
 fn info_row(ui: &mut Ui, label: &str, value: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     let key = ui.painter().text(pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, label, theme::regular(13.0), theme::text_dim());
+    // Windows' spatial format and device names need the row's full value width; the
+    // other platforms keep the shorter cap. The 22 pt keeps the gap and right padding.
+    #[cfg(windows)]
+    let width = (r.right() - key.right() - 22.0).max(1.0);
+    #[cfg(not(windows))]
     let width = (r.right() - key.right() - 22.0).clamp(1.0, 190.0);
     let g = widgets::galley(ui, value, theme::semibold(13.0), theme::text(), width);
     widgets::galley_tipped(ui, pos2(r.right() - 12.0 - g.size().x, r.center().y - g.size().y / 2.0), g, theme::text(), value);
@@ -3087,7 +3238,15 @@ fn size_text(bytes: u64) -> String {
     if bytes >= 1024 * 1024 { format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0)) } else { format!("{:.0} KB", bytes as f64 / 1024.0) }
 }
 
-pub(super) fn channels_text(n: u16) -> String {
+pub(super) fn output_channels_text(active: &crate::audio::ActiveOutput) -> String {
+    if active.program_channels.is_some() {
+        tr!("player-output-carrier-channels", channels = active.channels)
+    } else {
+        channels_text(active.channels)
+    }
+}
+
+fn channels_text(n: u16) -> String {
     match n {
         1 => "Mono".to_owned(),
         2 => "Stereo".to_owned(),
@@ -3100,15 +3259,18 @@ pub(super) fn channels_text(n: u16) -> String {
 fn nerd_stats(app: &App, ui: &Ui, art: Rect, round: bool) {
     let Some((_, stats)) = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).filter(|_| app.show_nerd_stats) else { return };
     // AVPlayer owns the encoded Atmos stream, not the stereo decoder the stats came from.
-    let native_channels = app.audio.status.native_dolby.load(std::sync::atomic::Ordering::Acquire).then(|| {
+    #[cfg(not(windows))]
+    let native = app.audio.status.native_dolby.load(std::sync::atomic::Ordering::Acquire).then(|| {
         app.audio_info
             .as_ref()
             .filter(|(g, _)| *g == app.generation)
             .and_then(|(_, info)| info.atmos.then_some(info.channels).flatten())
             .map(u16::from)
-    });
+    }).map(NativeStats::Layout);
+    #[cfg(windows)]
+    let native = windows_stats(&app.audio.status, app.generation, stats);
     let ink = theme::with_alpha(Color32::WHITE, 0.65);
-    let g = widgets::galley(ui, &stats_line(stats, &app.audio.active_output(), native_channels), theme::semibold(11.0), ink, art.width() - 20.0);
+    let g = widgets::galley(ui, &stats_line(stats, &app.audio.active_output(), native), theme::semibold(11.0), ink, art.width() - 20.0);
     // A disc narrows toward its foot: the line rises until it fits across.
     let foot = if round {
         let r = art.width() / 2.0;
@@ -3123,10 +3285,14 @@ fn nerd_stats(app: &App, ui: &Ui, art: Rect, round: bool) {
     ui.painter().galley(at, g, ink);
 }
 
-/// The stats as one line: `Opus · 48 kHz · 133 kbps · Stereo`. `native_channels`
-/// overrides the decoder's channels when the native Atmos path plays the encoded
-/// stream (`Some(None)` while its layout is unknown: omit rather than say Stereo).
-fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput, native_channels: Option<Option<u16>>) -> String {
+enum NativeStats {
+    Layout(Option<u16>),
+    #[cfg(windows)]
+    Windows(crate::native_atmos::Route),
+}
+
+/// A native renderer overrides the stereo transport and any IEC carrier format.
+fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput, native: Option<NativeStats>) -> String {
     let mut parts = vec![s.codec.clone()];
     if let Some(bits) = s.bit_depth {
         parts.push(format!("{bits}-bit"));
@@ -3135,9 +3301,19 @@ fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput, nat
     if let Some(kbps) = s.bitrate_kbps {
         parts.push(format!("{} kbps", thousands(kbps)));
     }
-    match native_channels {
-        Some(Some(channels)) => parts.push(channels_text(channels)),
-        Some(None) => {}
+    match native {
+        Some(NativeStats::Layout(channels)) => {
+            parts.extend(channels.map(channels_text));
+            #[cfg(windows)]
+            return parts.join(" · ");
+        }
+        #[cfg(windows)]
+        Some(NativeStats::Windows(route)) => {
+            if route == crate::native_atmos::Route::Passthrough {
+                parts.extend(s.encoded_channels.map(channels_text));
+            }
+            return format!("{} → {}", parts.join(" · "), windows_route_labels(route).1);
+        }
         None => parts.push(channels_text(s.channels)),
     }
     if !active.remote && (active.mode.is_exclusive() || active.fallback_reason.is_some()) {
@@ -3153,7 +3329,7 @@ fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput, nat
             out.push_str(&format!(" {}", active.format_label));
         }
         if active.channels > 0 {
-            out.push_str(&format!(" {}", channels_text(active.channels)));
+            out.push_str(&format!(" {}", output_channels_text(active)));
         }
         if active.bit_perfect {
             out.push_str(" (Bit-perfect)");
@@ -3304,6 +3480,10 @@ mod tests {
     #[test]
     fn native_atmos_stats_report_the_encoded_channels() {
         let stats = crate::stream::Stats {
+            #[cfg(windows)]
+            native_id: None,
+            #[cfg(windows)]
+            encoded_channels: None,
             codec: "E-AC-3".into(),
             bit_depth: None,
             sample_rate: 48_000,
@@ -3312,11 +3492,44 @@ mod tests {
         };
         let active = crate::audio::ActiveOutput::default();
         assert!(stats_line(&stats, &active, None).contains("Stereo"));
-        let native = stats_line(&stats, &active, Some(Some(6)));
+        let native = stats_line(&stats, &active, Some(super::NativeStats::Layout(Some(6))));
         assert!(native.contains("6 channels"), "{native}");
         assert!(!native.contains("Stereo"), "{native}");
         // Native playback with an unknown layout omits channels instead of claiming Stereo.
-        assert!(!stats_line(&stats, &active, Some(None)).contains("Stereo"));
+        assert!(!stats_line(&stats, &active, Some(super::NativeStats::Layout(None))).contains("Stereo"));
+        #[cfg(windows)]
+        {
+            use crate::native_atmos::Route;
+            let line = |route| stats_line(&stats, &active, Some(super::NativeStats::Windows(route)));
+            assert!(line(Route::Surround51).ends_with(tr!("player-output-route-51")));
+            assert!(!line(Route::Surround51).contains(tr!("player-output-route-objects")));
+            assert!(!line(Route::Passthrough).contains(tr!("player-output-route-objects")));
+            assert!(line(Route::Objects).ends_with(tr!("player-output-route-objects")));
+            assert!(line(Route::Channels(6)).ends_with(&tr!("player-output-route-channels", channels = 6)));
+            assert!(!line(Route::Channels(6)).contains("5.1"));
+            let stats = crate::stream::Stats { encoded_channels: Some(6), ..stats };
+            let pass = stats_line(&stats, &active, Some(super::NativeStats::Windows(Route::Passthrough)));
+            assert!(pass.contains("6 channels") && !pass.contains("Stereo"), "{pass}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paused_dolby_shows_the_source_without_an_output_route() {
+        let status = crate::audio::AudioStatus::default();
+        let mut stats = crate::stream::Stats {
+            native_id: Some(42), encoded_channels: Some(6), codec: "E-AC-3".into(),
+            bit_depth: None, sample_rate: 48_000, channels: 2, bitrate_kbps: Some(768),
+        };
+        let output = crate::audio::ActiveOutput {
+            mode: crate::audio::OutputMode::WasapiExclusive, channels: 2, ..Default::default()
+        };
+        let line = |s: &crate::stream::Stats| stats_line(s, &output, super::windows_stats(&status, 7, s));
+        assert_eq!(line(&stats), "E-AC-3 · 48 kHz · 768 kbps · 6 channels");
+        stats.encoded_channels = None;
+        assert_eq!(line(&stats), "E-AC-3 · 48 kHz · 768 kbps");
+        stats.native_id = None;
+        assert!(line(&stats).contains("Stereo"));
     }
 
     /// BitChord-PC's open spring: critically damped, so it never passes the value

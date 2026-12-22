@@ -262,7 +262,7 @@ pub struct EqParams {
 }
 
 impl EqParams {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn enabled(&self) -> bool {
         self.on.load(Ordering::Relaxed)
     }

@@ -138,15 +138,32 @@ pub fn path(id: &str) -> Option<PathBuf> {
     STATE.read().unwrap().index.iter().find(|e| e.track.id == id).map(|e| e.path.clone())
 }
 
-/// A song's audio, as a complete stream buffer for playback. Nothing is transcoded:
-/// the bytes go in as they are on disk, and the decoder reads the format from them.
+/// A song's audio, as a complete stream buffer for playback.
 pub fn open(id: &str) -> Option<Arc<Shared>> {
     let entry = STATE.read().unwrap().index.iter().find(|e| e.track.id == id).cloned()?;
     let data = std::fs::read(&entry.path).ok()?;
     let duration_ms = entry.track.duration.map(|s| s as u64 * 1000).unwrap_or(0);
     let ext = entry.path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     log::info!("local {}: playing {}", entry.track.title, entry.path.display());
+    #[cfg(windows)]
+    if hint(&ext) == "m4a" && let Some(shared) = dolby_file(&data) {
+        return Some(shared);
+    }
     Some(Shared::from_bytes_with_format(data, duration_ms, None, Format::File { hint: hint(&ext), mime: None }, None))
+}
+
+#[cfg(windows)]
+pub(crate) fn dolby_file(data: &[u8]) -> Option<Arc<Shared>> {
+    if !crate::stream::single_dolby_track(data) { return None; }
+    let audio = crate::dash::decode_dolby_track(data, 0).ok()?;
+    let format = Format::Pcm { rate: audio.sample_rate, channels: 2 };
+    let info = crate::hires::Info {
+        source: tr!("lyrics-source-local-file").to_owned(), host: String::new(), quality: String::new(),
+        codec: audio.codec.to_owned(), atmos: audio.atmos, bitrate_kbps: Some(audio.bitrate_kbps),
+        sample_rate: Some(audio.sample_rate), channels: Some(audio.channels as u8), bit_depth: None,
+        size: audio.source_size, duration_ms: audio.duration_ms,
+    };
+    Some(Shared::from_rendition(audio, None, format, Some(info)))
 }
 
 /// Take files in: each is read for its tags and duration (a header's worth of disk
@@ -259,6 +276,11 @@ fn read_tags(path: &Path, ext: &str) -> (Track, Option<u32>, Option<Picture>) {
             }
         }
         Err(e) => log::warn!("local {}: couldn't open: {e}", path.display()),
+    }
+    // Symphonia doesn't always expose a sample rate for AC-3 and E-AC-3.
+    #[cfg(windows)]
+    if duration.is_none() && hint(ext) == "m4a" {
+        duration = crate::stream::dolby_mp4::duration(path);
     }
     // A tagless file still has its name: "Artist - Title" splits, the rest is the title.
     if track.title.is_empty() {

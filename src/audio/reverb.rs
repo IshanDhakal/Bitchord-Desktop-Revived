@@ -61,7 +61,7 @@ impl RoomSize {
 pub struct ReverbParams(AtomicU32);
 
 impl ReverbParams {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn enabled(&self) -> bool {
         self.0.load(Ordering::Relaxed) & 0xff != 0
     }

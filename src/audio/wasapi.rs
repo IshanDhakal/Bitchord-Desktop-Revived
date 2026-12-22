@@ -7,18 +7,23 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::bounded;
+use crate::native_atmos::BURST_BYTES;
 use windows::core::{GUID, HRESULT, HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eConsole, eRender,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_EXCLUSIVE,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioClient, IAudioRenderClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    WAVEFORMATEXTENSIBLE_0, eConsole, eRender,
 };
-use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
+use windows::Win32::Media::KernelStreaming::{
+    KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL_PLUS,
+    KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL_PLUS_ATMOS, KSDATAFORMAT_SUBTYPE_PCM,
+};
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -50,17 +55,29 @@ pub struct Negotiated {
     pub format: SampleFormat,
     pub buffer_ms: u32,
     pub ring_ms: u32,
+    pub display_audio: bool,
+}
+
+/// Only a returned final data buffer can finish a song. A failed write
+/// or an interrupted wait hands control back to the engine instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EncodedEnd {
+    Drained(u64),
+    Cancelled,
+    Aborted,
+    Lost,
 }
 
 /// Active WASAPI Exclusive playback stream. Dropping it stops playback cleanly and
 /// releases the hardware lock so other Windows applications can use the device again.
 pub struct Stream {
     pub info: Negotiated,
+    pub encoded: Option<Arc<crate::native_atmos::Source>>,
     stop: Arc<AtomicBool>,
     stop_event: Arc<HandleGuard>,
     flusher: Option<pcm::FlushHandle>,
-    #[cfg_attr(not(test), allow(dead_code))]
     rendered: Arc<AtomicUsize>,
+    encoded_end: Arc<OnceLock<EncodedEnd>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -71,9 +88,12 @@ impl Stream {
         }
     }
 
-    #[cfg(test)]
     pub fn rendered_periods(&self) -> usize {
         self.rendered.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn encoded_end(&self) -> Option<EncodedEnd> {
+        self.encoded_end.get().copied()
     }
 }
 
@@ -111,10 +131,12 @@ impl Pending {
         match self.start_rx.recv() {
             Ok(Ok((rendered, flusher))) => Ok(Stream {
                 info: self.info,
+                encoded: None,
                 stop: self.stop,
                 stop_event: self.stop_event,
                 flusher,
                 rendered,
+                encoded_end: Default::default(),
                 join: Some(self.join),
             }),
             Ok(Err(e)) => {
@@ -189,6 +211,361 @@ fn take_pwstr(pwstr: PWSTR) -> String {
     let s = unsafe { pwstr.to_string().unwrap_or_default() };
     unsafe { CoTaskMemFree(Some(pwstr.as_ptr().cast())) };
     s
+}
+
+fn display_audio(device: &IMMDevice) -> windows::core::Result<bool> {
+    use windows::Win32::Media::Audio::{DigitalAudioDisplayDevice, PKEY_AudioEndpoint_FormFactor};
+    use windows::Win32::System::Com::{STGM_READ, StructuredStorage::{PropVariantClear, PropVariantToUInt32}};
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ)?;
+        let mut value = store.GetValue(&PKEY_AudioEndpoint_FormFactor)?;
+        let form = PropVariantToUInt32(&value);
+        PropVariantClear(&mut value)?;
+        Ok(form? == DigitalAudioDisplayDevice.0 as u32)
+    }
+}
+
+/// What the system mixer offers this endpoint, read without opening or initializing a stream.
+pub fn display_capability(device: &IMMDevice) -> (bool, bool) {
+    let display = display_audio(device).unwrap_or(false);
+    let ddplus = display && unsafe {
+        device.Activate::<IAudioClient>(CLSCTX_ALL, None)
+            .is_ok_and(|client| probe_ddplus_capability(&client))
+    };
+    (display, ddplus)
+}
+
+// IsFormatSupported alone must answer this probe. A device that rejects one
+// DD+ descriptor still supports DD+ if it accepts the other.
+fn probe_ddplus_capability(client: &IAudioClient) -> bool {
+    ddplus_capability(|_, format| {
+        let hr = unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, format.descriptor(), None) };
+        hr == HRESULT(0)
+    })
+}
+
+fn ddplus_capability(mut exact: impl FnMut(EncodedSubtype, &EncodedFormat) -> bool) -> bool {
+    let mut supported = false;
+    for subtype in [EncodedSubtype::Generic, EncodedSubtype::Atmos] {
+        supported |= exact(subtype, &ddplus_format(subtype, DDPLUS_PROBE_BYTE_RATE));
+    }
+    supported
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncodedSubtype {
+    Generic,
+    Atmos,
+}
+
+impl EncodedSubtype {
+    fn guid(self) -> GUID {
+        match self {
+            Self::Generic => KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL_PLUS,
+            Self::Atmos => KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL_PLUS_ATMOS,
+        }
+    }
+}
+
+// WAVEFORMATEXTENSIBLE_IEC61937 describes two formats: a 192 kHz stereo
+// carrier and the DD+ program it carries. Never send bursts to a PCM client.
+#[repr(C)]
+struct EncodedFormat {
+    carrier: WAVEFORMATEXTENSIBLE,
+    sample_rate: u32,
+    channels: u32,
+    average_bytes: u32,
+}
+
+impl EncodedFormat {
+    fn descriptor(&self) -> *const WAVEFORMATEX {
+        std::ptr::addr_of!(self.carrier.Format)
+    }
+}
+
+const CARRIER_RATE: u32 = 192_000;
+const CARRIER_BLOCK_ALIGN: usize = 4;
+const BURST_FRAMES: u32 = 6_144;
+const BURST_PERIOD_HNS: i64 = 320_000;
+const MAX_BURST_MULTIPLE: i64 = 5;
+// Passive capability probes describe a typical 48 kHz six-channel DD+ program.
+const DDPLUS_PROBE_BYTE_RATE: u32 = 96_000;
+
+fn ddplus_format(subtype: EncodedSubtype, average_bytes: u32) -> EncodedFormat {
+    EncodedFormat {
+        carrier: WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE_TAG, nChannels: 2, nSamplesPerSec: CARRIER_RATE,
+                nAvgBytesPerSec: 768_000, nBlockAlign: CARRIER_BLOCK_ALIGN as u16, wBitsPerSample: 16, cbSize: 34,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 16 },
+            dwChannelMask: 0x003F,
+            SubFormat: subtype.guid(),
+        },
+        sample_rate: 48_000, channels: u32::from(crate::native_atmos::DDPLUS_CHANNELS), average_bytes,
+    }
+}
+
+// Drivers match the whole 52-byte descriptor. A truncated or approximate
+// structure can be accepted by IsFormatSupported and misread by Initialize.
+fn valid_encoded_format(format: &EncodedFormat, subtype: EncodedSubtype) -> bool {
+    let carrier = &format.carrier;
+    // The extensible header is packed; read each field out before comparing.
+    let wf = carrier.Format;
+    let valid_bits = unsafe { carrier.Samples.wValidBitsPerSample };
+    let mask = carrier.dwChannelMask;
+    let sub_format = carrier.SubFormat;
+    wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG
+        && wf.nChannels == 2
+        && wf.nSamplesPerSec == CARRIER_RATE
+        && wf.nAvgBytesPerSec == CARRIER_RATE * CARRIER_BLOCK_ALIGN as u32
+        && wf.nBlockAlign as usize == CARRIER_BLOCK_ALIGN
+        && wf.wBitsPerSample == 16
+        && wf.cbSize as usize == 34
+        && valid_bits == 16
+        && mask == 0x003F
+        && sub_format == subtype.guid()
+        && format.sample_rate == 48_000
+        && format.channels == u32::from(crate::native_atmos::DDPLUS_CHANNELS)
+}
+
+fn aligned_burst_frames(frames: u32) -> bool {
+    frames > 0 && frames % BURST_FRAMES == 0
+}
+
+// The JOC bitstream is the same under either descriptor; offer the Atmos
+// subtype first so the endpoint can label the stream as Atmos, then fall back
+// to generic DD+. Ordinary DD+ never tries Atmos, which would mislabel it.
+fn carrier_candidates(joc: bool) -> &'static [EncodedSubtype] {
+    if joc { &[EncodedSubtype::Atmos, EncodedSubtype::Generic] } else { &[EncodedSubtype::Generic] }
+}
+
+// A successful probe is still only a claim until exclusive Initialize returns
+// a whole-burst buffer. Unsupported periods and unaligned buffers move on to
+// the next period, then to the generic descriptor; endpoint-loss, in-use and
+// policy errors end negotiation immediately.
+fn negotiate_carrier<T>(
+    joc: bool,
+    average_bytes: u32,
+    mut reactivate: impl FnMut() -> anyhow::Result<T>,
+    mut probe: impl FnMut(EncodedSubtype, &EncodedFormat, &T) -> HRESULT,
+    mut open: impl FnMut(&mut T, EncodedSubtype, &EncodedFormat, i64) -> Result<u32, InitFailure>,
+) -> anyhow::Result<(T, u32, EncodedSubtype)> {
+    let mut last = anyhow::anyhow!("no compatible DD+ burst period");
+    for &subtype in carrier_candidates(joc) {
+        let format = ddplus_format(subtype, average_bytes);
+        anyhow::ensure!(valid_encoded_format(&format, subtype), "invalid IEC 61937 DD+ descriptor");
+        let client = reactivate()?;
+        let supported = probe(subtype, &format, &client);
+        if supported != HRESULT(0) {
+            last = anyhow::anyhow!("IEC 61937 DD+ {subtype:?} format rejected ({supported:?})");
+            log::debug!("audio: WASAPI DD+ probe rejected {subtype:?} ({supported:?})");
+            continue;
+        }
+        let mut probed = Some(client);
+        for bursts in 1..=MAX_BURST_MULTIPLE {
+            let mut current = match probed.take() {
+                Some(client) => client,
+                None => reactivate()?,
+            };
+            match open(&mut current, subtype, &format, BURST_PERIOD_HNS * bursts) {
+                Ok(frames) if aligned_burst_frames(frames) => return Ok((current, frames, subtype)),
+                Ok(frames) => last = anyhow::anyhow!("unaligned DD+ burst buffer ({frames} frames)"),
+                Err(InitFailure::Fatal(msg)) => anyhow::bail!("{msg}"),
+                Err(InitFailure::Unsupported(msg)) => last = anyhow::anyhow!("{msg}"),
+            }
+        }
+        log::debug!("audio: WASAPI DD+ {subtype:?} did not open an aligned burst buffer: {last}");
+    }
+    Err(last)
+}
+
+fn open_bursts(device: &IMMDevice, song: &crate::native_atmos::Source) -> anyhow::Result<(IAudioClient, IAudioRenderClient, u32, EncodedSubtype)> {
+    let (client, frames, subtype) = negotiate_carrier(
+        song.is_joc(),
+        song.encoded_byte_rate(),
+        || unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }.map_err(anyhow::Error::from),
+        |_, format, client| unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, format.descriptor(), None) },
+        |client, _, format, period| init_exclusive(device, client, format.descriptor(), CARRIER_RATE, period),
+    )?;
+    let render = unsafe { client.GetService()? };
+    Ok((client, render, frames, subtype))
+}
+
+// `first` is a song index. The driver's buffer starts at byte zero on
+// every event, including the first event after a seek.
+fn fill_bursts(buffer: &mut [u8], first: usize, total: usize,
+               mut write: impl FnMut(usize, &mut [u8]) -> bool) -> Option<usize> {
+    let mut written = 0;
+    for (index, slot) in (first..total).zip(buffer.chunks_exact_mut(BURST_BYTES)) {
+        if !write(index, slot) {
+            return None;
+        }
+        written += 1;
+    }
+    buffer[written * BURST_BYTES..].fill(0);
+    Some(written)
+}
+
+pub(super) fn ddplus_period(buffer: &mut [u8], first: usize, song: &crate::native_atmos::Source,
+                            transport: &mut super::Bridge, position: &std::sync::atomic::AtomicU64,
+                            stop: &AtomicBool, status: &super::AudioStatus) -> Option<usize> {
+    // The mixer can lose its volume lock while a multi-burst period is filling.
+    let allowed = || !stop.load(Ordering::Acquire) && !status.master_muted.load(Ordering::Acquire)
+        && status.bit_perfect() && status.volume_locked() && !status.mixing();
+    if !allowed() { return None; }
+    let before = position.load(Ordering::Relaxed);
+    if before.abs_diff(first as u64 * 32) > 33 {
+        log::debug!("audio: DD+ transport moved away from its burst ({before} ms)");
+        return None;
+    }
+    fill_bursts(buffer, first, song.frames(), |frame, slot| {
+        if !song.burst(frame, slot) { return false; }
+        // Only complete, memory-backed DD+ tracks reach this callback.
+        let old = position.load(Ordering::Relaxed);
+        transport.by_ref().take(1536 * 2).for_each(drop);
+        allowed() && position.load(Ordering::Relaxed) > old
+    })
+}
+
+// In event-driven exclusive mode, the first event after a write hands us
+// the other buffer while the last one plays. Feed silence there, then wait
+// for the data buffer to come back. Stop and seek can still interrupt it.
+fn drain_bursts(render: &IAudioRenderClient, frames: u32, handles: &[HANDLE; 2]) -> anyhow::Result<bool> {
+    unsafe {
+        render.GetBuffer(frames)?;
+        render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+        let wait = WaitForMultipleObjectsEx(handles, false, 500, false);
+        anyhow::ensure!(wait == WAIT_OBJECT_0 || wait.0 == WAIT_OBJECT_0.0 + 1, "DD+ drain wait failed ({:#x})", wait.0);
+        Ok(wait == WAIT_OBJECT_0)
+    }
+}
+
+/// Exclusively own the selected display endpoint. Each WASAPI event consumes
+/// exactly the same duration of stereo transport as the DD+ bursts it sends.
+pub fn passthrough(
+    device_id: String,
+    source: Arc<crate::native_atmos::Source>,
+    position: Arc<std::sync::atomic::AtomicU64>,
+    mut transport: super::Bridge,
+    status: Arc<super::AudioStatus>,
+    on_lost: impl Fn() + Send + 'static,
+) -> anyhow::Result<Stream> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_event = Arc::new(HandleGuard(unsafe { CreateEventW(None, true, false, None)? }.0 as isize));
+    let rendered = Arc::new(AtomicUsize::new(0));
+    let encoded_end = Arc::new(OnceLock::new());
+    let generation = status.started_gen.load(Ordering::Acquire);
+    let (ready, rx) = bounded(1);
+    let (done, cancel, count, ended) = (stop.clone(), stop_event.clone(), rendered.clone(), encoded_end.clone());
+    let id = device_id.clone();
+    let song = source.clone();
+    let join = std::thread::Builder::new().name("wasapi-ddplus".into()).spawn(move || {
+        let _com = ComGuard::init();
+        let setup = || -> anyhow::Result<_> {
+            unsafe {
+                let list: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let device = list.GetDevice(&HSTRING::from(id.strip_prefix("wasapi:").unwrap_or(&id)))?;
+                anyhow::ensure!(display_audio(&device)?, "not a display endpoint");
+                let (client, render, frames, subtype) = open_bursts(&device, &song)?;
+                log::info!("Dolby: IEC 61937 carrier negotiated ({subtype:?}, {frames} frames)");
+                let event = HandleGuard(CreateEventW(None, false, false, None)?.0 as isize);
+                client.SetEventHandle(event.raw())?;
+                render.GetBuffer(frames)?;
+                render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+                client.Start()?;
+                Ok((client, render, event, frames))
+            }
+        };
+        let (client, render, event, frames) = match setup() {
+            Ok(v) => v,
+            Err(err) => { let _ = ready.send(Err(err)); return; }
+        };
+        if !song.claim() {
+            unsafe { let _ = client.Stop(); }
+            let _ = ready.send(Err(anyhow::anyhow!("previous renderer still owns the song")));
+            return;
+        }
+        song.visual_gain.store(1f32.to_bits(), Ordering::Relaxed);
+        let buffer_ms = frames * 1000 / CARRIER_RATE;
+        if ready.send(Ok(buffer_ms)).is_err() {
+            unsafe { let _ = client.Stop(); }
+            song.active.store(false, Ordering::Release);
+            drop(transport);
+            return;
+        }
+        let total = song.frames();
+        let mut index = (position.load(Ordering::Relaxed) / 32) as usize;
+        let mut buffer = vec![0u8; frames as usize * CARRIER_BLOCK_ALIGN];
+        let handles = [event.raw(), cancel.raw()];
+        let mut lost = false;
+        let mut drained = false;
+        while !done.load(Ordering::Acquire) {
+            let wait = unsafe { WaitForMultipleObjectsEx(&handles, false, 500, false) };
+            if done.load(Ordering::Acquire) || wait.0 == WAIT_OBJECT_0.0 + 1 {
+                break;
+            }
+            if wait != WAIT_OBJECT_0 {
+                log::warn!("audio: WASAPI DD+ event wait failed ({:#x})", wait.0);
+                lost = true;
+                break;
+            }
+            if index >= total {
+                if index == total && count.load(Ordering::Relaxed) > 0 {
+                    match drain_bursts(&render, frames, &handles) {
+                        Ok(played) => drained = played,
+                        Err(e) => {
+                            log::warn!("audio: WASAPI DD+ drain failed: {e}");
+                            lost = true;
+                        }
+                    }
+                }
+                break;
+            }
+            let Some(written) = ddplus_period(&mut buffer, index, &song, &mut transport, &position, &done, &status) else { break };
+            if written == 0 { break; }
+            unsafe {
+                let ptr = match render.GetBuffer(frames) {
+                    Ok(p) => p,
+                    Err(e) => { log::warn!("audio: WASAPI DD+ GetBuffer failed: {e}"); lost = true; break; }
+                };
+                std::ptr::copy_nonoverlapping(buffer.as_ptr(), ptr, buffer.len());
+                if let Err(e) = render.ReleaseBuffer(frames, 0) {
+                    log::warn!("audio: WASAPI DD+ ReleaseBuffer failed: {e}");
+                    lost = true;
+                    break;
+                }
+            }
+            count.fetch_add(written, Ordering::Release);
+            index += written;
+        }
+        unsafe { let _ = client.Stop(); }
+        song.active.store(false, Ordering::Release);
+        drop(transport);
+        let outcome = if done.load(Ordering::Acquire) {
+            EncodedEnd::Cancelled
+        } else if lost {
+            EncodedEnd::Lost
+        } else if drained {
+            EncodedEnd::Drained(generation)
+        } else {
+            EncodedEnd::Aborted
+        };
+        let _ = ended.set(outcome);
+        if lost && !done.load(Ordering::Acquire) { on_lost(); }
+    })?;
+    let buffer_ms = match rx.recv()? {
+        Ok(ms) => ms,
+        Err(e) => {
+            let _ = join.join();
+            return Err(e);
+        }
+    };
+    Ok(Stream {
+        info: Negotiated { device_id, rate: CARRIER_RATE, channels: 2, format: SampleFormat::I16,
+            buffer_ms, ring_ms: 0, display_audio: true },
+        encoded: Some(source), stop, stop_event, flusher: None, rendered, encoded_end, join: Some(join),
+    })
 }
 
 /// Probes and opens `preferred` (or Windows' default device) in WASAPI Exclusive mode.
@@ -470,6 +847,7 @@ fn open_client(
                                     format: spec.sample,
                                     buffer_ms,
                                     ring_ms,
+                                    display_audio: display_audio(&device).unwrap_or(false),
                                 },
                             ));
                         }
@@ -672,7 +1050,280 @@ fn build_wave_format(rate: u32, channels: u16, spec: FormatSpec) -> WaveFormat {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ddplus_periods_are_contiguous_from_start_and_after_seek() {
+        for units in 1..=5 {
+            for start in [0, 156] {
+                let mut period = vec![0xff; units * BURST_BYTES];
+                let mut next = start;
+                let mut received = Vec::new();
+                while next < 719 {
+                    let written = fill_bursts(&mut period, next, 719, |i, slot| {
+                        slot[..2].copy_from_slice(&(i as u16).to_le_bytes());
+                        true
+                    }).unwrap();
+                    assert!(written > 0);
+                    for slot in period.chunks_exact(BURST_BYTES).take(written) {
+                        received.push(u16::from_le_bytes([slot[0], slot[1]]));
+                    }
+                    assert!(period[written * BURST_BYTES..].iter().all(|&b| b == 0));
+                    next += written;
+                }
+                assert_eq!(received, (start as u16..719).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn ddplus_cancellation_never_submits_a_partial_period() {
+        let mut period = vec![0xff; 3 * BURST_BYTES];
+        assert_eq!(fill_bursts(&mut period, 156, 719, |i, _| i != 157), None);
+    }
+
+    use {Call::*, EncodedSubtype::*, OpenResult::*};
+
+    #[test]
+    fn ddplus_descriptor_is_exact_for_both_subtypes_and_rejects_drift() {
+        for (subtype, guid) in [
+            (Generic, KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL_PLUS),
+            (Atmos, KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL_PLUS_ATMOS),
+        ] {
+            let fmt = ddplus_format(subtype, 96_000);
+            assert_eq!(std::mem::size_of::<EncodedFormat>(), 52);
+            assert!(valid_encoded_format(&fmt, subtype));
+            let wf = fmt.carrier.Format;
+            assert_eq!((wf.wFormatTag, wf.nChannels, wf.nSamplesPerSec, wf.nAvgBytesPerSec), (0xFFFE, 2, 192_000, 768_000));
+            assert_eq!((wf.nBlockAlign, wf.wBitsPerSample, wf.cbSize), (4, 16, 34));
+            assert_eq!(unsafe { fmt.carrier.Samples.wValidBitsPerSample }, 16);
+            assert_eq!((fmt.carrier.dwChannelMask, fmt.carrier.SubFormat), (0x003F, guid));
+            assert_eq!((fmt.sample_rate, fmt.channels, fmt.average_bytes), (48_000, 6, 96_000));
+            // IsFormatSupported reads cbSize bytes after WAVEFORMATEX, so the
+            // carrier must sit at offset zero of the 52-byte allocation.
+            assert_eq!(std::ptr::addr_of!(fmt.carrier.Format) as usize, std::ptr::addr_of!(fmt) as usize);
+        }
+        let fmt = |subtype| ddplus_format(subtype, 96_000);
+        assert!(!valid_encoded_format(&fmt(Atmos), Generic) && !valid_encoded_format(&fmt(Generic), Atmos), "subtypes are not interchangeable");
+        assert_eq!(BURST_FRAMES as usize * CARRIER_BLOCK_ALIGN, BURST_BYTES);
+        let edits: [&dyn Fn(&mut EncodedFormat); 12] = [
+            &|f| f.carrier.Format.wFormatTag = 0x0001,
+            &|f| f.carrier.Format.nChannels = 1,
+            &|f| f.carrier.Format.nSamplesPerSec = 48_000,
+            &|f| f.carrier.Format.nAvgBytesPerSec = 768_002,
+            &|f| f.carrier.Format.nBlockAlign = 2,
+            &|f| f.carrier.Format.wBitsPerSample = 24,
+            &|f| f.carrier.Format.cbSize = 22,
+            &|f| unsafe { f.carrier.Samples.wValidBitsPerSample = 24 },
+            &|f| f.carrier.dwChannelMask = 0x0003,
+            &|f| f.carrier.SubFormat = KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL_PLUS,
+            &|f| f.sample_rate = 44_100,
+            &|f| f.channels = 2,
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut format = fmt(Atmos);
+            edit(&mut format);
+            assert!(!valid_encoded_format(&format, Atmos), "edit {i} accepted");
+        }
+    }
+
+    #[test]
+    fn burst_buffers_must_be_whole_bursts() {
+        assert!(aligned_burst_frames(BURST_FRAMES) && aligned_burst_frames(BURST_FRAMES * 5));
+        for frames in [0, 1, BURST_FRAMES - 1, BURST_FRAMES + 1, 6_000, BURST_FRAMES * 2 - 1, BURST_FRAMES * 3 + 100] {
+            assert!(!aligned_burst_frames(frames), "{frames} frames accepted");
+        }
+    }
+
+    #[test]
+    fn only_joc_programs_offer_the_atmos_subtype() {
+        assert_eq!(carrier_candidates(false), &[Generic]);
+        assert_eq!(carrier_candidates(true), &[Atmos, Generic]);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Call { Probe(EncodedSubtype), Open(EncodedSubtype, i64) }
+
+    #[derive(Clone, Copy)]
+    enum OpenResult { Frames(u32), Unsupported, Fatal }
+
+    // Every descriptor handed to the fake driver is validated here, so each
+    // case also checks the exact 52-byte format and its program bytes.
+    fn drive(
+        joc: bool, average_bytes: u32,
+        probe: impl Fn(EncodedSubtype) -> HRESULT,
+        open: impl Fn(EncodedSubtype, i64) -> OpenResult,
+    ) -> (anyhow::Result<(u32, EncodedSubtype)>, Vec<Call>) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = negotiate_carrier(
+            joc, average_bytes, || Ok(()),
+            |subtype, format, _| {
+                assert!(valid_encoded_format(format, subtype));
+                assert_eq!(format.average_bytes, average_bytes);
+                calls.borrow_mut().push(Probe(subtype));
+                probe(subtype)
+            },
+            |_, subtype, format, period| {
+                assert!(valid_encoded_format(format, subtype));
+                calls.borrow_mut().push(Open(subtype, period));
+                match open(subtype, period) {
+                    Frames(frames) => Ok(frames),
+                    Unsupported => Err(InitFailure::Unsupported("rejected".into())),
+                    Fatal => Err(InitFailure::Fatal("the audio device is in use".into())),
+                }
+            },
+        );
+        (result.map(|(_, frames, subtype)| (frames, subtype)), calls.into_inner())
+    }
+
+    #[test]
+    fn exact_aligned_success_never_falls_back_or_mislabels() {
+        let (result, log) = drive(true, 96_000, |_| HRESULT(0), |_, _| Frames(6_144));
+        assert_eq!(result.unwrap(), (6_144, Atmos));
+        assert_eq!(log, [Probe(Atmos), Open(Atmos, 320_000)]);
+        let (result, log) = drive(true, 96_000, |_| HRESULT(0),
+            |_, period| Frames(if period == 320_000 { 6_000 } else { 12_288 }));
+        assert_eq!(result.unwrap(), (12_288, Atmos));
+        assert_eq!(log, [Probe(Atmos), Open(Atmos, 320_000), Open(Atmos, 640_000)]);
+        let (result, log) = drive(false, 64_000, |_| HRESULT(0), |_, _| Frames(6_144));
+        assert_eq!(result.unwrap(), (6_144, Generic));
+        assert_eq!(log, [Probe(Generic), Open(Generic, 320_000)]);
+    }
+
+    #[test]
+    fn joc_falls_back_when_atmos_probe_is_not_an_exact_accept() {
+        // S_FALSE is a closest-match answer, not acceptance; driver errors are rejections too.
+        for reply in [HRESULT(1), HRESULT(0x8889_0008u32 as i32), HRESULT(0x8007_0057u32 as i32)] {
+            let (result, log) = drive(true, 96_000,
+                |s| if s == Atmos { reply } else { HRESULT(0) },
+                |_, _| Frames(3 * 6_144));
+            assert_eq!(result.unwrap(), (3 * 6_144, Generic));
+            assert_eq!(log, [Probe(Atmos), Probe(Generic), Open(Generic, 320_000)]);
+        }
+    }
+
+    #[test]
+    fn joc_falls_back_after_unsupported_and_unaligned_atmos_openings() {
+        let (result, log) = drive(true, 96_000, |_| HRESULT(0), |s, period| match (s, period) {
+            (Atmos, 320_000 | 640_000) => Unsupported,
+            (Atmos, _) => Frames(6_000),
+            (Generic, 320_000) => Frames(6_144),
+            _ => unreachable!(),
+        });
+        assert_eq!(result.unwrap(), (6_144, Generic));
+        assert_eq!(log, [
+            Probe(Atmos), Open(Atmos, 320_000), Open(Atmos, 640_000), Open(Atmos, 960_000),
+            Open(Atmos, 1_280_000), Open(Atmos, 1_600_000), Probe(Generic), Open(Generic, 320_000),
+        ]);
+    }
+
+    #[test]
+    fn rejections_stop_without_retrying_or_mislabeling() {
+        // Fatal endpoint errors do not fall back; a rejected generic probe never tries Atmos.
+        let (result, log) = drive(true, 96_000, |_| HRESULT(0), |_, _| Fatal);
+        assert!(result.unwrap_err().to_string().contains("in use"));
+        assert_eq!(log, [Probe(Atmos), Open(Atmos, 320_000)]);
+        let (result, log) = drive(false, 64_000, |_| HRESULT(0x8889_0008u32 as i32), |_, _| unreachable!());
+        assert!(result.is_err());
+        assert_eq!(log, [Probe(Generic)]);
+    }
+
+    #[test]
+    fn joc_fails_after_trying_every_period_of_both_subtypes() {
+        let (result, log) = drive(true, 96_000, |_| HRESULT(0), |_, _| Frames(6_000));
+        assert!(result.is_err());
+        assert_eq!(log.len(), 2 * (1 + 5), "every period of both subtypes is tried");
+        assert_eq!((log[0], log[5]), (Probe(Atmos), Open(Atmos, 1_600_000)));
+        assert_eq!(&log[6..], [
+            Probe(Generic), Open(Generic, 320_000), Open(Generic, 640_000), Open(Generic, 960_000),
+            Open(Generic, 1_280_000), Open(Generic, 1_600_000),
+        ]);
+    }
+
+    #[test]
+    fn capability_probes_both_ddplus_subtypes_and_accepts_either() {
+        for (generic, atmos, expected) in [(false, false, false), (true, false, true), (false, true, true), (true, true, true)] {
+            let mut log = Vec::new();
+            let supported = ddplus_capability(|subtype, format| {
+                assert!(valid_encoded_format(format, subtype));
+                assert_eq!(format.average_bytes, DDPLUS_PROBE_BYTE_RATE);
+                log.push(subtype);
+                if subtype == Generic { generic } else { atmos }
+            });
+            assert_eq!(supported, expected);
+            assert_eq!(log, [Generic, Atmos], "passive detection checks both descriptors");
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn only_a_returned_buffer_for_the_live_program_can_finish_ddplus() {
+        use crate::audio::{AudioStatus, Output};
+        use crate::native_atmos::Source;
+        use crate::stream::Shared;
+        use std::num::NonZero;
+        let (mixer, slot) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
+        let mut output = Output::for_test(mixer, Arc::new(std::sync::Mutex::new(Some(slot))));
+        let song = Source::for_test();
+        let mut track = Shared::from_bytes(vec![0; 16], 32, None);
+        Arc::get_mut(&mut track).unwrap().native = Some(song.clone());
+        let status = AudioStatus::default();
+        let plain = Shared::from_bytes(vec![0; 16], 32, None);
+        assert!(!output.defer_to_renderer(&status, Some(&track), &plain));
+        for end in [None, Some(EncodedEnd::Aborted), Some(EncodedEnd::Lost), Some(EncodedEnd::Cancelled),
+                    Some(EncodedEnd::Drained(6)), Some(EncodedEnd::Drained(7))] {
+            let encoded_end = Arc::new(OnceLock::new());
+            if let Some(outcome) = end { encoded_end.set(outcome).unwrap(); }
+            output.exclusive = Some(Stream {
+                info: Negotiated { device_id: String::new(), rate: CARRIER_RATE, channels: 2, format: SampleFormat::I16,
+                    buffer_ms: 32, ring_ms: 0, display_audio: true },
+                stop: Default::default(), stop_event: Arc::new(HandleGuard(0)), flusher: None, join: None,
+                rendered: Arc::new(AtomicUsize::new(1)), encoded: Some(song.clone()), encoded_end,
+            });
+            assert!(output.defer_to_renderer(&status, Some(&track), &plain));
+            output.sync_mode_flags(&status);
+            let active = status.active_output.lock().unwrap().clone();
+            assert_eq!(active.program_channels, end.is_none().then_some(crate::native_atmos::DDPLUS_CHANNELS));
+            assert_eq!(active.sample_rate, if end.is_none() { CARRIER_RATE } else { 0 });
+            assert!(!output.drained(7, Some(&plain)));
+            assert_eq!(output.drained(7, Some(&track)), end == Some(EncodedEnd::Drained(7)));
+            output.exclusive.as_mut().unwrap().encoded = Some(Source::for_test());
+            assert!(!output.drained(7, Some(&track)), "a replaced rendition cannot finish its replacement");
+        }
+    }
+
+    /// Run on an exclusive endpoint with silence. The device clock, not the
+    /// number of callbacks, tells us whether the last period finished.
+    #[test]
+    #[ignore]
+    fn e2e_windows_dolby_drain() -> anyhow::Result<()> {
+        use windows::Win32::Media::Audio::IAudioClock;
+        let _com = ComGuard::init();
+        let (client, render, event, info) = open_client(None, 48_000, 2, Some(16))?;
+        let event = HandleGuard(event.0 as isize);
+        let cancel = HandleGuard(unsafe { CreateEventW(None, true, false, None)? }.0 as isize);
+        let handles = [event.raw(), cancel.raw()];
+        unsafe {
+            let clock: IAudioClock = client.GetService()?;
+            let frequency = clock.GetFrequency()?;
+            let frames = client.GetBufferSize()?;
+            let target = 8 * u64::from(frames) * frequency / u64::from(info.rate);
+            for i in 0..8 {
+                render.GetBuffer(frames)?;
+                render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+                if i == 0 { client.Start()?; }
+                assert_eq!(WaitForMultipleObjectsEx(&handles, false, 500, false), WAIT_OBJECT_0);
+            }
+            let mut before = 0;
+            clock.GetPosition(&mut before, None)?;
+            assert!(drain_bursts(&render, frames, &handles)?);
+            let mut played = 0;
+            clock.GetPosition(&mut played, None)?;
+            client.Stop()?;
+            println!("WASAPI tail: {before} before drain, {played} after, target {target} ticks");
+            assert!(played + frequency / 1000 >= target, "stopped while the last period was playing");
+        }
+        Ok(())
+    }
 
     /// Probes the active Windows WASAPI endpoint in Exclusive Event-Driven mode to
     /// observe period limits, `GetCurrentPadding()` behavior, and callback pacing.

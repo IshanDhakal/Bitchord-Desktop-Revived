@@ -1,7 +1,7 @@
 //! Audio out of a DASH manifest: the addon hands over an MPD whose Dolby Atmos (E-AC-3
 //! JOC) or hi-res FLAC rendition is fetched whole, decoded to stereo PCM, so the player
-//! seeks and mixes it like any other file. Windows has no E-AC-3 decoder of its own and
-//! symphonia doesn't carry one; filmcraft-ac3 does that decode here, symphonia the FLAC.
+//! seeks and mixes it like any other file. Keep the original Dolby track for native
+//! renderers; filmcraft-ac3 supplies the transport, visualizer and stereo fallback.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -31,7 +31,7 @@ const CDN_PARALLEL: usize = 6;
 const ADDON_PARALLEL: usize = 3;
 
 pub struct Audio {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub native: Option<std::sync::Arc<crate::native_atmos::Source>>,
     /// Interleaved PCM. FLAC is float32 to retain its decoded 24-bit precision;
     /// Dolby keeps the existing signed 16-bit downmix.
@@ -85,7 +85,7 @@ pub async fn fetch_with_hints(
         let origin = plan.starts[0];
         let (channels, verified_bit_depth) = probe_flac_init(&init).unwrap_or((0, None));
         return Ok(Audio {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             pcm: Vec::new(), decoded_float: true, source_size: 0,
             sample_rate: plan.sample_rate, duration_ms: plan.duration_ms,
@@ -142,7 +142,7 @@ pub async fn fetch_with_hints(
     anyhow::ensure!(sample_rate > 0, "the rendition states no sample rate");
     let duration_ms = pcm.len() as u64 / 8 * 1000 / sample_rate as u64;
     Ok(Audio {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         native: None,
         pcm,
         progressive: None,
@@ -555,18 +555,27 @@ fn decode_dolby(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
     for payload in mdat_payloads(bytes) {
         decode_primary_frames(payload, &mut decoder, &mut mix)?;
     }
+    finish_dolby(bytes, bitrate_kbps, mix, true, None)
+}
+
+fn finish_dolby(bytes: &[u8], bitrate_kbps: u32, mix: DolbyMix, single: bool, _packets: Option<&[u8]>) -> anyhow::Result<Audio> {
     anyhow::ensure!(mix.rate > 0, "no Dolby syncframes in the rendition");
     let source_size = bytes.len() as u64;
     let duration_ms = mix.pcm.len() as u64 / 4 * 1000 / mix.rate as u64;
     anyhow::ensure!(duration_ms > 0, "the rendition decoded to nothing");
     Ok(Audio {
         #[cfg(target_os = "macos")]
-        native: if mix.atmos { native_source(bytes) } else { None },
+        native: if mix.atmos && single { native_source(bytes) } else { None },
+        #[cfg(windows)]
+        native: if single {
+            crate::native_atmos::Source::from_mp4(bytes, _packets, mix.atmos, mix.pcm.len() / 4)
+        } else { None },
         pcm: mix.pcm, sample_rate: mix.rate, duration_ms, codec: mix.codec, atmos: mix.atmos, source_size,
         bitrate_kbps: if bitrate_kbps > 0 { bitrate_kbps } else { (source_size * 8 / duration_ms) as u32 },
-        // Only Atmos plays its coded layout (natively on macOS); every other
-        // Dolby path is heard as the stereo downmix above.
-        bit_depth: 0, verified_bit_depth: None, channels: if mix.atmos { mix.channels } else { 2 }, decoded_float: false, progressive: None,
+        // Windows can also play ordinary DD+ in surround. The PCM transport
+        // stays stereo independently of the encoded layout.
+        bit_depth: 0, verified_bit_depth: None, channels: if cfg!(windows) || mix.atmos { mix.channels } else { 2 },
+        decoded_float: false, progressive: None,
     })
 }
 
@@ -577,7 +586,7 @@ fn decode_dolby(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
 /// one decoded, its frames in packet order. AVPlayer cannot be pointed at a chosen
 /// track, so a file with more than one track stays on this stereo decode. A file
 /// the demuxer cannot read keeps the whole-file scan.
-fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
+pub(crate) fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
     let Some((tracks, payloads)) = demux_track_payloads(bytes) else {
         log::debug!("Dolby MP4: not demuxable, scanning every mdat");
         return decode_dolby(bytes, bitrate_kbps);
@@ -594,19 +603,7 @@ fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> 
         decode_primary_frames(&buf[start..end], &mut decoder, &mut mix)?;
         start = end;
     }
-    anyhow::ensure!(mix.rate > 0, "no Dolby syncframes in the rendition");
-    let source_size = bytes.len() as u64;
-    let duration_ms = mix.pcm.len() as u64 / 4 * 1000 / mix.rate as u64;
-    anyhow::ensure!(duration_ms > 0, "the rendition decoded to nothing");
-    Ok(Audio {
-        #[cfg(target_os = "macos")]
-        // More than one track and AVPlayer would pick its own audio; the stereo
-        // decode this function just ran is the one that plays.
-        native: if mix.atmos && tracks.len() == 1 { native_source(bytes) } else { None },
-        pcm: mix.pcm, sample_rate: mix.rate, duration_ms, codec: mix.codec, atmos: mix.atmos, source_size,
-        bitrate_kbps: if bitrate_kbps > 0 { bitrate_kbps } else { (source_size * 8 / duration_ms) as u32 },
-        bit_depth: 0, verified_bit_depth: None, channels: if mix.atmos { mix.channels } else { 2 }, decoded_float: false, progressive: None,
-    })
+    finish_dolby(bytes, bitrate_kbps, mix, tracks.len() == 1, Some(buf))
 }
 
 /// One track's packet bytes in one buffer, with each packet's length.
@@ -808,7 +805,7 @@ fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32, u16, O
 }
 
 /// Top-level mdat payloads of an (fragmented) MP4.
-fn mdat_payloads(bytes: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn mdat_payloads(bytes: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 8 <= bytes.len() {
