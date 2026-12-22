@@ -293,7 +293,7 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
         return;
     }
     let g = arrive::group(ui, id);
-    let (l, r, show_all) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_ext(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false)), all));
+    let (l, r, show_all) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_ext(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false)), all, None));
     if show_all {
         acts.push(open());
     }
@@ -311,9 +311,9 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
 /// song starts its radio. Returns whether the arrows reached the end, where there can be
 /// `more` to bring in.
 #[allow(clippy::too_many_arguments)]
-fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize, more: bool) -> bool {
+fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize, more: bool, hide: Option<&mut bool>) -> bool {
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, strap, None, Some(widgets::shelf_arrows(ui, id, more))));
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, title, strap, None, Some(widgets::shelf_arrows(ui, id, more)), false, hide));
     let nudge = r as i32 - l as i32;
     let col_w = feed_tile(ui, false);
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
@@ -608,11 +608,16 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     video_row(ui, "local-videos", "Music videos for you", &app.videos_for_you, &mut app.actions);
     let Some(h) = &app.home else { return };
     let mut more_picks = None;
+    let mut hide_title = None;
     for (i, s) in h.shelves.iter().enumerate() {
         // "All time hits" after the first feed shelf, the way Mochy slots the charts in
         if i == 1 {
             card_row(ui, "local-hits", "All time hits", &app.all_time_hits, &mut app.actions);
         }
+        if app.hidden_home.contains(&s.title) {
+            continue;
+        }
+        let mut hide = false;
         let id = format!("home-{i}-{}", s.title);
         match &s.kind {
             ShelfKind::Cards(cards) => {
@@ -622,7 +627,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 }
                 let (strap, thumb) = if s.title == "Listen again" { (None, None) } else { (s.strapline.as_deref(), s.strap_thumb.as_deref()) };
                 let g = arrive::group(ui, &id);
-                let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false))));
+                let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, Some(&mut hide)));
                 let nudge = r as i32 - l as i32;
                 let tile = feed_tile(ui, true);
                 let acts = &mut app.actions;
@@ -637,11 +642,17 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
             }
             ShelfKind::Songs { tracks, rows: n } => {
                 let more = s.title == "Quick picks" && !h.picks_loading && !h.picks_expanded;
-                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, more) && more {
+                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, more, Some(&mut hide)) && more {
                     more_picks = tracks.last().map(|t| t.id.clone());
                 }
             }
         }
+        if hide {
+            hide_title = Some(s.title.clone());
+        }
+    }
+    if let Some(t) = hide_title {
+        app.hidden_home.push(t);
     }
     let loading_more = h.loading_more.is_some();
     if let Some(seed) = more_picks
@@ -669,7 +680,7 @@ fn draw_local_row(hr: &HomeRows, which: usize, ui: &mut Ui, rows_ctx: &Rows, lik
         2 => card_row(ui, "local-keep", "Keep listening", &hr.keep, acts),
         _ => {
             if !hr.forgotten.is_empty() {
-                song_grid(ui, rows_ctx, liked, acts, "local-forgotten", "Don't forget these songs", None, &hr.forgotten, 3, false);
+                song_grid(ui, rows_ctx, liked, acts, "local-forgotten", "Don't forget these songs", None, &hr.forgotten, 3, false, None);
             }
         }
     }
@@ -722,7 +733,7 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         crate::recommend::Kind::NewGenre => "Try something new",
     };
     let g = arrive::group(ui, id);
-    let (l, right, show_all) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), Some(widgets::shelf_arrows(ui, id, false)), r.endpoint.is_some()));
+    let (l, right, show_all) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), Some(widgets::shelf_arrows(ui, id, false)), r.endpoint.is_some(), None));
     if show_all {
         match r.endpoint.as_ref() {
             Some(crate::recommend::Endpoint::Artist(id)) => acts.push(Action::Go(Page::Artist(id.clone()))),
@@ -799,7 +810,7 @@ fn new(app: &mut App, ui: &mut Ui, now: f64) {
     let Some(e) = &app.explore else { return };
     card_row(ui, "ex-new", if app.logged_in { tr!("nav-new-releases-for-you") } else { tr!("nav-new-releases") }, &e.new_albums, &mut app.actions);
     if !e.top.is_empty() {
-        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", tr!("nav-top-songs"), None, &e.top, 4, false);
+        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", tr!("nav-top-songs"), None, &e.top, 4, false, None);
     }
     card_row(ui, "ex-charts", tr!("nav-charts"), &e.charts, &mut app.actions);
     for g in &e.moods {
@@ -864,7 +875,7 @@ fn mood(app: &mut App, ui: &mut Ui, params: &str, now: f64) {
                 }
             }
             ShelfKind::Songs { tracks, rows: n } => {
-                song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, false);
+                song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, false, None);
             }
         }
     }
@@ -2692,6 +2703,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::General => {
             settings_language(app, ui);
             settings_community(ui);
+            settings_home(app, ui);
             settings_window(app, ui);
         }
         SettingsTab::Downloads => settings_downloads(ui),
@@ -4544,6 +4556,41 @@ fn settings_language(app: &mut App, ui: &mut Ui) {
                 app.language = l.map(str::to_owned);
             }
         });
+    });
+}
+
+/// Settings › General › Home: the sections hidden from Home (each one's ⋮ › Hide this
+/// section), each with a button that brings it back.
+fn settings_home(app: &mut App, ui: &mut Ui) {
+    settings_section(ui, tr!("settings-hidden-home"), None, None, |ui| {
+        if app.hidden_home.is_empty() {
+            // As tall as a setting row, the line centered in it like a row's text.
+            let text = tr!("settings-hidden-home-none");
+            if !filter_show(ui, text) {
+                return;
+            }
+            let w = ui.available_width();
+            let base = widgets::ui_base();
+            let g = widgets::galley_based(ui, text, theme::regular(13.0), theme::text_dim(), w, base);
+            let (rect, _) = ui.allocate_exact_size(vec2(w, (g.size().y + 26.0).max(58.0)), Sense::hover());
+            let x = if base.is_some() { rect.right() - g.size().x } else { rect.left() };
+            ui.painter().galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme::text_dim());
+            return;
+        }
+        let mut show = None;
+        for (i, t) in app.hidden_home.iter().enumerate() {
+            if i > 0 {
+                divider(ui);
+            }
+            setting_row(ui, t, None, |ui| {
+                if pill(ui, tr!("settings-hidden-home-show"), None, false).clicked() {
+                    show = Some(i);
+                }
+            });
+        }
+        if let Some(i) = show {
+            app.hidden_home.remove(i);
+        }
     });
 }
 

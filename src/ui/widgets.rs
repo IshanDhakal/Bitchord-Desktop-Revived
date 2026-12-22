@@ -1806,7 +1806,7 @@ pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
 /// place under the pointer; with neither, both are hidden.
 /// Returns (scroll left, scroll right) clicks.
 pub fn shelf_header(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>) -> (bool, bool) {
-    let (l, r, _) = shelf_header_ext(ui, title, strap, strap_thumb, arrows, false);
+    let (l, r, _) = shelf_header_ext(ui, title, strap, strap_thumb, arrows, false, None);
     (l, r)
 }
 
@@ -1839,8 +1839,10 @@ pub fn heading_link(ui: &mut Ui, title: &str, font: egui::FontId) -> bool {
 }
 
 /// The shelf's header, with the title itself a link where a Show all stands behind it
-/// (the arrow after it, as the website's headings wear). Returns (left, right, show-all clicked).
-pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>, show_all: bool) -> (bool, bool, bool) {
+/// (the arrow after it, as the website's headings wear), and with a ⋮ at its end when
+/// `hide` is given, whose menu hides the section (sets `hide`).
+/// Returns (left, right, show-all clicked).
+pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>, show_all: bool, hide: Option<&mut bool>) -> (bool, bool, bool) {
     let mut res = (false, false, false);
     let arrow_size = 18.0;
     ui.add_space(30.0);
@@ -1851,10 +1853,12 @@ pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thu
             paint_remote(ui, url, r, 17.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             ui.add_space(4.0);
         }
+        // The buttons' room (each 34 wide) is kept free, so a long title wraps before it.
+        let buttons = 2 * usize::from(arrows.is_some()) + usize::from(hide.is_some());
+        let room = buttons as f32 * (arrow_size + ICON_BUTTON_PADDING + ui.spacing().item_spacing.x);
         ui.vertical(|ui| {
-            if show_all && arrows.is_some() {
-                let reserved = 2.0 * (arrow_size + ICON_BUTTON_PADDING + ui.spacing().item_spacing.x);
-                ui.set_max_width((ui.available_width() - reserved).max(0.0));
+            if buttons > 0 {
+                ui.set_max_width((ui.available_width() - room).max(40.0));
             }
             if let Some(s) = strap {
                 ui.label(egui::RichText::new(s.to_uppercase()).font(theme::semibold(10.5)).color(theme::text_dim()));
@@ -1865,15 +1869,31 @@ pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thu
                 ui.label(egui::RichText::new(title).font(theme::semibold(17.5)).color(theme::text()));
             }
         });
-        if let Some((left, right)) = arrows {
+        if arrows.is_some() || hide.is_some() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !left && !right {
-                    // They keep their room, or the page would shift as they come and go.
-                    ui.set_invisible();
+                if let Some(hide) = hide {
+                    // Keyed by the title, so a menu left open closes when a refreshed Home puts
+                    // another section here, rather than hiding that one.
+                    ui.push_id(("shelf-menu", title), |ui| {
+                        let more = icon_button(ui, icon::ELLIPSIS_VERTICAL, 18.0, &tr!("home-section-options", title = title), false);
+                        glass::popup(egui::Popup::menu(&more), |ui| {
+                            menu_body(ui, 200.0);
+                            if menu_action(ui, Some(icon::X), tr!("home-hide-section")) {
+                                *hide = true;
+                            }
+                        });
+                    });
                 }
-                let mut arrow = |on, glyph, name: &str| ui.add_enabled_ui(on, |ui| icon_button(ui, glyph, arrow_size, name, false)).inner.clicked();
-                res.1 = arrow(right, icon::CHEVRON_RIGHT, &format!("Scroll {title} right"));
-                res.0 = arrow(left, icon::CHEVRON_LEFT, &format!("Scroll {title} left"));
+                let Some((left, right)) = arrows else { return };
+                ui.scope(|ui| {
+                    if !left && !right {
+                        // They keep their room, or the page would shift as they come and go.
+                        ui.set_invisible();
+                    }
+                    let mut arrow = |on, glyph, name: &str| ui.add_enabled_ui(on, |ui| icon_button(ui, glyph, arrow_size, name, false)).inner.clicked();
+                    res.1 = arrow(right, icon::CHEVRON_RIGHT, &format!("Scroll {title} right"));
+                    res.0 = arrow(left, icon::CHEVRON_LEFT, &format!("Scroll {title} left"));
+                });
             });
         }
     });

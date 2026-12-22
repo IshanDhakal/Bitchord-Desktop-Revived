@@ -1243,6 +1243,8 @@ pub struct App {
     palette: palette::Palette,
     actions: Vec<Action>,
     dialog: Option<Dialog>,
+    /// Home sections hidden from their ⋮ menu, by their title as shown.
+    hidden_home: Vec<String>,
     share_pending: Option<String>,
     smoke: Option<String>,
     /// The one part of egui's memory that's saved (see `save`).
@@ -1774,6 +1776,7 @@ impl App {
             palette: Default::default(),
             actions: Vec::new(),
             dialog: None,
+            hidden_home: get("hidden_home_sections").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
             share_pending: None,
             smoke: None,
         };
@@ -3270,6 +3273,7 @@ impl eframe::App for App {
         storage.set_string("hide_explicit", b(self.hide_explicit));
         self.rating_settings.save(storage);
         storage.set_string("list_sorts", serde_json::to_string(&self.sorts.sorts).unwrap_or_default());
+        storage.set_string("hidden_home_sections", serde_json::to_string(&self.hidden_home).unwrap_or_default());
         storage.set_string("podcasts", b(self.show_podcasts));
         storage.set_string("comments", b(self.show_comments));
         storage.set_string("restricted_mode", b(self.restricted_mode));
