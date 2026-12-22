@@ -135,6 +135,19 @@ the truth.
   bootstrap ~3–5 min; cold `cargo test --no-run` on the order of ten
   minutes; `cargo check --tests` a couple of minutes after that. Never
   `cargo clean` to fix a slow build.
+- **Reading egui's own source is the way to answer its API questions.** The
+  doc comments don't cover the internals a UI port needs (what
+  `Popup::show` does on close, whether `Painter::add` multiplies the
+  opacity, `TSTransform`'s composition order). `cargo fetch --locked`
+  downloads the crates' sources without building anything; they land in
+  `~/.cargo/registry/src/*/egui-0.37.0` (and `emath`, `epaint` beside it),
+  which a session can then read freely.
+- **A `cargo test` without the `-j1` (and `CARGO_PROFILE_TEST_DEBUG=false`)
+  is a timeout, not a hang** — the two big rustc's on the final crate fit
+  the sandbox only one at a time. A `cargo check` between edits is
+  unaffected. (The `cargo::unused_dependencies` manifest warning about
+  `tempfile` is the toolchain's, not the gate's — the lint gate passes with
+  it.)
 - **The disk is small; a session that builds starts by clearing what it can.**
   Safe to clear: stale `/tmp` entries that no running workflow uses (not
   `/tmp/profile` or `/tmp/shots` from docs/headless.md),

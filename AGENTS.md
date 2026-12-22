@@ -168,6 +168,47 @@ Placeholders are Fluent's: `tr!("id", count = n)`.
 
 ---
 
+## Porting from BitChord-PC
+
+The sister fork is a TypeScript app (pnpm workspace), not Rust: a port means
+re-creating the *look* in egui, not applying a diff. To read it without paying
+for it in disk, clone it shallow — `git clone --depth 1
+https://github.com/TeamBitChord/BitChord-PC.git` (~70 MB). Where the pieces
+live:
+
+- `app/src/shell/` — the player bar, the full-screen player, the quality badge
+  (`QualityBadge.tsx`), the lyrics panel and every smaller player piece.
+- `app/src/components/` — `Menu.tsx` (the contextual menu that morphs out of
+  its trigger), `Dialog.tsx`, `Toaster.tsx`.
+- `app/src/styles/tokens.css` — the springs (`--spring-hero/soft/close`) as
+  CSS `linear()` stop tables, and `global.css` — the `@keyframes` the
+  animations run under.
+- `app/src/data/spotify/` + `app/src/playback/` — the Spotify canvas and the
+  animated art download.
+
+Port the timings 1:1 — read the seconds, the easing curves and the delays
+straight out of their CSS (the `linear()` stops embed verbatim as `[f32; N]`
+tables, read between the stops; the keyframes' percentages name the curve's
+waypoints) and keep their glyph geometry (an svg's own viewBox and width/height
+are the size it wears). Their interplay rules come along: what hides while
+something else shows, what gates on Reduce motion (`motion-reduce:` classes),
+what wins when two states meet. Commit messages read
+`port: <subject> (BitChord-PC)`.
+
+A port from either side lands on the fork's own carriers — egui idioms, not
+DOM: animations go through `theme::speed()` (a zero is Reduce motion — land at
+once, never stall), painter-range transforms (`arrive.rs` is the pattern) and
+`ctx.data` state, never through a timer. Where egui can't express a piece of
+theirs at the call sites (their anchor button hides under its menu; egui
+callers paint their own buttons), take the nearest read and say so in the
+commit.
+
+Already ported: the now-playing flight (`fullScreenTransition`), the quality
+wave and the Mixing ripple; the quality badge, the lyrics panel's Spotify
+canvas and the menu morph once those PRs land.
+
+---
+
 ## The fork's own behavior contracts
 
 Deliberate divergences a port or a cleanup must not quietly take out
