@@ -3000,8 +3000,7 @@ impl eframe::App for App {
             // The sheet is gone: the pill's art comes back from its flight.
             shell::set_flight(&ctx, false);
         }
-        // Mid-switch to or from the mini player, the frame stays as it is.
-        titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));
+        titlebar::sync(&ctx, layout == mini::Layout::Full);
         // Before the mini player's early returns: its card's menu copies links too.
         if let Some(url) = self.share_pending.take() { ctx.copy_text(url); }
         // Picture in picture comes before the rest: the video fills the window, and the
