@@ -293,7 +293,7 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
         return;
     }
     let g = arrive::group(ui, id);
-    let (l, r, show_all) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_ext(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false)), all, None));
+    let (l, r, show_all, _) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_ext(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false)), all, None, None));
     if show_all {
         acts.push(open());
     }
@@ -313,7 +313,7 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
 #[allow(clippy::too_many_arguments)]
 fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize, more: bool, hide: Option<&mut bool>) -> bool {
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, title, strap, None, Some(widgets::shelf_arrows(ui, id, more)), false, hide));
+    let (l, r, _, _) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, title, strap, None, Some(widgets::shelf_arrows(ui, id, more)), false, None, hide));
     let nudge = r as i32 - l as i32;
     let col_w = feed_tile(ui, false);
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
@@ -625,20 +625,48 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 if cards.is_empty() {
                     continue;
                 }
-                let (strap, thumb) = if s.title == "Listen again" { (None, None) } else { (s.strapline.as_deref(), s.strap_thumb.as_deref()) };
+                // Told by its link to Listen again, not its translated title (#815).
+                let (strap, thumb) = if s.speed_dial { (None, None) } else { (s.strapline.as_deref(), s.strap_thumb.as_deref()) };
                 let g = arrive::group(ui, &id);
-                let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, Some(&mut hide)));
-                let nudge = r as i32 - l as i32;
-                let tile = feed_tile(ui, true);
-                let acts = &mut app.actions;
-                let liked = &app.liked;
-                h_scroll(ui, &id, nudge, cards.len(), tile, 20.0, |ui| {
-                    ui.spacing_mut().item_spacing.x = 20.0;
-                    for (i, c) in cards.iter().enumerate() {
-                        let is_liked = matches!(&c.target, Target::Song(t) if liked.contains(&t.id));
-                        arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, c, tile, is_liked, None, acts));
+                if s.speed_dial {
+                    // The speed dial: the same cards in two rows, so a page shows twice
+                    // as many, paging whole columns so both rows fill together. Its History
+                    // opens Library › History; its ⋮ hides the section like any other shelf.
+                    let (l, r, _, history) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, Some(tr!("nav-history")), Some(&mut hide)));
+                    if history {
+                        app.actions.push(Action::Go(Page::Library(LibTab::History)));
                     }
-                });
+                    let nudge = r as i32 - l as i32;
+                    let tile = feed_tile(ui, true);
+                    let acts = &mut app.actions;
+                    let liked = &app.liked;
+                    h_scroll(ui, &id, nudge, speed_dial_columns(cards.len()), tile, 20.0, |ui| {
+                        ui.spacing_mut().item_spacing.x = 20.0;
+                        for (col, pair) in cards.chunks(2).enumerate() {
+                            ui.vertical(|ui| {
+                                ui.set_width(tile);
+                                ui.spacing_mut().item_spacing.y = 20.0;
+                                for (row, c) in pair.iter().enumerate() {
+                                    let is_liked = matches!(&c.target, Target::Song(t) if liked.contains(&t.id));
+                                    arrive::item(ui, g, 1 + col * 2 + row, 16.0, |ui| card(ui, c, tile, is_liked, None, acts));
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, None, Some(&mut hide)));
+                    let nudge = r as i32 - l as i32;
+                    let tile = feed_tile(ui, true);
+                    let acts = &mut app.actions;
+                    let liked = &app.liked;
+                    h_scroll(ui, &id, nudge, cards.len(), tile, 20.0, |ui| {
+                        ui.spacing_mut().item_spacing.x = 20.0;
+                        for (i, c) in cards.iter().enumerate() {
+                            let is_liked = matches!(&c.target, Target::Song(t) if liked.contains(&t.id));
+                            arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, c, tile, is_liked, None, acts));
+                        }
+                    });
+                }
             }
             ShelfKind::Songs { tracks, rows: n } => {
                 let more = s.title == "Quick picks" && !h.picks_loading && !h.picks_expanded;
@@ -664,6 +692,12 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     if loading_more {
         widgets::skeleton(ui, now, 1, CARD);
     }
+}
+
+/// The speed dial's columns: two cards each, the last alone when the cards are odd. The
+/// sideways scroll pages whole columns, so a page shows two full rows.
+fn speed_dial_columns(cards: usize) -> usize {
+    cards.div_ceil(2)
 }
 
 /// One of Home's local rows (the listening-history half): `which` — recently
@@ -733,7 +767,7 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         crate::recommend::Kind::NewGenre => "Try something new",
     };
     let g = arrive::group(ui, id);
-    let (l, right, show_all) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), Some(widgets::shelf_arrows(ui, id, false)), r.endpoint.is_some(), None));
+    let (l, right, show_all, _) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), Some(widgets::shelf_arrows(ui, id, false)), r.endpoint.is_some(), None, None));
     if show_all {
         match r.endpoint.as_ref() {
             Some(crate::recommend::Endpoint::Artist(id)) => acts.push(Action::Go(Page::Artist(id.clone()))),
@@ -5754,6 +5788,21 @@ mod banner_tests {
         assert!((uv.width() - 1.0).abs() < 1e-5);
         assert!((uv.top() - 0.0).abs() < 1e-5);
         assert!((uv.height() - 0.75).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod speed_dial_tests {
+    use super::speed_dial_columns;
+
+    /// Cards go two to a column, so the shelf pages by as many cards as two rows show.
+    #[test]
+    fn two_rows_page_by_whole_columns() {
+        // The account's shelf has 17 cards: nine columns, the last holding one.
+        assert_eq!(speed_dial_columns(17), 9);
+        assert_eq!(speed_dial_columns(16), 8);
+        assert_eq!(speed_dial_columns(1), 1);
+        assert_eq!(speed_dial_columns(0), 0);
     }
 }
 

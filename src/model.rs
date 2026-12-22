@@ -198,6 +198,11 @@ pub struct Shelf {
     /// Small line above the title ("GRAPE JUICE" on Listen again).
     pub strapline: Option<String>,
     pub strap_thumb: Option<String>,
+    /// The speed dial shelf (Listen again): told by its More button or its title opening
+    /// `FEmusic_listen_again`, not the title, which comes translated. Drawn in two rows
+    /// when it arrives as cards.
+    #[serde(default)]
+    pub speed_dial: bool,
     pub kind: ShelfKind,
 }
 
