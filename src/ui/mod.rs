@@ -29,6 +29,7 @@ mod pace;
 mod pages;
 mod palette;
 mod playback;
+mod pointer_hide;
 mod presence;
 mod queue;
 mod ratings;
@@ -3110,6 +3111,8 @@ impl eframe::App for App {
         // Now playing is dark; once it's most of the way up, so is the player bar under it.
         let np = nowplaying::open_progress(&ctx, self.np_open && self.current().is_some());
         let light = self.light_pages(&ctx) && np < 0.5 && !self.fullscreen;
+        // Last, so it wins over whatever pointer a hover asked for.
+        pointer_hide::after_frame(&ctx, self.fullscreen, now);
         theme::set_mode(&ctx, light);
         #[cfg(target_os = "linux")]
         theme::sync_window_theme(&ctx, self.light_pages(&ctx));
@@ -3346,6 +3349,7 @@ impl eframe::App for App {
         {
             self.focus_mini_interacted = true;
         }
+        pointer_hide::note_input(ctx, &raw.events);
         // Dev hook: YTM_FAKE_WHEEL="secs,notches" injects one wheel event, for testing.
         if let Some((at, n)) = dev_var("YTM_FAKE_WHEEL").and_then(|v| {
             let (a, n) = v.split_once(',')?;

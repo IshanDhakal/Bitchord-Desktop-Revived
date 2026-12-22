@@ -940,7 +940,8 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let bar_h = 104.0;
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let on_controls = pointer.is_some_and(|p| p.y >= rect.bottom() - bar_h || p.y <= rect.top() + 88.0);
-    let moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO || !i.events.is_empty());
+    // A held button counts, and a wheel turned for the volume, as for the pointer.
+    let moved = super::pointer_hide::stirred(&ctx) || ui.input(|i| !i.events.is_empty());
     let since = ctx.data(|d| d.get_temp::<f64>(still_since_id()));
     let since = match since {
         Some(t) if !moved => t,
@@ -950,13 +951,15 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         }
     };
     let busy = on_controls || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx) || !playing(app);
-    let quiet = !busy && now - since > 2.5;
+    let quiet = !busy && now - since > super::pointer_hide::STILL_SECS;
     let shown = theme::anim_bool(&ctx, "video-full-controls", !quiet, 0.25);
     if !quiet {
         // To see the pointer has been still long enough.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    } else if pointer.is_some() {
-        ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
+    // Full screen hides the pointer once it's still, but not on the controls kept up for it.
+    if on_controls {
+        super::pointer_hide::keep(&ctx);
     }
     if shown <= 0.02 {
         return;
