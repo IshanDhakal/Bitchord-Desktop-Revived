@@ -811,9 +811,25 @@ fn album_song(mut t: Track, thumbs: &[Thumb], artists: &[Link], album: &Link) ->
     }
     if t.artists.is_empty() {
         t.artists = artists.to_vec();
+    } else {
+        fill_artist_profiles(&mut t.artists, artists);
     }
     t.album.get_or_insert_with(|| album.clone());
     t
+}
+
+fn fill_artist_profiles(artists: &mut [Link], profiles: &[Link]) {
+    for artist in artists.iter_mut().filter(|artist| artist.id.is_none()) {
+        let name = artist.name.trim().to_lowercase();
+        let mut ids = profiles.iter()
+            .filter(|profile| profile.name.trim().to_lowercase() == name)
+            .filter_map(|profile| profile.id.as_ref());
+        if let Some(first) = ids.next()
+            && ids.all(|id| id == first)
+        {
+            artist.id = Some(first.clone());
+        }
+    }
 }
 
 /// A playlist (including mixes and Liked Music), with up to `limit` tracks (`None`: all of them).
@@ -2743,12 +2759,17 @@ fn list_item(r: &Value) -> Option<Track> {
     let mut plays = None;
     let mut in_artists = true;
     for c in 1..cols.len() {
-        for (i, run) in runs(col(c)?).enumerate() {
+        let column = arr(&col(c)?["runs"]);
+        for (i, run) in column.iter().enumerate() {
             let name = run["text"].as_str().unwrap_or_default();
             // Uploads link their artist and album to the account's own pages of them.
             let (kind, id) = (upload_page(run).or_else(|| page_type(run)), browse_id(run));
             if c == 1 && in_artists {
+                // Italian album credits can send the final name as plain text, after a
+                // padded "e" (see `joins_names`); not the last run, so the name follows.
+                let italian = name.trim() == "e" && name.starts_with(char::is_whitespace) && name.ends_with(char::is_whitespace) && i > 0 && i + 1 < column.len();
                 match name.trim() {
+                    _ if italian => {}
                     "•" => in_artists = false,
                     "" | "," | "&" => {}
                     "Song" | "Video" | "Episode" if i == 0 => {}
@@ -2829,12 +2850,22 @@ fn artist_links(v: &Value) -> Vec<Link> {
 
 /// Names in a header strapline, linked when they are.
 fn links(v: &Value) -> Vec<Link> {
-    runs(v)
-        .filter_map(|run| {
-            let name = run["text"].as_str()?.trim();
-            (!name.is_empty() && !matches!(name, "•" | "," | "&")).then(|| Link { name: name.to_owned(), id: browse_id(run) })
-        })
+    let all = arr(&v["runs"]);
+    (0..all.len())
+        .filter(|&i| !joins_names(all, i))
+        .filter_map(|i| Some(Link { name: all[i]["text"].as_str()?.trim().to_owned(), id: browse_id(&all[i]) }))
         .collect()
+}
+
+/// The run at `i` goes between names rather than being one, in any language: unlinked, and
+/// no letters or digits (",", "&", "•", "、"), or a word between two linked names ("und", "et", "및").
+fn joins_names(all: &[Value], i: usize) -> bool {
+    let linked = |j: usize| all.get(j).is_some_and(|r| !r["navigationEndpoint"].is_null());
+    let text = all[i]["text"].as_str().unwrap_or_default();
+    // Italian album credits can send the final name as plain text, after a padded "e".
+    let italian = text.trim() == "e" && text.starts_with(char::is_whitespace) && text.ends_with(char::is_whitespace);
+    !linked(i) && (!text.chars().any(char::is_alphanumeric)
+        || i > 0 && (linked(i - 1) && linked(i + 1) || italian && i + 1 < all.len()))
 }
 
 fn looks_like_duration(s: &str) -> bool {
@@ -3747,6 +3778,33 @@ mod tests {
             .map(|artist| (artist.name.as_str(), artist.id.as_deref()))
             .collect();
         assert_eq!(profiles, [("Lead", Some("UC_lead")), ("Guest", Some("UC_guest"))]);
+    }
+
+    #[test]
+    fn italian_album_credit_accepts_an_unlinked_guest_after_e() {
+        let mut item = album_row("song", "Collaboration", "MUSIC_VIDEO_TYPE_ATV");
+        let row = &mut item["musicResponsiveListItemRenderer"];
+        row["flexColumns"].as_array_mut().unwrap().push(json!({
+            "musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                {"text": "Lead", "navigationEndpoint": {"browseEndpoint": {
+                    "browseId": "UC_lead", "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}
+                    }
+                }}},
+                {"text": " e "},
+                {"text": "Guest"}
+            ]}}
+        }));
+        let mut track = list_item(row).unwrap();
+        assert_eq!(track.artist_line(), "Lead, Guest");
+        assert_eq!(track.artists[1].id, None);
+        let profile = |name: &str, id: &str| Link { name: name.into(), id: Some(id.into()) };
+        fill_artist_profiles(&mut track.artists, &[profile("Guest", "UC_a"), profile("Guest", "UC_b")]);
+        assert_eq!(track.artists[1].id, None);
+        fill_artist_profiles(&mut track.artists, &[profile("LEAD", "UC_other"), profile("GUEST", "UC_guest")]);
+        assert_eq!(track.artists[0].id.as_deref(), Some("UC_lead"));
+        assert_eq!(track.artists[1].id.as_deref(), Some("UC_guest"));
+        assert_eq!(track.artist_line(), "Lead, Guest");
     }
 
     /// The Android VR client's album queue (trimmed from a real answer, November 2026).
