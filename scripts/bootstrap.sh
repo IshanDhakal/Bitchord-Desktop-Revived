@@ -12,13 +12,18 @@ fail() {
   exit 1
 }
 
-# --- Rust: rustup, minimal profile (no docs, no clippy-preview) -------------
+# --- Rust: rustup, minimal profile (no docs, no clippy-preview) ---------------
+# The lint gate (cargo clippy --locked --all-targets -- -D warnings) is part of
+# every hand-over, so clippy comes along here: the minimal profile alone doesn't
+# carry it, and a missing component has stalled a session.
 if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal || fail "rustup install failed"
 fi
 . "$HOME/.cargo/env" 2>/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
 [ -x "$HOME/.cargo/bin/cargo" ] || fail "cargo missing after rustup install"
 # a pinned toolchain (rust-toolchain.toml) is fetched by rustup on first use
+rustup component add clippy >/dev/null 2>&1 || fail "clippy component install failed"
+[ -x "$HOME/.cargo/bin/cargo-clippy" ] || fail "clippy missing after install"
 
 # --- gh: not in Ubuntu's repos; tarball into ~/.local/bin -------------------
 # Optional: gh is only needed for workflows that use it, not for building.
