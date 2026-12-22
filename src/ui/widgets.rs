@@ -64,6 +64,14 @@ pub fn time_toggle(ui: &Ui, hit: Rect, at: Pos2, g: std::sync::Arc<egui::Galley>
     ui.painter().galley_with_override_text_color(at, g, if lit { hover } else { rest });
 }
 
+/// `rect` (a seek bar's time tip) moved as needed to stay 2 px inside the window,
+/// and down if a very short window would cut it off at the top.
+pub fn keep_in_window(ui: &Ui, rect: Rect) -> Rect {
+    let win = ui.ctx().content_rect().shrink(2.0);
+    let shift = (win.min - rect.min).max(egui::Vec2::ZERO) + (win.max - rect.max).min(egui::Vec2::ZERO);
+    rect.translate(shift)
+}
+
 /// Right-to-left `text`, shortened at its logical end with "…" until it fits `width`
 /// (egui would cut the right side, the start of the line).
 fn rtl_fit(ui: &Ui, text: &str, font: &egui::FontId, width: f32) -> String {
