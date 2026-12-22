@@ -163,7 +163,8 @@ fn check_ddplus_periods(shared: &Arc<Shared>, reference: &[u8]) {
     let stop = AtomicBool::new(false);
     assert!(song.claim());
     for units in 1..=5 {
-        let mut out = vec![0xff; units * 24576];
+        let period = units * 24576;
+        let mut out = vec![0xff; period];
         for (start, ms) in [(0, 0), (156, 5000)] {
             let from = Duration::from_millis(ms);
             let (transport, clock) = ddplus_transport(shared, &status, from + Duration::from_millis(125), from).unwrap();
@@ -173,11 +174,49 @@ fn check_ddplus_periods(shared: &Arc<Shared>, reference: &[u8]) {
             let mut bridge = Bridge::new(source, Default::default(), &status);
             let mut next = (clock.load(Ordering::Relaxed) / 32) as usize;
             assert_eq!(next, start);
+            let mut submits = 0usize;
             status.active_volume_locked.store(false, Ordering::Relaxed);
-            assert!(wasapi::ddplus_period(&mut out, next, song, &mut bridge, &clock, &stop, &status).is_none());
+            assert!(wasapi::ddplus_period(&mut out, next, song, &mut bridge, &clock, &stop, &status, |staged| {
+                assert_eq!(staged.len(), period);
+                submits += 1;
+                true
+            }).is_none());
+            assert_eq!((submits, clock.load(Ordering::Relaxed)), (0, start as u64 * 32),
+                "a lost guard submitted audio or advanced PCM");
             status.active_volume_locked.store(true, Ordering::Relaxed);
-            for expected in reference[start * 24576..].chunks(out.len()) {
-                let count = wasapi::ddplus_period(&mut out, next, song, &mut bridge, &clock, &stop, &status).unwrap();
+            assert!(wasapi::ddplus_period(&mut out, next, song, &mut bridge, &clock, &stop, &status, |staged| {
+                assert_eq!(staged.len(), period);
+                submits += 1;
+                false
+            }).is_none());
+            assert_eq!((submits, clock.load(Ordering::Relaxed)), (1, start as u64 * 32),
+                "a failed driver write advanced PCM");
+            stop.store(true, Ordering::Relaxed);
+            assert!(wasapi::ddplus_period(&mut out, next, song, &mut bridge, &clock, &stop, &status, |_| {
+                submits += 1;
+                true
+            }).is_none());
+            assert_eq!((submits, clock.load(Ordering::Relaxed)), (1, start as u64 * 32),
+                "a stopped output submitted audio or advanced PCM");
+            stop.store(false, Ordering::Relaxed);
+            clock.store(start as u64 * 32 + 64, Ordering::Relaxed);
+            assert!(wasapi::ddplus_period(&mut out, next, song, &mut bridge, &clock, &stop, &status, |_| {
+                submits += 1;
+                true
+            }).is_none());
+            assert_eq!((submits, clock.load(Ordering::Relaxed)), (1, start as u64 * 32 + 64),
+                "a moved clock submitted audio");
+            clock.store(start as u64 * 32, Ordering::Relaxed);
+            let before_period = submits;
+            for expected in reference[start * 24576..].chunks(period) {
+                let period_clock = clock.load(Ordering::Relaxed);
+                let count = wasapi::ddplus_period(&mut out, next, song, &mut bridge, &clock, &stop, &status, |staged| {
+                    assert_eq!(staged.len(), period);
+                    assert_eq!(clock.load(Ordering::Relaxed), period_clock,
+                        "PCM advanced before the driver accepted burst {next}");
+                    submits += 1;
+                    true
+                }).unwrap();
                 assert_eq!(count * 24576, expected.len());
                 assert!(&out[..expected.len()] == expected, "IEC 61937 mismatch at burst {next}");
                 assert!(out[expected.len()..].iter().all(|&byte| byte == 0));
@@ -185,6 +224,7 @@ fn check_ddplus_periods(shared: &Arc<Shared>, reference: &[u8]) {
                 let ms = clock.load(Ordering::Relaxed);
                 assert!(ms.abs_diff(next as u64 * 32) <= 1, "after burst {next} the transport was at {ms} ms");
             }
+            assert_eq!(submits - before_period, reference[start * 24576..].chunks(period).count());
             assert_eq!(next, song.frames());
         }
     }

@@ -407,9 +407,26 @@ fn fill_bursts(buffer: &mut [u8], first: usize, total: usize,
     Some(written)
 }
 
+// One 32 ms DD+ burst matches 1536 stereo 48 kHz PCM frames.
+const BURST_PCM_SAMPLES: usize = 1536 * 2;
+
+// Advance the synchronized decoder only for bursts the driver accepted.
+fn consume_ddplus_pcm(transport: &mut super::Bridge, bursts: usize,
+                      position: &std::sync::atomic::AtomicU64) -> bool {
+    let mut advanced = true;
+    for _ in 0..bursts {
+        let old = position.load(Ordering::Relaxed);
+        transport.by_ref().take(BURST_PCM_SAMPLES).for_each(drop);
+        advanced &= position.load(Ordering::Relaxed) > old;
+    }
+    advanced
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ddplus_period(buffer: &mut [u8], first: usize, song: &crate::native_atmos::Source,
                             transport: &mut super::Bridge, position: &std::sync::atomic::AtomicU64,
-                            stop: &AtomicBool, status: &super::AudioStatus) -> Option<usize> {
+                            stop: &AtomicBool, status: &super::AudioStatus,
+                            submit: impl FnOnce(&[u8]) -> bool) -> Option<usize> {
     // The mixer can lose its volume lock while a multi-burst period is filling.
     let allowed = || !stop.load(Ordering::Acquire) && !status.master_muted.load(Ordering::Acquire)
         && status.bit_perfect() && status.volume_locked() && !status.mixing();
@@ -419,13 +436,20 @@ pub(super) fn ddplus_period(buffer: &mut [u8], first: usize, song: &crate::nativ
         log::debug!("audio: DD+ transport moved away from its burst ({before} ms)");
         return None;
     }
-    fill_bursts(buffer, first, song.frames(), |frame, slot| {
-        if !song.burst(frame, slot) { return false; }
-        // Only complete, memory-backed DD+ tracks reach this callback.
-        let old = position.load(Ordering::Relaxed);
-        transport.by_ref().take(1536 * 2).for_each(drop);
-        allowed() && position.load(Ordering::Relaxed) > old
-    })
+    // Stage every burst before touching PCM: an aborted pull or failed write
+    // leaves the transport at this period's first unsubmitted burst.
+    let written = fill_bursts(buffer, first, song.frames(), |frame, slot| {
+        allowed() && song.burst(frame, slot)
+    })?;
+    if written == 0 { return Some(0); }
+    // Recheck permission, stop and clock immediately before submitting; only
+    // an accepted ReleaseBuffer advances the stereo clock below.
+    if !allowed() || position.load(Ordering::Relaxed) != before { return None; }
+    if !submit(buffer) { return None; }
+    if !consume_ddplus_pcm(transport, written, position) {
+        log::debug!("audio: DD+ transport did not advance after {written} submitted bursts");
+    }
+    Some(written)
 }
 
 // In event-driven exclusive mode, the first event after a write hands us
@@ -522,20 +546,26 @@ pub fn passthrough(
                 }
                 break;
             }
-            let Some(written) = ddplus_period(&mut buffer, index, &song, &mut transport, &position, &done, &status) else { break };
-            if written == 0 { break; }
-            unsafe {
+            let Some(written) = ddplus_period(&mut buffer, index, &song, &mut transport, &position, &done, &status, |staged| unsafe {
                 let ptr = match render.GetBuffer(frames) {
                     Ok(p) => p,
-                    Err(e) => { log::warn!("audio: WASAPI DD+ GetBuffer failed: {e}"); lost = true; break; }
+                    Err(e) => {
+                        log::warn!("audio: WASAPI DD+ GetBuffer failed: {e}");
+                        lost = true;
+                        return false;
+                    }
                 };
-                std::ptr::copy_nonoverlapping(buffer.as_ptr(), ptr, buffer.len());
-                if let Err(e) = render.ReleaseBuffer(frames, 0) {
-                    log::warn!("audio: WASAPI DD+ ReleaseBuffer failed: {e}");
-                    lost = true;
-                    break;
+                std::ptr::copy_nonoverlapping(staged.as_ptr(), ptr, staged.len());
+                match render.ReleaseBuffer(frames, 0) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!("audio: WASAPI DD+ ReleaseBuffer failed: {e}");
+                        lost = true;
+                        false
+                    }
                 }
-            }
+            }) else { break };
+            if written == 0 { break; }
             count.fetch_add(written, Ordering::Release);
             index += written;
         }
