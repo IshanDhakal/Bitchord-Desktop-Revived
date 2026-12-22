@@ -477,21 +477,26 @@ impl Pipeline {
     // Cancellation publishes target=None without waiting and then watches
     // this flag until teardown; the MESessionStarted wait stays cancellable.
     fn start(&self, ms: u64, state: &Mutex<Control>) -> Result<()> {
-        {
-            let mut ctrl = state.lock().unwrap();
-            ensure!(ctrl.target.is_some() && ctrl.draining.is_none(), "renderer startup cancelled");
-            ctrl.graph = true;
-        }
-        unsafe {
+        // Build the start position before taking the lock so the final
+        // cancellation check is the last work before COM Start.
+        let at = unsafe {
             let mut at = PROPVARIANT::default();
             let inner = &mut *at.Anonymous.Anonymous;
             inner.vt = VT_I8;
             inner.Anonymous.hVal = (ms as i64).saturating_mul(10_000);
-            self.session.Start(&GUID::zeroed(), &at)?;
+            at
+        };
+        {
+            let mut ctrl = state.lock().unwrap();
+            ensure!(ctrl.authorize_start(), "renderer startup cancelled");
         }
+        // Cancellation can land between authorization and Start. Recheck at
+        // the last point before the COM call; `graph` already holds teardown
+        // open so a cancellation that raced us still waits for this graph.
+        ensure!(state.lock().unwrap().live(), "renderer startup cancelled");
+        unsafe { self.session.Start(&GUID::zeroed(), &at)?; }
         self.wait_until(MESessionStarted, Duration::from_secs(4), || {
-            let ctrl = state.lock().unwrap();
-            ctrl.target.is_some() && ctrl.draining.is_none()
+            state.lock().unwrap().live()
         })
     }
 
@@ -833,15 +838,24 @@ fn follow(
                 if ctrl.draining.is_some() { continue; }
                 let Some(current) = ctrl.target else { break };
                 let volume = current.volume;
+                let allowed = ctrl.live();
                 drop(ctrl);
-                if applied != volume {
+                if applied != volume && allowed {
                     gain.set(volume)?;
                     applied = volume;
-                    #[cfg(test)]
-                    song.applied_gain.store(gain.read()?.to_bits(), Ordering::Release);
-                    if state.lock().unwrap().target.is_none() {
+                    // The lock cannot be held across COM. If cancellation landed
+                    // while gain was being raised, re-mute immediately and do not
+                    // leave a positive applied gain behind.
+                    let cancelled = state.lock().unwrap().target.is_none();
+                    if cancelled {
+                        gain.set(0.0)?;
+                        applied = 0.0;
+                        #[cfg(test)]
+                        song.applied_gain.store(gain.read()?.to_bits(), Ordering::Release);
                         break;
                     }
+                    #[cfg(test)]
+                    song.applied_gain.store(gain.read()?.to_bits(), Ordering::Release);
                 }
             }
         } else if drift >= 140 || takeover.is_some() || (drift >= 95 && ms > seek + 180) {
@@ -1031,6 +1045,29 @@ mod tests {
         let mut seen = Vec::new();
         assert!(run_stages(&stages, &state, |stage| { seen.push(stage); Ok(()) }).is_err());
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn late_cancellation_after_start_authorization_prevents_retry() {
+        let state = live();
+        let stages = plan(0, false);
+        let mut seen = Vec::new();
+        let result = run_stages(&stages, &state, |stage| {
+            seen.push(stage);
+            let mut ctrl = state.lock().unwrap();
+            assert!(ctrl.authorize_start());
+            drop(ctrl);
+            // Cancellation lands between authorization and the final pre-Start check.
+            let mut ctrl = state.lock().unwrap();
+            ctrl.target = None;
+            let proceed = ctrl.live();
+            ctrl.graph = false;
+            drop(ctrl);
+            ensure!(!proceed, "renderer startup cancelled");
+            anyhow::bail!("start reached after cancellation")
+        });
+        assert!(result.is_err());
+        assert_eq!(seen, vec![Stage::Default], "a cancelled late start must not try another stage");
     }
 
     #[test]

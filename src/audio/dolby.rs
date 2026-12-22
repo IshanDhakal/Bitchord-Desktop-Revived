@@ -23,12 +23,25 @@ impl AudioStatus {
     }
 
     fn publish_route(&self, next: Option<Playing>) -> bool {
-        if next.is_none() && !self.native_dolby.load(Ordering::Acquire) { return false; }
         let mut current = self.windows_dolby.lock().unwrap();
-        if *current == next { return false; }
-        *current = next;
-        self.native_dolby.store(next.is_some(), Ordering::Release);
-        true
+        let changed = *current != next;
+        if changed {
+            *current = next;
+        }
+        let native = next.is_some();
+        let native_changed = self.native_dolby.swap(native, Ordering::Release) != native;
+        changed || native_changed
+    }
+
+    // While the owning worker has not confirmed teardown, never clear the
+    // previous route or publish a replacement for it. A route that still
+    // belongs to the current song stays visible; a stale route for another
+    // song remains stored but stops suppressing the new song's stereo meter.
+    fn publish_pending_route(&self, retiring: Option<Playing>) -> bool {
+        if let Some(playing) = retiring {
+            return self.publish_route(Some(playing));
+        }
+        self.native_dolby.swap(false, Ordering::Release)
     }
 }
 
@@ -47,6 +60,9 @@ impl Output {
     // Keep the staged buffer in the backend. Appending the successor to
     // rodio would start it on PCM before the next renderer takes over.
     pub(super) fn defer_to_renderer(&self, status: &AudioStatus, current: Option<&Shared>, next: &Shared) -> bool {
+        if status.windows_native_pending() {
+            return true;
+        }
         if self.sink.is_some() {
             return current.and_then(|s| s.native.as_ref()).is_some_and(|s| s.active.load(Ordering::Acquire));
         }
@@ -173,12 +189,12 @@ impl Playback {
 
     // Recheck the endpoint before trying the next DD+ song directly. The
     // normal sync path still checks gain, effects and the negotiated format.
-    pub(super) fn start(&mut self, output: &mut Output, track: TrackSpec, shared: &Shared, at: Duration) -> bool {
+    pub(super) fn start(&mut self, output: &mut Output, status: &AudioStatus, track: TrackSpec, shared: &Shared, at: Duration) -> bool {
         let direct = self.drained_output == Some(output.generation) && !output.is_open()
             && output.mode == OutputMode::WasapiExclusive && matches!(output.destination, Destination::Local(_))
             && output.device.is_some() && shared.native.as_ref().is_some_and(|s| s.can_bitstream())
             && !output.default_changed();
-        self.reset();
+        self.reset_for(status);
         if output.encoded() { output.close(); }
         self.pcm_from = at;
         if direct {
@@ -194,14 +210,43 @@ impl Playback {
         self.drained_output = None;
     }
 
+    pub(super) fn reset_for(&mut self, status: &AudioStatus) {
+        self.reset();
+        self.publish_pending(status);
+    }
+
+    // Mirror the native session's pending teardown into the engine so a new
+    // mixer stays muted and passthrough stays blocked until confirmation.
+    fn publish_pending(&mut self, status: &AudioStatus) -> bool {
+        self.native.prune_pending();
+        let pending = self.native.pending();
+        if pending {
+            status.set_windows_native_pending(true);
+            status.master_muted.store(true, Ordering::Release);
+        }
+        // Clearing a true flag needs the player/fading state to restore the
+        // saved gain, so sync() performs that transition.
+        pending
+    }
+
     pub(super) fn failed_on(&mut self, source: u64, output: u64) {
         self.failed_ddplus = Some((source, output));
     }
 
     fn passthrough_allowed(&self, source: u64, output: u64, encoded: bool, staged: bool) -> bool {
+        // A retiring native graph may still be audible on its old endpoint.
+        if self.native.pending() { return false; }
         // Keep draining an encoded song while its successor waits. Rebuilding a
         // PCM player to *enter* passthrough would orphan the queued source.
         encoded || (!staged && self.failed_ddplus != Some((source, output)))
+    }
+
+    // The route a retiring worker claimed stays attached to its own song and
+    // generation until teardown; it never labels the replacement song.
+    fn retiring_playing(&self, current: u64, current_source: Option<u64>) -> Option<Playing> {
+        let (id, route) = self.native.retiring_route()?;
+        (current != 0 && current_source == Some(id))
+            .then_some(Playing { generation: current, source: id, route })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -211,7 +256,29 @@ impl Playback {
         sleep_vol: f32, sleeping: bool, settling: bool, length: Option<Duration>) -> bool
     {
         let position = |ms: &AtomicU64| Duration::from_millis(ms.load(Ordering::Relaxed));
-        let source = shared.and_then(|s| s.native.as_ref()).filter(|song| {
+        self.native.prune_pending();
+        let current_native = shared.and_then(|s| s.native.as_ref());
+        let mut native_pending = self.native.pending();
+        if !native_pending && self.native.busy(current_native, output.generation) {
+            // A worker for another source/device generation must be retired
+            // before this tick can open a replacement output.
+            self.native.stop();
+            native_pending = self.native.pending();
+        }
+        let was_pending = status.windows_native_pending();
+        let mut changed = native_pending != was_pending;
+        if native_pending != was_pending {
+            status.set_windows_native_pending(native_pending);
+        }
+        if native_pending {
+            status.master_muted.store(true, Ordering::Release);
+        } else if changed {
+            // The owning worker confirmed teardown; restore the mixer's gain.
+            sync_players_volume(player, fading, status, output, sleep_vol);
+        }
+        let native_blocks = native_pending
+            || self.native.busy(current_native, output.generation);
+        let source = current_native.filter(|song| {
             // The mixer's queue can empty a tick before the renderer signals its end.
             current != 0 && !player.is_paused() && !status.hushed.load(Ordering::Relaxed)
                 && (!player.empty() || output.encoded() || song.active.load(Ordering::Acquire))
@@ -236,7 +303,8 @@ impl Playback {
             && f32::from_bits(status.active_norm.load(Ordering::Relaxed)) == 1.0
             && f32::from_bits(status.faded.load(Ordering::Relaxed)) == 0.0;
         let receiver_candidate = source.as_ref().filter(|song| {
-            song.can_bitstream()
+            !native_blocks
+                && song.can_bitstream()
                 && !song.active.load(Ordering::Acquire)
                 && output.mixer_rate == 48_000 && output.mixer_channels == 2
                 && output.device.is_some()
@@ -265,13 +333,13 @@ impl Playback {
             candidate: receiver_candidate.is_some(),
         };
         let receiver_want = spatial::receiver_override_wanted(&receiver_conditions)
+            && !native_blocks
             && output.remote.is_none() && output.asio.is_none()
             && !output.lost.load(Ordering::Acquire)
             && matches!(output.mode, OutputMode::Shared | OutputMode::WasapiExclusive)
             && sleep_vol == 1.0
             && fade_out.load(Ordering::Relaxed) == 0
             && (output.sink.is_some() || output.exclusive.is_some());
-        let mut changed = false;
         if receiver_want != status.receiver_override.load(Ordering::Acquire) {
             status.receiver_override.store(receiver_want, Ordering::Release);
             output.sync_mode_flags_live(status, !fading.is_empty(), sleep_vol, settling);
@@ -288,7 +356,8 @@ impl Playback {
         }
         let direct = current != 0 && self.drained_output.take() == Some(output.generation);
         let pass = source.filter(|song| {
-            song.can_bitstream() && output.mixer_rate == 48_000 && output.mixer_channels == 2
+            !native_blocks && !self.native.has_worker()
+                && song.can_bitstream() && output.mixer_rate == 48_000 && output.mixer_channels == 2
                 && (direct || output.exclusive.as_ref().is_some_and(|s| s.info.display_audio)
                     || receiver_want)
                 && !status.master_muted.load(Ordering::Acquire) && !sleeping
@@ -347,9 +416,66 @@ impl Playback {
             output.device.as_deref(), output.generation, at.as_millis() as u64, player.volume(), level());
         #[cfg(test)]
         status.output_epoch.store(output.generation, Ordering::Release);
-        changed |= status.publish_route(route.or(native_route).zip(source).map(|(route, song)| Playing {
+        let pending_now = self.native.pending();
+        if pending_now != native_pending {
+            status.set_windows_native_pending(pending_now);
+            if pending_now {
+                status.master_muted.store(true, Ordering::Release);
+            } else {
+                sync_players_volume(player, fading, status, output, sleep_vol);
+            }
+            changed = true;
+        }
+        let next = route.or(native_route).zip(source).map(|(route, song)| Playing {
             generation: current, source: song.id, route,
-        }));
+        });
+        if pending_now {
+            let retiring = self.retiring_playing(current, current_native.map(|song| song.id));
+            changed |= status.publish_pending_route(retiring);
+        } else {
+            changed |= status.publish_route(next);
+        }
         changed
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[test]
+    fn pending_native_blocks_passthrough_and_keeps_route_until_teardown() {
+        let mut playback = Playback::default();
+        let song = crate::native_atmos::Source::for_test();
+        playback.native.force_retiring_for_test(&song, Some(Route::Objects));
+        assert!(playback.native.pending());
+        assert!(!playback.passthrough_allowed(7, 3, false, false));
+        assert!(!playback.passthrough_allowed(7, 3, true, true),
+            "an encoded stream must not start while the native graph is retiring");
+        assert_eq!(playback.retiring_playing(7, Some(song.id)).map(|p| (p.generation, p.source, p.route)),
+            Some((7, song.id, Route::Objects)));
+        assert!(playback.retiring_playing(7, Some(song.id + 1000)).is_none(),
+            "a retiring route must not label a replacement song");
+        assert!(playback.retiring_playing(0, Some(song.id)).is_none());
+
+        let status = AudioStatus::default();
+        let playing = Playing { generation: 7, source: song.id, route: Route::Objects };
+        assert!(status.publish_route(Some(playing)));
+        // The current song's route stays visible while its graph retires.
+        assert!(!status.publish_pending_route(Some(playing)));
+        assert_eq!(status.windows_route(7, Some(song.id)), Some(Route::Objects));
+        assert!(status.native_dolby.load(Ordering::Acquire));
+        // A stale route for another song stays stored, but must not suppress
+        // the new song's stereo visualizer.
+        assert!(status.publish_pending_route(None));
+        assert!(!status.native_dolby.load(Ordering::Acquire));
+        assert_eq!(status.windows_route(7, Some(song.id)), Some(Route::Objects));
+        // Only the owning worker's teardown confirmation clears it.
+        assert!(status.publish_route(None));
+        assert_eq!(status.windows_route(7, Some(song.id)), None);
+
+        playback.native.clear_retiring_for_test();
+        assert!(playback.passthrough_allowed(7, 3, false, false));
+        assert!(playback.passthrough_allowed(7, 3, true, true));
     }
 }

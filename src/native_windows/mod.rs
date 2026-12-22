@@ -145,11 +145,27 @@ struct Control {
     // An accepted Start whose graph has not been stopped and released yet.
     // Cancellation publishes target=None immediately and waits for this.
     graph: bool,
+    // Set by the owning worker only after all graph/COM teardown has finished.
+    retired: bool,
 }
 
 impl Control {
     fn new(target: Transport) -> Self {
-        Self { target: Some(target), draining: None, route: None, started: false, graph: false }
+        Self { target: Some(target), draining: None, route: None, started: false, graph: false, retired: false }
+    }
+
+    // Whether a renderer may still start or raise gain. The lock is never held
+    // across COM, so callers recheck this at the last point before Start/gain.
+    fn live(&self) -> bool {
+        self.target.is_some() && self.draining.is_none()
+    }
+
+    fn authorize_start(&mut self) -> bool {
+        if !self.live() {
+            return false;
+        }
+        self.graph = true;
+        true
     }
 
     fn claim(&mut self, song: &Source, route: Route) -> bool {
@@ -177,11 +193,12 @@ struct Worker {
     task: std::thread::JoinHandle<()>,
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+impl Worker {
+    // Publish cancellation before any wait so a stuck COM call cannot hold
+    // back target=None. The wait is bounded; an audible graph that outlives
+    // the grace period is kept in Session::retiring instead of forgotten.
+    fn cancel(&mut self) {
         let deadline = Instant::now() + Duration::from_millis(120);
-        // Publish cancellation before any wait so a stuck COM call cannot
-        // hold back target=None.
         let waiting = {
             let mut control = self.control.lock().unwrap();
             control.target = None;
@@ -199,18 +216,88 @@ impl Drop for Worker {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+
+    fn audible_pending(&self) -> bool {
+        let control = self.control.lock().unwrap();
+        control.graph || control.route.is_some()
+    }
+
+    // Teardown is confirmed only by the owning worker (or its exited task),
+    // with no accepted graph and no claim left behind.
+    fn confirmed(&self) -> bool {
+        let control = self.control.lock().unwrap();
+        (control.retired || self.task.is_finished()) && !control.graph && control.route.is_none()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 #[derive(Default)]
 pub struct Session {
     worker: Option<Worker>,
     failed: Option<(u64, u64)>,
+    // A cancelled worker whose graph/claim could not be confirmed torn down
+    // within the bounded cancellation wait. No replacement renderer starts
+    // until the owning worker acknowledges teardown.
+    retiring: Option<Worker>,
 }
 
 impl Session {
+    fn prune_retiring(&mut self) {
+        if self.retiring.as_ref().is_some_and(Worker::confirmed) {
+            self.retiring = None;
+        }
+    }
+
+    fn retire_worker(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.cancel();
+            if worker.audible_pending() {
+                // No new worker starts while this slot is occupied, so there
+                // is never more than one retiring worker.
+                self.retiring = Some(worker);
+            }
+        }
+    }
+
     pub fn stop(&mut self) {
-        self.worker = None;
+        self.prune_retiring();
+        self.retire_worker();
         self.failed = None;
+    }
+
+    // Prune a confirmed retirement before callers inspect pending state.
+    pub fn prune_pending(&mut self) {
+        self.prune_retiring();
+    }
+
+    pub fn pending(&self) -> bool {
+        self.retiring.is_some()
+    }
+
+    // The route claimed by the retiring worker, kept honest until teardown.
+    pub fn retiring_route(&self) -> Option<(u64, Route)> {
+        let worker = self.retiring.as_ref()?;
+        let control = worker.control.lock().unwrap();
+        control.route.map(|route| (worker.source.id, route))
+    }
+
+    // A live worker still owns its renderer (or is about to be retired); a
+    // passthrough stream must not start beside it.
+    pub fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    // A live worker that is about to be retired because its source or device
+    // generation no longer matches must not let a replacement start first.
+    pub fn busy(&self, source: Option<&Arc<Source>>, generation: u64) -> bool {
+        self.retiring.is_some() || self.worker.as_ref().is_some_and(|worker| {
+            worker.generation != generation || !source.is_some_and(|source| Arc::ptr_eq(&worker.source, source))
+        })
     }
 
     // Only an already audible renderer gets to finish after the mixer reaches
@@ -229,9 +316,10 @@ impl Session {
 
     pub fn update(&mut self, source: Option<&Arc<Source>>, device: Option<&str>, generation: u64,
                   ms: u64, volume: f32, level: f32) -> Option<Route> {
+        self.prune_retiring();
         let (Some(source), Some(device)) = (source, device) else {
             // A tick without an eligible source (DSP, fade, pause) is not a retry.
-            self.worker = None;
+            self.retire_worker();
             return None;
         };
         source.visual_gain.store(volume.to_bits(), Ordering::Relaxed);
@@ -239,7 +327,7 @@ impl Session {
             // Never keep an MF worker at zero or invalid gain: the explicit
             // spatial-object graph can still leak audio with a verified mute.
             // Cancelling is not a decoder failure, so leave `failed` unset.
-            self.worker = None;
+            self.retire_worker();
             return None;
         };
         if let Some(w) = &self.worker {
@@ -251,6 +339,9 @@ impl Session {
             }
         }
         if self.failed == Some((source.id, generation)) {
+            return None;
+        }
+        if self.retiring.is_some() {
             return None;
         }
         let target = Transport { ms, changed: Instant::now(), volume };
@@ -266,6 +357,19 @@ impl Session {
         let song = source.clone();
         let endpoint = device.strip_prefix("wasapi:").unwrap_or(device).to_owned();
         let task = std::thread::Builder::new().name("dolby-mf".into()).spawn(move || {
+            // The guard runs after `play` has returned and dropped its COM
+            // objects, or during unwinding. It releases any claim left by a
+            // panicking attempt before acknowledging teardown to the session.
+            struct Confirm(Arc<Mutex<Control>>, Arc<Source>);
+            impl Drop for Confirm {
+                fn drop(&mut self) {
+                    let mut control = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    control.graph = false;
+                    control.release(&self.1);
+                    control.retired = true;
+                }
+            }
+            let _confirm = Confirm(state.clone(), song.clone());
             if let Err(err) = foundation::play(&song, &endpoint, &state) {
                 log::info!("Dolby: returning to the mixer: {err:#}");
             }
@@ -275,6 +379,30 @@ impl Session {
         }).ok()?;
         self.worker = Some(Worker { source: source.clone(), generation, control, task });
         None
+    }
+
+    #[cfg(test)]
+    pub fn force_retiring_for_test(&mut self, source: &Arc<Source>, route: Option<Route>) {
+        let control = Arc::new(Mutex::new(Control::new(Transport { ms: 0, changed: Instant::now(), volume: 0.0 })));
+        {
+            let mut ctrl = control.lock().unwrap();
+            ctrl.graph = true;
+            if let Some(route) = route {
+                assert!(ctrl.claim(source, route));
+            }
+        }
+        let task = std::thread::spawn(|| {});
+        self.retiring = Some(Worker { source: source.clone(), generation: 0, control, task });
+    }
+
+    #[cfg(test)]
+    pub fn clear_retiring_for_test(&mut self) {
+        if let Some(worker) = self.retiring.take() {
+            let mut control = worker.control.lock().unwrap();
+            control.graph = false;
+            control.release(&worker.source);
+            control.retired = true;
+        }
     }
 }
 
@@ -350,6 +478,7 @@ mod tests {
         let mut session = Session {
             worker: Some(Worker { source: song.clone(), generation: 7, control: control.clone(), task }),
             failed: None,
+            retiring: None,
         };
         assert!(!session.draining(&song, 7));
         assert!(control.lock().unwrap().claim(&song, Route::Surround51));
@@ -437,6 +566,7 @@ mod tests {
             let mut session = Session {
                 worker: Some(Worker { source: song.clone(), generation: 7, control: control.clone(), task }),
                 failed: None,
+                retiring: None,
             };
             assert_eq!(session.update(Some(&song), Some("wasapi:missing"), 7, 500, 0.0, 1.0), None);
             assert!(session.worker.is_none(), "mute kept the worker alive (draining={draining})");
@@ -463,6 +593,7 @@ mod tests {
         let mut session = Session {
             worker: Some(Worker { source: song.clone(), generation: 9, control: control.clone(), task }),
             failed: None,
+            retiring: None,
         };
         assert!(control.lock().unwrap().route.is_none());
         assert_eq!(session.update(Some(&song), Some("wasapi:missing"), 9, 120, 0.0, 1.0), None);
@@ -504,6 +635,7 @@ mod tests {
         let mut session = Session {
             worker: Some(Worker { source: song.clone(), generation: 11, control: control.clone(), task }),
             failed: None,
+            retiring: None,
         };
         let update_song = song.clone();
         let update_control = control.clone();
@@ -579,5 +711,160 @@ mod tests {
         replacement.release(&source);
         assert!(!source.active.load(Ordering::Acquire));
         tx.send(()).unwrap();
+    }
+
+    #[test]
+    fn late_cancellation_between_authorization_and_start_prevents_start() {
+        let mut control = Control::new(Transport { ms: 100, changed: Instant::now(), volume: 0.5 });
+        assert!(control.authorize_start());
+        assert!(control.graph);
+        // Cancellation publishes target=None after graph authorization and
+        // before the final Start check.
+        control.target = None;
+        assert!(!control.live(), "the final pre-Start check must observe cancellation");
+    }
+
+    #[test]
+    fn late_start_worker_is_retired_until_it_confirms_and_cannot_start_after_cancel() {
+        let song = Source::for_test();
+        let target = Transport { ms: 120, changed: Instant::now(), volume: 0.5 };
+        let control = Arc::new(Mutex::new(Control::new(target)));
+        let authorized = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let worker_control = control.clone();
+        let worker_song = song.clone();
+        let worker_authorized = authorized.clone();
+        let worker_release = release.clone();
+        let worker_started = started.clone();
+        let task = std::thread::spawn(move || {
+            {
+                let mut ctrl = worker_control.lock().unwrap();
+                assert!(ctrl.authorize_start());
+            }
+            worker_authorized.store(true, Ordering::Release);
+            while !worker_release.load(Ordering::Acquire) {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            // Pipeline::start rechecks this at the last point before COM Start.
+            let proceed = worker_control.lock().unwrap().live();
+            if proceed {
+                worker_started.store(true, Ordering::Release);
+            }
+            let mut ctrl = worker_control.lock().unwrap();
+            ctrl.graph = false;
+            ctrl.release(&worker_song);
+            ctrl.retired = true;
+        });
+        let mut session = Session {
+            worker: Some(Worker { source: song.clone(), generation: 5, control: control.clone(), task }),
+            failed: None,
+            retiring: None,
+        };
+        let until = Instant::now() + Duration::from_secs(2);
+        while !authorized.load(Ordering::Acquire) {
+            assert!(Instant::now() < until, "worker did not authorize Start");
+            std::thread::yield_now();
+        }
+        let cancel_started = Instant::now();
+        assert_eq!(session.update(Some(&song), Some("wasapi:missing"), 5, 120, 0.0, 1.0), None);
+        assert!(cancel_started.elapsed() < Duration::from_secs(1), "cancellation must stay bounded");
+        assert!(session.worker.is_none());
+        assert!(session.pending(), "an authorized graph must stay retiring after the grace period");
+        // No replacement renderer on any source/device while the graph is pending.
+        assert_eq!(session.update(Some(&song), Some("wasapi:missing"), 6, 200, 0.5, 1.0), None);
+        assert!(session.worker.is_none());
+        assert_eq!(session.update(Some(&Source::for_test()), Some("other:device"), 7, 300, 0.5, 1.0), None);
+        assert!(session.worker.is_none());
+        release.store(true, Ordering::Release);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !control.lock().unwrap().retired {
+            assert!(Instant::now() < until, "worker did not acknowledge teardown");
+            std::thread::yield_now();
+        }
+        assert!(!started.load(Ordering::Acquire), "late Start ran after cancellation");
+        assert!(!song.active.load(Ordering::Acquire));
+        // Confirmed teardown clears the pending slot and allows resumption.
+        assert_eq!(session.update(Some(&song), Some("wasapi:missing"), 5, 900, 0.25, 0.8), None);
+        assert!(session.worker.is_some(), "positive gain resumes after teardown confirmation");
+        assert!(!session.pending());
+        session.stop();
+    }
+
+    #[test]
+    fn slow_teardown_retains_route_and_claim_until_owning_worker_confirms() {
+        let song = Source::for_test();
+        let other = Source::for_test();
+        let target = Transport { ms: 500, changed: Instant::now(), volume: 0.25 };
+        let control = Arc::new(Mutex::new(Control::new(target)));
+        {
+            let mut ctrl = control.lock().unwrap();
+            ctrl.graph = true;
+            assert!(ctrl.claim(&song, Route::Objects));
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let worker_control = control.clone();
+        let worker_song = song.clone();
+        let worker_cancelled = cancelled.clone();
+        let worker_release = release.clone();
+        let task = std::thread::spawn(move || {
+            loop {
+                if worker_control.lock().unwrap().target.is_none() {
+                    worker_cancelled.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::park_timeout(Duration::from_millis(2));
+            }
+            while !worker_release.load(Ordering::Acquire) {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            // Teardown order: stop/drop the graph, release the claim, acknowledge.
+            let mut ctrl = worker_control.lock().unwrap();
+            ctrl.graph = false;
+            ctrl.release(&worker_song);
+            ctrl.retired = true;
+        });
+        let mut session = Session {
+            worker: Some(Worker { source: song.clone(), generation: 3, control: control.clone(), task }),
+            failed: None,
+            retiring: None,
+        };
+        let start = Instant::now();
+        assert_eq!(session.update(Some(&song), Some("wasapi:missing"), 3, 500, 0.0, 1.0), None);
+        assert!(start.elapsed() < Duration::from_secs(1), "cancellation must return after the bounded grace period");
+        let until = Instant::now() + Duration::from_secs(2);
+        while !cancelled.load(Ordering::Acquire) {
+            assert!(Instant::now() < until, "cancellation was not published");
+            std::thread::yield_now();
+        }
+        assert!(session.worker.is_none());
+        assert!(session.pending(), "slow teardown must remain explicitly pending");
+        assert_eq!(session.retiring_route(), Some((song.id, Route::Objects)),
+            "engine route state stays honest while the graph may still render");
+        assert!(song.active.load(Ordering::Acquire), "claim stays held until teardown");
+        for (source, device, generation) in [
+            (&song, "wasapi:missing", 3u64),
+            (&other, "wasapi:missing", 4),
+            (&other, "other:device", 5),
+        ] {
+            assert_eq!(session.update(Some(source), Some(device), generation, 600, 0.5, 1.0), None);
+            assert!(session.worker.is_none(), "replacement started while retiring");
+        }
+        // stop() cannot forget a pending graph either.
+        session.stop();
+        assert!(session.pending());
+        assert!(session.worker.is_none());
+        release.store(true, Ordering::Release);
+        let until = Instant::now() + Duration::from_secs(2);
+        while control.lock().unwrap().route.is_some() || song.active.load(Ordering::Acquire) {
+            assert!(Instant::now() < until, "slow teardown did not finish");
+            std::thread::yield_now();
+        }
+        assert_eq!(session.update(Some(&other), Some("other:device"), 6, 700, 0.5, 1.0), None);
+        assert!(session.worker.is_some(), "a confirmed teardown allows the next renderer");
+        assert!(!session.pending());
+        assert!(session.failed.is_none());
+        session.stop();
     }
 }

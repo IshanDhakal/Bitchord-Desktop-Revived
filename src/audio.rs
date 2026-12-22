@@ -239,6 +239,10 @@ fn now_ms() -> u64 {
 #[derive(Default)]
 pub struct AudioStatus {
     pub native_dolby: Arc<AtomicBool>,
+    /// A cancelled native graph has not confirmed teardown yet; keep every
+    /// mixer silent and block replacement output until it does.
+    #[cfg(windows)]
+    windows_native_pending: AtomicBool,
     #[cfg(windows)]
     windows_dolby: std::sync::Mutex<Option<dolby::Playing>>,
     #[cfg(windows)]
@@ -377,6 +381,16 @@ impl AudioStatus {
     pub(super) fn speed_pref(&self) -> f32 {
         let bits = self.speed_pref.load(Ordering::Relaxed);
         if bits == 0 { 1.0 } else { f32::from_bits(bits) }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_native_pending(&self) -> bool {
+        self.windows_native_pending.load(Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn set_windows_native_pending(&self, pending: bool) {
+        self.windows_native_pending.store(pending, Ordering::Release);
     }
 
     /// Notes a stream the mix started pulling, for teardown to interrupt through when a
@@ -1685,6 +1699,15 @@ fn slider_unity(slider: &VolumeSlider) -> bool {
     slider.app >= 0.999_999
 }
 
+/// A retiring native graph may still be audible on its old endpoint; keep
+/// every mixer silent until its owning worker confirms teardown.
+fn native_pending(status: &AudioStatus) -> bool {
+    #[cfg(windows)]
+    { status.windows_native_pending() }
+    #[cfg(not(windows))]
+    { let _ = status; false }
+}
+
 /// The players' share of the volume: the slider's, or nothing (full) while network
 /// speakers play or volume is locked at 100% for bit-perfect output.
 fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
@@ -1705,7 +1728,7 @@ fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
 fn resume_players(output: &mut Output, status: &AudioStatus, player: &Player, fading: &[Fading], sleep_vol: f32) {
     output.sync_slider(status);
     let gain = bar_gain(status, output) * sleep_vol;
-    status.master_muted.store(gain <= 0.0, Ordering::Relaxed);
+    status.master_muted.store(gain <= 0.0 || native_pending(status), Ordering::Relaxed);
     for p in std::iter::once(player).chain(fading.iter().map(|f| &f.player)) {
         p.set_volume(gain);
         p.play();
@@ -2367,6 +2390,9 @@ impl Output {
             status.active_volume_locked.store(false, Ordering::Relaxed);
             status.speed.set_bypass(false);
             let bridge = Bridge::new(source, self.slot.clone(), status);
+            if native_pending(status) {
+                status.master_muted.store(true, Ordering::Release);
+            }
             let volume = session.volume();
             let stream = (*session).play(bridge, self.seeking, self.reporter(tx))?;
             Ok((stream, volume))
@@ -2409,6 +2435,9 @@ impl Output {
     }
 
     fn open_shared(&mut self, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
+        if native_pending(status) {
+            status.master_muted.store(true, Ordering::Release);
+        }
         #[cfg(windows)]
         {
             status.receiver_override.store(false, Ordering::Release);
@@ -2469,7 +2498,7 @@ impl Output {
         // The shared callback can run as soon as the bridge is attached,
         // before device recovery has restored the saved player volume.
         #[cfg(windows)]
-        if status.volume_locked() {
+        if status.volume_locked() || native_pending(status) {
             status.master_muted.store(true, Ordering::Release);
         }
         status.active_bit_perfect.store(false, Ordering::Relaxed);
@@ -2512,6 +2541,9 @@ impl Output {
         status: &AudioStatus,
         exact_mixer_only: bool,
     ) -> Result<(), String> {
+        if native_pending(status) {
+            status.master_muted.store(true, Ordering::Release);
+        }
         let ask_rate = if exact_mixer_only { self.mixer_rate } else { self.want_rate.max(8_000) };
         let ask_channels = if exact_mixer_only { self.mixer_channels } else { self.want_channels.max(1) };
         let ask_bits = self.want_bits;
@@ -2757,6 +2789,9 @@ impl Output {
     /// Opens the picked device, or the default one. False if there's none to open.
     fn open(&mut self, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
         self.checked = Instant::now();
+        if native_pending(status) {
+            status.master_muted.store(true, Ordering::Release);
+        }
         #[cfg(windows)]
         {
             status.receiver_override.store(false, Ordering::Release);
@@ -2951,7 +2986,7 @@ fn sync_players_volume(player: &Player, fading: &[Fading], status: &AudioStatus,
     for f in fading {
         f.player.set_volume(v);
     }
-    status.master_muted.store(v <= 0.0, Ordering::Release);
+    status.master_muted.store(v <= 0.0 || native_pending(status), Ordering::Release);
 }
 
 /// The sound card picked, if one is.
@@ -3484,7 +3519,7 @@ fn run(
     }
     let mut player = Player::connect_new(&output.mixer);
     let gain = bar_gain(&status, &output);
-    status.master_muted.store(gain <= 0.0, Ordering::Relaxed);
+    status.master_muted.store(gain <= 0.0 || native_pending(&status), Ordering::Relaxed);
     player.set_volume(gain);
     // The playing source's fade-out and normalization controls (see `Meter`).
     let mut fade_out = Arc::new(AtomicU32::new(0));
@@ -3615,7 +3650,7 @@ fn run(
         if matches!(&command, Ok(AudioCmd::Stop | AudioCmd::Pause | AudioCmd::HoldAt(_) | AudioCmd::Seek(_)
             | AudioCmd::SeekLive { .. } | AudioCmd::SetDestination(_) | AudioCmd::SetOutputMode { .. }
             | AudioCmd::Handoff { .. })) {
-            dolby.reset();
+            dolby.reset_for(&status);
             status.receiver_override.store(false, Ordering::Release);
         }
         match command {
@@ -3631,7 +3666,7 @@ fn run(
                 let direct = {
                     status.receiver_override.store(false, Ordering::Release);
                     output.sync_mode_flags_live(&status, !fading.is_empty(), sleep_vol, false);
-                    dolby.start(&mut output, track, &s, at)
+                    dolby.start(&mut output, &status, track, &s, at)
                 };
                 #[cfg(not(windows))]
                 let direct = false;
@@ -3902,6 +3937,8 @@ fn run(
                     // format: there is no old spot on the new output to crossfade from,
                     // so it keeps the plain clear-and-append.
                     clear(&mut player, &output);
+                    #[cfg(windows)]
+                    dolby.reset_for(&status);
                     if !output.open_for_track(tx.clone(), &status, Some((&mut player, &mut fading)), track) {
                         let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
                         wake();
@@ -3990,6 +4027,12 @@ fn run(
                 // upgrade landed and then playing into a device that isn't there.
                 #[cfg(windows)]
                 let previous = need_reopen.then(|| dolby::PreviousMixer::save(&output));
+                #[cfg(windows)]
+                if need_reopen {
+                    // Retire any native graph before the speculative mixer opens
+                    // on the new device, so the two outputs cannot overlap.
+                    dolby.reset_for(&status);
+                }
                 let opened = !need_reopen || output.open_for_track(tx.clone(), &status, None, track);
                 if !opened {
                     let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
@@ -4022,7 +4065,7 @@ fn run(
                 upgrade_seq += 1;
                 #[cfg(windows)]
                 {
-                    dolby.reset();
+                    dolby.reset_for(&status);
                     status.receiver_override.store(false, Ordering::Release);
                     dolby.pcm_from = at;
                 }
@@ -4235,6 +4278,8 @@ fn run(
                         // Headphones may have come back (or gone) while paused.
                         if !output.is_open() || output.default_changed() {
                             let was_bp = status.bit_perfect();
+                            #[cfg(windows)]
+                            dolby.reset_for(&status);
                             output.open(tx.clone(), &status);
                             sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                             if status.bit_perfect() != was_bp {
@@ -4354,6 +4399,8 @@ fn run(
             Ok(AudioCmd::Warm) => {
                 if !output.is_open() && !(output.mode.is_exclusive() && output.remote_target().is_none()) {
                     output.remote_retry = true;
+                    #[cfg(windows)]
+                    dolby.reset_for(&status);
                     output.open(tx.clone(), &status);
                 }
             }
@@ -4362,7 +4409,7 @@ fn run(
                     continue;
                 }
                 #[cfg(windows)]
-                dolby.reset();
+                dolby.reset_for(&status);
                 #[cfg(windows)]
                 status.receiver_override.store(false, Ordering::Release);
                 #[cfg(windows)]
@@ -4591,6 +4638,8 @@ fn run(
                 }
                 output.connecting = None;
                 let was_bp = status.bit_perfect();
+                #[cfg(windows)]
+                dolby.reset_for(&status);
                 if !output.connected(&name, kind, session, tx.clone(), &status) && !output.open(tx.clone(), &status) {
                     let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
                 }
@@ -4675,6 +4724,8 @@ fn run(
         // A failed device is `DeviceLost`'s to handle (it decides whether to pause).
         if output.needs_refresh((current != 0 || !fading.is_empty()) && !player.is_paused(), now) {
             let was_bp = status.bit_perfect();
+            #[cfg(windows)]
+            dolby.reset_for(&status);
             output.open(tx.clone(), &status);
             sync_players_volume(&player, &fading, &status, &output, sleep_vol);
             if status.bit_perfect() != was_bp {
@@ -4703,7 +4754,7 @@ fn run(
                     if change != spatial::EndpointChange::None {
                         if matches!(change, spatial::EndpointChange::Device | spatial::EndpointChange::Format) {
                             log::info!("audio: Windows endpoint {id:?} changed ({change:?})");
-                            dolby.reset();
+                            dolby.reset_for(&status);
                             status.receiver_override.store(false, Ordering::Release);
                         }
                         if change == spatial::EndpointChange::Format {
@@ -4722,7 +4773,7 @@ fn run(
                 let had_endpoint = windows_probed_id.is_some()
                     || status.windows_endpoint_info() != spatial::EndpointInfo::default();
                 if had_endpoint {
-                    dolby.reset();
+                    dolby.reset_for(&status);
                     status.receiver_override.store(false, Ordering::Release);
                     wake();
                 }
@@ -4741,7 +4792,7 @@ fn run(
         if output.sync_slider(&status) {
             // Normalization is each song's `Meter`'s, not the players'.
             let v = bar_gain(&status, &output) * sleep_vol;
-            status.master_muted.store(v <= 0.0, Ordering::Relaxed);
+            status.master_muted.store(v <= 0.0 || native_pending(&status), Ordering::Relaxed);
             player.set_volume(v);
             for f in &fading {
                 f.player.set_volume(v);
@@ -4917,7 +4968,7 @@ fn run(
         if next != sleep_vol {
             sleep_vol = next;
             let v = bar_gain(&status, &output) * sleep_vol;
-            status.master_muted.store(v <= 0.0, Ordering::Relaxed);
+            status.master_muted.store(v <= 0.0 || native_pending(&status), Ordering::Relaxed);
             player.set_volume(v);
             for f in &fading {
                 f.player.set_volume(v);
@@ -6489,5 +6540,23 @@ mod tests {
                 println!("AudioEvent::Error: {e}");
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_native_keeps_a_new_mixer_muted_until_teardown_confirms() {
+        use std::num::NonZero;
+        let status = AudioStatus::default();
+        *status.volume.lock().unwrap() = VolumeSlider { app: 0.5, speaker: None, logarithmic: false };
+        let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
+        let output = Output::for_test(mixer, Arc::new(std::sync::Mutex::new(Some(source))));
+        let player = Player::connect_new(&output.mixer);
+        status.set_windows_native_pending(true);
+        sync_players_volume(&player, &[], &status, &output, 1.0);
+        assert!(status.master_muted.load(Ordering::Acquire), "new mixer was not muted while a native graph retires");
+        assert!(player.volume() > 0.0, "the saved player gain must survive the hold");
+        status.set_windows_native_pending(false);
+        sync_players_volume(&player, &[], &status, &output, 1.0);
+        assert!(!status.master_muted.load(Ordering::Acquire), "mixer stayed muted after teardown confirmation");
     }
 }
