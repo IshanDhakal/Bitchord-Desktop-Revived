@@ -27,7 +27,7 @@ use egui::{Color32, Rect, Shape, Ui, vec2};
 
 use egui_prismglass::blur::BackdropRequest;
 use egui_prismglass::tokens::GlassSurfaceTokens;
-use egui_prismglass::{ThemeMode, blur_provider, glass_surface_shapes_with_ctx};
+use egui_prismglass::{EdgeStyle, ThemeMode, blur_provider, glass_surface_shapes_with_ctx};
 
 /// The far side a blur reaches, points. egui-prismglass clamps internally per backend,
 /// and 48 is where its dual-Kawase pyramid reads as a full frost rather than a smear.
@@ -362,7 +362,9 @@ fn mode() -> ThemeMode {
 /// The material as prismglass tokens. The hairline rim and the bevel's light run through
 /// the theme's `glass()` and the chrome multiplier, so a preset tunes the whole system;
 /// the ambient accent reaches only the prismatic tint, and only as far as the sheen
-/// allows.
+/// allows. Every surface takes the Liquid Glass edge — the machined 3D bevel of the
+/// classic presets, 0.5's `EdgeStyle::Beveled` — not the flat Prism hairline: the fork's
+/// glass was always the liquid one, and the island's rim reads as its lens.
 fn tokens(m: &Material) -> GlassSurfaceTokens {
     let sheen = m.sheen * 0.5 * crate::theme::glass_multiplier().clamp(0.0, 2.0);
     GlassSurfaceTokens {
@@ -389,6 +391,8 @@ fn tokens(m: &Material) -> GlassSurfaceTokens {
         // Real blur frosts for the film; the fallback carries its own weight, so it keeps
         // the tint's full alpha.
         blur_tint_alpha: 0.86,
+        // The liquid look itself: the bevel's key light and bounce, not a flat hairline.
+        edge: EdgeStyle::Beveled,
     }
 }
 
@@ -413,6 +417,27 @@ mod tests {
         assert!(!Material::dialog(Color32::BLACK).over_page);
         assert!(!Material::card(Color32::BLACK).over_page);
         assert!(!Material::menu(Color32::BLACK).over_page);
+    }
+
+    /// Liquid for everything: every material the app builds takes the Liquid Glass
+    /// bevel, so a surface someone forgets to carry through a future preset shows up
+    /// here rather than as a flat hairline in the UI.
+    #[test]
+    fn every_material_wears_the_liquid_bevel() {
+        let ambient = Color32::BLACK;
+        for m in [
+            Material::island(ambient, 20.0),
+            Material::panel(ambient, 0.5, 0.0),
+            Material::dialog(ambient),
+            Material::card(ambient),
+            Material::menu(ambient),
+        ] {
+            assert_eq!(tokens(&m).edge, EdgeStyle::Beveled);
+        }
+        // A card asked to take a menu's radius keeps the liquid edge with it.
+        assert_eq!(tokens(&Material::card(ambient).at_radius(12.0)).edge, EdgeStyle::Beveled);
+        // The blur-less capsule (the mini player over a transparent window) keeps it too.
+        assert_eq!(tokens(&Material::card(ambient).without_blur()).edge, EdgeStyle::Beveled);
     }
 
     /// The mechanism [`framed`] relies on: a slot reserved ahead of the content keeps its

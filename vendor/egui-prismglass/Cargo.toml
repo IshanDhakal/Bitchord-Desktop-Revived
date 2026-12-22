@@ -1,0 +1,37 @@
+[package]
+name = "egui-prismglass"
+description = "A design system and component kit for egui: design tokens, three materials (layered, all glass, monochrome Spectrum), 30+ accessible components, and opt-in real GPU backdrop blur for wgpu and glow."
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/kayoinreality/egui-prismglass"
+authors = ["Kayo Santos <64989138+kayoinreality@users.noreply.github.com>"]
+keywords = ["egui", "gui", "design-system", "glassmorphism", "backdrop-blur"]
+categories = ["gui", "rendering"]
+
+[features]
+default = ["inter"]
+## Bundles the Inter typeface (SIL OFL 1.1, ~0.9 MB) used by the Prism presets. Install with
+## `egui_prismglass::install_fonts(ctx)`; without this feature widgets fall back to egui's fonts.
+inter = []
+## Bundles the Geist and Geist Mono typefaces (SIL OFL 1.1, ~0.4 MB) used by the Spectrum presets.
+## Also installed by `install_fonts(ctx)`; without it the Spectrum presets are set in Inter.
+geist = []
+## Enables `serde::Serialize` and `serde::Deserialize` on design tokens and themes.
+serde = ["dep:serde", "egui/serde"]
+## Enables real GPU Dual-Kawase backdrop blur + Apple Liquid Glass WGSL optics on `wgpu 30` (`eframe+wgpu` & own-loop `egui-wgpu`).
+blur-wgpu = ["dep:wgpu", "dep:egui-wgpu", "dep:bytemuck"]
+## Enables live-framebuffer grab-pass backdrop blur on `glow 0.17` (`eframe+glow`) via `backdrop-blur-glow`.
+blur-glow = ["dep:backdrop-blur-core", "dep:backdrop-blur-glow", "dep:egui_glow", "dep:glow"]
+
+[dependencies]
+egui = "0.37.0"
+serde = { version = "1.0", optional = true, features = ["derive"] }
+wgpu = { version = "30.0", optional = true, default-features = false }
+egui-wgpu = { version = "0.37.0", optional = true }
+bytemuck = { version = "1.25", optional = true, features = ["derive"] }
+backdrop-blur-core = { version = "0.2.0", optional = true }
+backdrop-blur-glow = { version = "0.2.0", optional = true }
+egui_glow = { version = "0.37.0", optional = true }
+glow = { version = "0.17", optional = true }

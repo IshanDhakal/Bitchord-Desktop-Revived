@@ -1837,9 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "egui-prismglass"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f144a0b2a0811c8b5dd9e48690adec8fdeab1154ac3e543c90c9866ac885f87"
+version = "0.5.0"
 dependencies = [
  "backdrop-blur-core",
  "backdrop-blur-glow",
