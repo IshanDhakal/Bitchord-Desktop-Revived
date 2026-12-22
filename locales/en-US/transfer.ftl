@@ -14,6 +14,14 @@ transfer-looking-up = Looking it up…
 transfer-start = Start transfer
 transfer-sign-in-liked = Sign in to Spotify to copy your Liked Songs.
 transfer-listen-while-running = You can keep listening while it runs.
+transfer-pick-playlist = Select playlists to copy, or paste a Spotify playlist link.
+transfer-start-batch = Start { $count } transfers
+transfer-batch-destination = Each playlist gets a separate private playlist. Spotify Liked Songs goes to YouTube Music Liked Music.
+transfer-batch-sequence = Transfers run one at a time and pause when a match needs review.
+transfer-batch-pending = { $count ->
+    [one] 1 transfer queued
+   *[other] { $count } transfers queued
+    }
 transfer-playlist = Playlist
 # Spotify's list of the songs you liked, as it shows among your playlists.
 transfer-liked-songs = Liked Songs
@@ -60,6 +68,8 @@ transfer-leave-out = Leave it out
 transfer-pick-or-play = Click a song to use it. Click a cover to play it.
 transfer-back = Back to transfer
 transfer-another = Transfer another
+transfer-open-playlist-part = Open part { $part }
+transfer-batch-complete = Batch transfer complete
 transfer-already-liked = Already liked
 transfer-skipped-review = Skipped in review
 transfer-not-on-youtube = Not on YouTube Music
@@ -73,6 +83,7 @@ transfer-reading = Reading
 transfer-paused = Paused
 transfer-checking = Checking
 transfer-stopped-status = Stopped
+transfer-numbered-label = { $label } ({ $count })
 transfer-short-title = Spotify transfer
 transfer-sidebar-review-tip = Some songs need a look before they're added
 transfer-failed-notice = The Spotify transfer stopped. Open it to try again
