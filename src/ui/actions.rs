@@ -451,6 +451,7 @@ impl App {
                     self.backend.request(Req::SaveToLibrary { target, save });
                 }
             }
+            Action::SpeedDial(target, pin) => self.backend.request(Req::SpeedDial { target, pin }),
             Action::Subscribe(on) => {
                 if !self.logged_in {
                     self.toast(tr!("status-sign-in-subscribe"));

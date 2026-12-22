@@ -182,6 +182,8 @@ pub enum Req {
     SetCollaboration { info: ytm::Collaboration, change: ytm::CollabChange },
     /// A song (to Library › Songs), an album or someone else's playlist.
     SaveToLibrary { target: Target, save: bool },
+    /// Pin a Listen again item to the Speed dial (`pin`), or unpin it.
+    SpeedDial { target: Target, pin: bool },
     /// Save one of your playlist's sort orders to it ([`PlaylistSort::actions`]).
     SortPlaylist { id: String, actions: serde_json::Value },
     Subscribe { channel_id: String, on: bool },
@@ -247,6 +249,8 @@ impl Req {
             Req::SetCollaboration { .. } => "Collaboration",
             Req::SaveToLibrary { save: true, .. } => tr!("ui-save-library"),
             Req::SaveToLibrary { save: false, .. } => tr!("ui-remove-library"),
+            Req::SpeedDial { pin: true, .. } => tr!("widget-pin-speed-dial"),
+            Req::SpeedDial { pin: false, .. } => tr!("widget-unpin-speed-dial"),
             Req::SortPlaylist { .. } => "Sort playlist",
             Req::Subscribe { .. } => tr!("ui-subscribe"),
             Req::SetCookie(_) => tr!("nav-sign-in"),
@@ -606,6 +610,8 @@ pub enum Resp {
     LoggedIn(bool),
     /// A past search left the account's history; the list already shows it gone.
     SearchForgotten,
+    /// A Speed dial pin taken (true) or removed (false).
+    SpeedDialChanged { pinned: bool },
     Error(String),
     /// A page's load (`Backend::request_load`) answered `Error`: that answer, with the
     /// load it was for, so a late one ends only its own page's wait.
@@ -650,6 +656,7 @@ impl Resp {
                 | Resp::RemoveFailed { .. }
                 | Resp::Artist(_)
                 | Resp::Link { .. }
+                | Resp::SpeedDialChanged { .. }
                 | Resp::Subscribed { .. }
         )
     }
@@ -2171,6 +2178,10 @@ impl Backend {
                         }
                         Target::Artist(_) => anyhow::bail!("an artist isn't saved to the library"),
                     }
+                }
+                Req::SpeedDial { target, pin } => {
+                    ytm::set_speed_dial(api, &target, pin).await?;
+                    Resp::SpeedDialChanged { pinned: pin }
                 }
                 // A failure is answered too, so the Sort button comes back.
                 Req::SortPlaylist { id, actions } => match ytm::sort_playlist(api, &id, actions).await {

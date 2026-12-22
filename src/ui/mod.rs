@@ -235,6 +235,8 @@ pub enum Action {
     PreviewAlbumCover(Vec<crate::model::Thumb>),
     /// A song (to Library › Songs), an album or someone else's playlist: saved (true) or removed.
     SaveToLibrary(Target, bool),
+    /// Pin a Listen again card to the Speed dial (true), or unpin it.
+    SpeedDial(Target, bool),
     /// Subscribe to the open artist (true), or unsubscribe.
     Subscribe(bool),
     OpenNowPlaying(bool),
