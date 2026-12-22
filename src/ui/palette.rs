@@ -99,7 +99,7 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-fn sections() -> [(&'static str, SettingsTab); 40] {
+fn sections() -> [(&'static str, SettingsTab); 41] {
     use SettingsTab::*;
     [
         (tr!("settings-playback"), Playback),
@@ -114,6 +114,7 @@ fn sections() -> [(&'static str, SettingsTab); 40] {
         ("Source priority", Sources),
         ("Add a custom provider", Sources),
         ("Bitchord addons", Sources),
+        ("Monochrome servers", Sources),
         ("Lyrics", Lyrics),
         (tr!("settings-appearance"), Appearance),
         ("Artist pages", Appearance),

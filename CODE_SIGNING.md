@@ -34,7 +34,7 @@ ships with both features disabled.
 BitChord only talks to the services it needs to play your music:
 
 - **YouTube Music and Google** (`music.youtube.com`, `youtube.com`, `googlevideo.com`, `accounts.google.com`) for browsing, playback, likes, playlists and sign-in. Your sign-in cookie stays on your PC.
-- **Music sources you configure** — the JioSaavn provider, BitChord addons and any custom provider URL — for the hi-res, lossless and Atmos copies they carry.
+- **Music sources you configure** — JioSaavn and Monochrome providers, BitChord addons and any custom provider URL — for the hi-res, lossless and Atmos copies they carry.
 - **Lyrics providers** (`lyrics.api.dacubeking.com`, `unison.betterlyrics.org`, `lrc.red`, `lyrics.paxsenix.org`, the LyricsPlus mirrors, `genius.com`) receive the song's title, artist and IDs to find synced lyrics.
 - **Apple Music's catalog** (`music.apple.com`, `amp-api.music.apple.com`) is queried for a song's animated cover.
 - **The jam relay** (`api.bitchord.kushagrasingh.in`, or the server you set in Settings) relays Listen Together control messages — song IDs and positions, never audio, and only while you're in a room.

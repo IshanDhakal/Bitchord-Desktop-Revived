@@ -26,11 +26,10 @@ the truth.
 
 ## What bootstrap installs
 
-- Rust via rustup, `--profile minimal`, into `~/.cargo`, plus the `clippy`
-  component (the lint gate is part of every hand-over; the minimal profile
-  alone doesn't carry it — a missing-component `cargo clippy` has stalled a
-  session before). A pinned toolchain (rust-toolchain.toml) is fetched by
-  rustup on first use, after which
+- Rust via rustup, `--profile minimal`, into `~/.cargo`. A pinned
+  toolchain (rust-toolchain.toml) is fetched by rustup on first use. The
+  minimal profile carries no clippy: a lint run needs
+  `rustup component add clippy` once per session, after which
   `cargo clippy --locked --all-targets -- -D warnings` runs like a check.
 - `gh` into `~/.local/bin` (env.sh puts it on PATH). There is no GitHub
   token in the sandbox: any gh command that needs auth won't run. For
@@ -76,19 +75,6 @@ the truth.
   has been spent hunting a system `libssl.so.3` and hand-setting
   `OPENSSL_DIR`/`OPENSSL_NO_VENDOR` — nothing here needs them; let it
   vendor and get on with it.
-- **A system `libcrypto.a` can hijack the vendored one at the test link.**
-  This cargo embeds the static lib a `cargo:rustc-link-lib` names into the
-  rlib, resolving the name against its `-L` paths — and `env.sh` puts
-  `-L /usr/lib/x86_64-linux-gnu` on the line. On an image that ships
-  `libssl-dev`, that finds the *system* `libcrypto.a` (Debian builds it
-  with zstd and comp enabled), so `openssl-sys` embeds it instead of the
-  vendored build and `cargo test` dies at the bin's link with undefined
-  `ZSTD_*` symbols — while `cargo clippy`/`cargo check` pass, because
-  they never link. CI is unaffected (it runs without `env.sh`'s
-  RUSTFLAGS). The fix that works without touching `env.sh`: copy the
-  freshly built vendored archives into the prefix that is searched first —
-  `cp target/debug/build/openssl-sys/*/out/openssl-build/install/lib/lib{crypto,ssl}.a ~/gtk-local/usr/lib/x86_64-linux-gnu/`
-  — then `cargo clean -p openssl-sys` and rerun.
 - **The workspace filesystem is 9p.** File leases don't work on it, so the
   AppImage file-lease test can never pass here. That failure is the
   environment, not the code — skip it and note that in the PR.
@@ -131,15 +117,6 @@ the truth.
   bootstrap ~3–5 min; cold `cargo test --no-run` on the order of ten
   minutes; `cargo check --tests` a couple of minutes after that. Never
   `cargo clean` to fix a slow build.
-- **The disk is small; a session that builds starts by clearing what it can.**
-  Safe to clear: `/tmp` (`rm -rf /tmp/*` — nothing there survives anyway),
-  `pip cache purge`, `npm cache clean --force`, `apt-get clean` where the
-  user can run it, and the browser tool caches (`~/.cache/ms-playwright`,
-  `~/.cache/puppeteer` — over 1 GB together on one image). A clippy pass
-  and then a test pass leave about 5 GB of `target/` behind (both profiles
-  coexist there), on top of the toolchain and `~/gtk-local`. Never free
-  space by deleting `target/` mid-session: the rebuild costs more time
-  than the space it frees.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
   missing .so deps by `ldd`, into ~/gtk-local) or stick to

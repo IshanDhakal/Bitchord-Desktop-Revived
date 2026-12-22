@@ -23,7 +23,7 @@
 - `src/audio.rs` the rodio engine; `src/audio/` the EQ, limiter, tempo
   (speed with the pitch kept or not), the visualizer's spectrum tap, and
   Windows' exclusive outputs (WASAPI, ASIO).
-- `src/providers.rs` the JioSaavn stand-in (Mochy's
+- `src/providers.rs` JioSaavn and Monochrome stand-ins (Mochy's
   TrackMatcher matching), `src/hires.rs` the hi-res addon protocol (the
   same one the Android app's module sources speak), `src/sources.rs` the
   user's own sources file — each with YouTube as the fallback.

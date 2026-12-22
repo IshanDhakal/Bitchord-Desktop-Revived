@@ -3653,12 +3653,16 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
                 setting_row(ui, kind.label(), Some(source_blurb(kind)), |ui| {
                     let mut on = match kind {
                         crate::backend::MusicSource::Addons => app.addons_on,
+                        crate::backend::MusicSource::MonoServers => app.mono_servers_on,
+                        crate::backend::MusicSource::Monochrome => app.monochrome,
                         crate::backend::MusicSource::JioSaavn => app.jiosaavn,
                         crate::backend::MusicSource::Youtube => app.youtube_on,
                     };
                     if toggle(ui, &mut on, kind.label()).changed() {
                         match kind {
                             crate::backend::MusicSource::Addons => app.addons_on = on,
+                            crate::backend::MusicSource::MonoServers => app.mono_servers_on = on,
+                            crate::backend::MusicSource::Monochrome => app.monochrome = on,
                             crate::backend::MusicSource::JioSaavn => app.jiosaavn = on,
                             crate::backend::MusicSource::Youtube => app.youtube_on = on,
                         }
@@ -3680,6 +3684,29 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
                     }
                 });
             });
+            // The built-in streamer's check, under its own row: its own unit in a search.
+            if kind == crate::backend::MusicSource::Monochrome && filter_show(ui, "Monochrome test connection") {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let slot = app.monochrome_test.clone();
+                    let state = slot.lock().unwrap().clone();
+                    if matches!(state, Some(None)) {
+                        ui.add_space(ui.available_width().min(76.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spinner();
+                        });
+                    } else if pill(ui, tr!("settings-test"), None, false).clicked() {
+                        *slot.lock().unwrap() = Some(None);
+                        let (slot, http) = (slot, app.backend.http());
+                        app.backend.spawn(async move {
+                            let (good, msg) = crate::providers::probe_monochrome(&http, crate::providers::MONO_STREAMER).await;
+                            *slot.lock().unwrap() = Some(Some((good, msg)));
+                        });
+                    }
+                });
+                test_line(ui, &app.monochrome_test.lock().unwrap().clone());
+                ui.add_space(10.0);
+            }
             // JioSaavn's own settings, under its row the same way: its stream quality and
             // its check, one unit in a search. Which quality plays is the row's say above.
             if kind == crate::backend::MusicSource::JioSaavn && filter_show(ui, "JioSaavn stream quality test connection") {
@@ -3726,20 +3753,23 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
 fn source_blurb(kind: crate::backend::MusicSource) -> &'static str {
     match kind {
         crate::backend::MusicSource::Addons => "The Bitchord addon servers below: links that serve hi-res copies of songs, the same ones the BitChord Android app takes.",
+        crate::backend::MusicSource::MonoServers => "Monochrome-format servers you've added below. A link's kind is found when its first search runs.",
+        crate::backend::MusicSource::Monochrome => "Monochrome's own track streamer: lossless FLAC, no account needed, no setup.",
         crate::backend::MusicSource::JioSaavn => "JioSaavn's catalog in AAC up to 320 kbps, no account needed. Strongest on Indian music; it misses many big international labels.",
         crate::backend::MusicSource::Youtube => "YouTube Music itself, where every song ends up when the sources above it have no copy. Switching it off leaves only the sources above.",
     }
 }
 
-/// Adding a custom provider: whatever is pasted is asked in the Bitchord addon
-/// protocol, and the link is added when it answers, with the format's verdict (its Test,
-/// which asks for real search results) on its own line. When it plays for a song is the
-/// priority list's say.
+/// Adding a custom provider, one button for both formats: whatever is pasted is asked in
+/// the Bitchord addon protocol and in the Monochrome protocol at the same time, and the
+/// link is added wherever it answered — both, if both speak it — with each format's
+/// verdict (its Test, which asks for real search results) on its own line. Which of them
+/// wins for a song is the priority list's say.
 fn settings_provider_add(app: &mut App, ui: &mut Ui) {
     settings_section(ui, "Add a custom provider", None, None, |ui| {
-        let desc = "Paste an addon server's link and BitChord tries it as a Bitchord addon, adding it when it answers. The verdict tells you whether search really works there.";
-        let adding_text = format!("Addon links {desc}");
-        setting_row(ui, "Addon links", Some(desc), |ui| {
+        let desc = "Paste an addon server's link and BitChord tries it as a Bitchord addon and as a Monochrome server at the same time, adding it to the formats that answer. Each verdict tells you whether search really works there.";
+        let adding_text = format!("One link, both formats {desc}");
+        setting_row(ui, "One link, both formats", Some(desc), |ui| {
             if !app.provider_adding && pill(ui, "+  Add a custom provider", None, false).clicked() {
                 app.provider_adding = true;
                 app.provider_focus = true;
@@ -3763,14 +3793,14 @@ fn settings_provider_add(app: &mut App, ui: &mut Ui) {
                     *slot.lock().unwrap() = Some(None);
                     let (slot, http, link) = (slot.clone(), app.backend.http(), typed.clone());
                     app.backend.spawn(async move {
-                        let bitchord = crate::hires::probe_link(&link, &http).await;
-                        *slot.lock().unwrap() = Some(Some(ProviderVerdicts { bitchord: Some((bitchord.good(), bitchord.message().to_owned())) }));
+                        let (bitchord, mono) = tokio::join!(crate::hires::probe_link(&link, &http), crate::providers::probe_monochrome(&http, &link));
+                        *slot.lock().unwrap() = Some(Some(ProviderVerdicts { bitchord: Some((bitchord.good(), bitchord.message().to_owned())), mono: Some(mono) }));
                     });
                 }
                 if typed.is_empty() {
                     ui.label(RichText::new("Paste a link, then Add. Enter works too.").font(theme::regular(12.5)).color(theme::text_faint()));
                 } else if running {
-                    ui.label(RichText::new("Asking the server…").font(theme::regular(12.5)).color(theme::text_faint()));
+                    ui.label(RichText::new("Asking both formats…").font(theme::regular(12.5)).color(theme::text_faint()));
                 }
             });
             // Enter in the field adds, the same as the button.
@@ -3782,8 +3812,8 @@ fn settings_provider_add(app: &mut App, ui: &mut Ui) {
                         *slot.lock().unwrap() = Some(None);
                         let (slot, http, link) = (slot, app.backend.http(), link);
                         app.backend.spawn(async move {
-                            let bitchord = crate::hires::probe_link(&link, &http).await;
-                            *slot.lock().unwrap() = Some(Some(ProviderVerdicts { bitchord: Some((bitchord.good(), bitchord.message().to_owned())) }));
+                            let (bitchord, mono) = tokio::join!(crate::hires::probe_link(&link, &http), crate::providers::probe_monochrome(&http, &link));
+                            *slot.lock().unwrap() = Some(Some(ProviderVerdicts { bitchord: Some((bitchord.good(), bitchord.message().to_owned())), mono: Some(mono) }));
                         });
                     }
                 }
@@ -3799,6 +3829,9 @@ fn settings_provider_add(app: &mut App, ui: &mut Ui) {
             if let Some((good, msg)) = &v.bitchord {
                 ui.label(RichText::new(verdict_line("Bitchord addon", *good, msg)).font(theme::regular(12.5)).color(if *good { theme::GREEN } else { theme::RED }));
             }
+            if let Some((good, msg)) = &v.mono {
+                ui.label(RichText::new(verdict_line("Monochrome", *good, msg)).font(theme::regular(12.5)).color(if *good { theme::GREEN } else { theme::RED }));
+            }
         }
     });
 }
@@ -3812,8 +3845,8 @@ fn verdict_line(format: &str, good: bool, msg: &str) -> String {
     }
 }
 
-/// The verdicts of the add-probe while the row is open — and the moment it's in, the
-/// link joins the addon list, the row closes and the verdict stays below.
+/// The verdicts of the add-probe while the row is open — and the moment they're in, the
+/// link joins every format that answered, the row closes and the verdicts stay below.
 fn provider_verdicts(app: &mut App, ui: &mut Ui, typed: &str, state: &Option<Option<ProviderVerdicts>>) {
     let Some(Some(v)) = state else { return };
     let link = typed.to_owned();
@@ -3826,8 +3859,16 @@ fn provider_verdicts(app: &mut App, ui: &mut Ui, typed: &str, state: &Option<Opt
         app.hires_enabled.push(true);
         added = true;
     }
+    if let Some((good, _)) = &v.mono
+        && *good
+        && !app.mono_servers.iter().any(|s| s.trim() == link)
+    {
+        app.mono_servers.push(link.clone());
+        added = true;
+    }
     if added {
         app.backend.set_hires_source(&live_sources(app));
+        app.backend.set_monochrome_servers(&live_mono_servers(app));
         app.apply_sources();
     }
     app.provider_last = Some(v.clone());
@@ -3836,14 +3877,88 @@ fn provider_verdicts(app: &mut App, ui: &mut Ui, typed: &str, state: &Option<Opt
     if let Some((good, msg)) = &v.bitchord {
         ui.label(RichText::new(verdict_line("Bitchord addon", *good, msg)).font(theme::regular(12.5)).color(if *good { theme::GREEN } else { theme::RED }));
     }
+    if let Some((good, msg)) = &v.mono {
+        ui.label(RichText::new(verdict_line("Monochrome", *good, msg)).font(theme::regular(12.5)).color(if *good { theme::GREEN } else { theme::RED }));
+    }
 }
 
-/// The providers already added: the Bitchord addons, each row with its Test and its
-/// switch; removing is the ×. New ones come from the one button above.
+/// The providers already added: the Bitchord addons, then the Monochrome servers, each
+/// row with its Test and its switch; removing is the ×. New ones come from the one
+/// button above, which asks both formats at once.
 fn settings_sources_lists(app: &mut App, ui: &mut Ui) {
     settings_section(ui, "Bitchord addons", None, Some("Addon servers that serve hi-res copies of songs. A switched-off addon keeps its place in the list, but no song is looked up on it."), |ui| {
         bitchord_addons_editor(app, ui);
     });
+    settings_section(ui, "Monochrome servers", None, Some("Monochrome-format servers you've added, tried before Monochrome's own streamer — they were added for a reason. A site's link is read for the server it plays from. New servers come from \"Add a custom provider\" above, which asks both formats at once."), |ui| {
+        mono_servers_editor(app, ui);
+    });
+}
+
+/// The Monochrome server list: one line per server with its Test. The built-in track
+/// streamer has its own row in the priority list and isn't listed here. Test asks the
+/// link whether a server answers there — or, for a Monochrome site's link, reads the
+/// site for the server it plays from ([`crate::providers::probe_monochrome`]). New
+/// servers come from "Add a custom provider" above, which asks both formats at once.
+fn mono_servers_editor(app: &mut App, ui: &mut Ui) {
+    let mut edited = false;
+    let mut remove = None;
+    let row_w = ui.available_width();
+    for i in 0..app.mono_servers.len() {
+        let link = app.mono_servers[i].trim().to_owned();
+        // One server: field, Test and × are one unit in a search.
+        if !filter_show(ui, &format!("Monochrome server {link} test")) {
+            continue;
+        }
+        ui.allocate_ui_with_layout(vec2(row_w, 42.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if widgets::icon_button(ui, icon::X, 14.0, "Remove server", false).clicked() {
+                remove = Some(i);
+            }
+            mono_test_button(app, ui, &link);
+            let field_w = ui.available_width().max(120.0);
+            ui.allocate_ui_with_layout(vec2(field_w, 42.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(field_w);
+                ui.set_max_width(field_w);
+                if super::text_field(ui, "", &mut app.mono_servers[i], false, "https://monochrome.example").changed() {
+                    edited = true;
+                }
+            });
+        });
+        let state = app.mono_tests.get(&link).and_then(|s| s.lock().unwrap().clone());
+        test_line(ui, &state);
+        ui.add_space(6.0);
+    }
+    if let Some(i) = remove {
+        let gone = app.mono_servers.remove(i);
+        app.mono_tests.remove(gone.trim());
+        edited = true;
+    }
+    if edited {
+        app.backend.set_monochrome_servers(&live_mono_servers(app));
+    }
+}
+
+/// The Test pill for one Monochrome server link (saved or still being typed).
+fn mono_test_button(app: &mut App, ui: &mut Ui, link: &str) {
+    if link.is_empty() {
+        ui.allocate_exact_size(vec2(64.0, 34.0), Sense::hover());
+        return;
+    }
+    let slot = app.mono_tests.entry(link.to_owned()).or_default().clone();
+    let state = slot.lock().unwrap().clone();
+    if matches!(state, Some(None)) {
+        ui.allocate_ui_with_layout(vec2(64.0, 34.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+            ui.spinner();
+        });
+        return;
+    }
+    if pill(ui, tr!("settings-test"), None, false).clicked() {
+        *slot.lock().unwrap() = Some(None);
+        let (slot, http, link) = (slot, app.backend.http(), link.to_owned());
+        app.backend.spawn(async move {
+            let (good, msg) = crate::providers::probe_monochrome(&http, &link).await;
+            *slot.lock().unwrap() = Some(Some((good, msg)));
+        });
+    }
 }
 
 /// The verdict line under a Test: green when the probe reached a working server, red
@@ -3853,6 +3968,11 @@ fn test_line(ui: &mut Ui, state: &Option<Option<(bool, String)>>) {
     let color = if *good { theme::GREEN } else { theme::RED };
     let label = if *good { format!("{msg}") } else { format!("Didn't work: {msg}") };
     ui.label(RichText::new(label).font(theme::regular(12.5)).color(color));
+}
+
+/// The Monochrome servers as one newline-separated list, the way the backend reads them.
+fn live_mono_servers(app: &App) -> String {
+    app.mono_servers.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 /// Settings › General › Updates: the channel to take them from, and a check on demand.

@@ -1022,7 +1022,7 @@ const RADIO_MIN: usize = 4;
 /// with an upgrade in the background than waiting on a cold addon resolve.
 const HIRES_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// The background upgrade runs with sound already playing, so it can afford the slower
-/// window a cold addon resolve needs; nothing waits on this but the swap itself.
+/// window a cold addon or Monochrome resolve needs; nothing waits on this but the swap itself.
 const UPGRADE_WAIT: std::time::Duration = std::time::Duration::from_secs(26);
 const DIRECT_PROVIDER_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The addon upgrade's own window, past the provider one: a manifest rendition is
@@ -1225,7 +1225,8 @@ pub struct Backend {
     pending_commit: Arc<std::sync::Mutex<PendingCommits>>,
     /// Wakes a Lossless choice waiting for a conflicting pending upgrade to settle.
     pending_changed: Arc<tokio::sync::Notify>,
-    /// Music providers, ported from Mochy-Music: JioSaavn's AAC.
+    /// Music providers, ported from Mochy-Music: Monochrome's FLAC and JioSaavn's AAC.
+    monochrome: Arc<providers::Monochrome>,
     jiosaavn: Arc<providers::JioSaavn>,
     /// The sources before YouTube, in the order Settings › Music sources lists them,
     /// with each one's switch: the first one that has the song plays its copy.
@@ -1307,7 +1308,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, discord_profile, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, discord_profile, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -3283,7 +3284,7 @@ impl Backend {
             Box::pin(async move {
                 let (media, refreshed_format, refreshed_size) = match selection {
                     Some(RefreshSelection::Provider(provider)) => {
-                        let (url, format, size) = provider.refresh(&this.http()).await?;
+                        let (url, format, size) = provider.refresh(&this.http(), &this.monochrome).await?;
                         (stream::Media::File(url), format, size)
                     }
                     Some(RefreshSelection::Addon(addon)) => {
@@ -3478,13 +3479,14 @@ impl Backend {
             // Snapshotted first: the read guard must not live across the awaits below.
             let sources = self.sources.read().unwrap().clone();
             let has_addons = !self.hires.read().unwrap().is_empty();
+            let has_mono_servers = self.monochrome.has_added_servers();
             let has_fallback = youtube || sources.iter().any(|&(kind, on)| on && !matches!(kind, MusicSource::Addons | MusicSource::Youtube));
             let lookup = if prefetch { hires::Lookup::Prefetch } else if has_fallback || !failed.is_empty() { hires::Lookup::Playback } else { hires::Lookup::Startup };
             for (i, &(kind, on)) in sources.iter().enumerate() {
                 if !on || kind == MusicSource::Youtube || failed.contains(&kind) {
                     continue;
                 }
-                let has_fallback_after = has_runnable_fallback_after(youtube, &sources[i + 1..], failed, has_addons);
+                let has_fallback_after = has_runnable_fallback_after(youtube, &sources[i + 1..], failed, has_addons, has_mono_servers);
                 let provider_wait = if has_fallback_after { DIRECT_PROVIDER_WAIT } else { UPGRADE_WAIT };
                 let started = std::time::Instant::now();
                 let found = match kind {
@@ -3500,6 +3502,8 @@ impl Backend {
                         }
                         found
                     }
+                    MusicSource::MonoServers => tokio::time::timeout(provider_wait, self.from_mono(providers::Which::Added, track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                    MusicSource::Monochrome => tokio::time::timeout(provider_wait, self.from_mono(providers::Which::Builtin, track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
                     MusicSource::JioSaavn => tokio::time::timeout(provider_wait, self.from_jiosaavn(track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
                     MusicSource::Youtube => continue,
                 };
@@ -3774,6 +3778,14 @@ impl Backend {
             selection: Some(RefreshSelection::Addon(found.selection)),
             fallback,
         }
+    }
+
+    /// Monochrome's copy of `track` from the servers `which` names: the ones the
+    /// listener added, or its own track streamer. `None`: it has none — a miss rather
+    /// than a fault.
+    async fn from_mono(&self, which: providers::Which, track: &Track) -> Option<ResolvedStream> {
+        let http = self.http();
+        self.monochrome.find_on(&http, which, &providers::Query::of(track)).await.ok().flatten().map(provider_stream)
     }
 
     /// JioSaavn's copy of `track`, `None` when it has none (a miss, not a fault).
@@ -4140,7 +4152,8 @@ impl Backend {
     }
 
     /// After playback starts, opportunistically look for a finer copy from the
-    /// configured music sources (addons or JioSaavn) and upgrade the playing stream in
+    /// configured music sources (addons, Monochrome servers the listener added,
+    /// Monochrome's built-in streamer, or JioSaavn) and upgrade the playing stream in
     /// place. Prepare useful answers as they arrive. A cold addon can still
     /// improve the copy later if it offers a higher quality tier.
     async fn try_upgrade_hires(&self, video_id: &str, generation: u64, track: &Track, request: UpgradeRequest) -> bool {
@@ -4223,6 +4236,8 @@ impl Backend {
                     return;
                 }
                 let found = match kind {
+                    MusicSource::MonoServers => tokio::time::timeout(UPGRADE_WAIT, this.from_mono(providers::Which::Added, &track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                    MusicSource::Monochrome => tokio::time::timeout(UPGRADE_WAIT, this.from_mono(providers::Which::Builtin, &track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
                     MusicSource::JioSaavn => tokio::time::timeout(UPGRADE_WAIT, this.from_jiosaavn(&track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
                     MusicSource::Youtube | MusicSource::Addons => return,
                 };
@@ -4454,6 +4469,12 @@ impl Backend {
     /// lives in the sources list (`set_sources`).
     pub fn set_saavn_quality(&self, quality: providers::SaavnQuality) {
         self.jiosaavn.set_quality(quality);
+    }
+
+    /// Point Monochrome at the servers saved as `url|kind|name` lines (empty: just the
+    /// built-in streamer); its switch lives in the sources list.
+    pub fn set_monochrome_servers(&self, servers: &str) {
+        self.monochrome.set_servers(servers);
     }
 
     /// The sources before YouTube, in the order their Settings rows list them, each with
@@ -4789,7 +4810,7 @@ enum Source {
     SafariHls,
     /// The listener's own addon server (see `hires`).
     HiRes,
-    /// A music provider (see `providers`): JioSaavn.
+    /// A music provider (see `providers`): Monochrome or JioSaavn.
     Provider(MusicSource),
 }
 
@@ -4828,6 +4849,10 @@ enum Found {
 pub enum MusicSource {
     /// The listener's Bitchord addon servers, shared as links (see `hires`).
     Addons,
+    /// Monochrome-format servers the listener added (see `providers::Monochrome`).
+    MonoServers,
+    /// Monochrome's own track streamer, which needs no setup.
+    Monochrome,
     /// JioSaavn's catalog, AAC up to 320 kbps.
     JioSaavn,
     /// YouTube Music itself: the fallback everything ends at.
@@ -4835,12 +4860,14 @@ pub enum MusicSource {
 }
 
 impl MusicSource {
-    pub const ALL: [MusicSource; 3] = [Self::Addons, Self::JioSaavn, Self::Youtube];
+    pub const ALL: [MusicSource; 5] = [Self::Addons, Self::MonoServers, Self::Monochrome, Self::JioSaavn, Self::Youtube];
 
     /// The row's saved key.
     pub fn key(self) -> &'static str {
         match self {
             Self::Addons => "addons",
+            Self::MonoServers => "mono_servers",
+            Self::Monochrome => "mono",
             Self::JioSaavn => "jiosaavn",
             Self::Youtube => "youtube",
         }
@@ -4854,6 +4881,8 @@ impl MusicSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Addons => "Bitchord addons",
+            Self::MonoServers => "Monochrome servers",
+            Self::Monochrome => "Monochrome",
             Self::JioSaavn => "JioSaavn",
             Self::Youtube => "YouTube Music",
         }
@@ -4867,25 +4896,27 @@ fn allow_direct_sources(disable_direct: bool, youtube_on: bool) -> bool {
     !disable_direct || !youtube_on
 }
 
-fn can_run_source(kind: MusicSource, has_addons: bool) -> bool {
+fn can_run_source(kind: MusicSource, has_addons: bool, has_mono_servers: bool) -> bool {
     match kind {
         MusicSource::Addons => has_addons,
-        MusicSource::JioSaavn => true,
+        MusicSource::MonoServers => has_mono_servers,
+        MusicSource::Monochrome | MusicSource::JioSaavn => true,
         MusicSource::Youtube => false,
     }
 }
 
 /// Only count later enabled sources that actually have configured targets to run, so
-/// an unconfigured Addons row doesn't truncate the active provider's wait budget.
+/// unconfigured Addons or MonoServers rows don't truncate the active provider's wait budget.
 fn has_runnable_fallback_after(
     youtube: bool,
     rest: &[(MusicSource, bool)],
     failed: &[MusicSource],
     has_addons: bool,
+    has_mono_servers: bool,
 ) -> bool {
     youtube
         || rest.iter().any(|&(k, later_on)| {
-            later_on && !failed.contains(&k) && can_run_source(k, has_addons)
+            later_on && !failed.contains(&k) && can_run_source(k, has_addons, has_mono_servers)
         })
 }
 
@@ -4898,10 +4929,10 @@ impl Backend {
     }
 }
 
-/// The order and switches a fresh install starts with: the addons on, JioSaavn off
-/// until it's wanted, YouTube under everything.
-pub const DEFAULT_SOURCES: [(MusicSource, bool); 3] =
-    [(MusicSource::Addons, true), (MusicSource::JioSaavn, false), (MusicSource::Youtube, true)];
+/// The order and switches a fresh install starts with: the addons on, Monochrome and
+/// JioSaavn off until they're wanted, YouTube under everything.
+pub const DEFAULT_SOURCES: [(MusicSource, bool); 5] =
+    [(MusicSource::Addons, true), (MusicSource::MonoServers, false), (MusicSource::Monochrome, false), (MusicSource::JioSaavn, false), (MusicSource::Youtube, true)];
 
 /// A provider's answer, as the playback pipeline takes it: their CDN takes byte ranges
 /// by header, and the quality the player shows comes from the `Info` they build.
@@ -5745,14 +5776,12 @@ mod source_upgrade_tests {
     }
 
     #[test]
-    fn fallback_after_ignores_unconfigured_addons() {
-        let rest = [(MusicSource::Addons, true), (MusicSource::Youtube, false)];
-        assert!(!has_runnable_fallback_after(false, &rest, &[], false));
-        assert!(has_runnable_fallback_after(false, &rest, &[], true));
-        assert!(has_runnable_fallback_after(true, &rest, &[], false));
-        assert!(!has_runnable_fallback_after(false, &rest, &[MusicSource::Addons], true));
-        // JioSaavn needs no setup, so its row is a runnable fallback on its own.
-        let jiosaavn = [(MusicSource::JioSaavn, true), (MusicSource::Youtube, false)];
-        assert!(has_runnable_fallback_after(false, &jiosaavn, &[], false));
+    fn fallback_after_ignores_unconfigured_addons_and_mono_servers() {
+        let rest = [(MusicSource::MonoServers, true), (MusicSource::Addons, true), (MusicSource::Youtube, false)];
+        assert!(!has_runnable_fallback_after(false, &rest, &[], false, false));
+        assert!(has_runnable_fallback_after(false, &rest, &[], true, false));
+        assert!(has_runnable_fallback_after(false, &rest, &[], false, true));
+        assert!(has_runnable_fallback_after(true, &rest, &[], false, false));
+        assert!(!has_runnable_fallback_after(false, &rest, &[MusicSource::Addons], true, false));
     }
 }
