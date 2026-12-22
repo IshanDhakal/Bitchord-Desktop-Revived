@@ -917,7 +917,7 @@ mod tests {
         use std::path::Path;
 
         let original = [OsString::from("--show"), OsString::from("bitchord://jam/a'b $c"), OsString::from_vec(vec![0xff])];
-        let args = crate::renderer::retry_args(original.into_iter());
+        let args = crate::renderer::retry_args(original.into_iter(), crate::renderer::Renderer::OpenGl);
         const CHILD: &str = "BITCHORD_TEST_EXEC_ARGS";
         if std::env::var_os(CHILD).is_some() {
             let mut printf_args = vec![OsString::from("%s\\0")];
@@ -929,7 +929,7 @@ mod tests {
             .env(CHILD, "1").output().unwrap();
         assert!(output.status.success());
         let mut expected = b"--show\0bitchord://jam/a'b $c\0\xff\0".to_vec();
-        expected.extend_from_slice(crate::renderer::RETRY_FLAG.as_bytes());
+        expected.extend_from_slice(crate::renderer::RETRY_OPENGL.as_bytes());
         expected.push(0);
         assert!(output.stdout.ends_with(&expected));
 
