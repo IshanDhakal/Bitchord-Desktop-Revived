@@ -5,8 +5,8 @@
 BitChord Desktop Revived (`bitchord`) is a native desktop music client in
 Rust — `egui`/`eframe` 0.37 for the UI, `rodio`/`symphonia` for audio, an
 opt-in `wgpu` renderer, embedded `wry` WebViews for sign-ins. It plays from
-YouTube Music and the fork's own sources (JioSaavn, Monochrome, hi-res
-addons — lossless FLAC and Dolby Atmos from their manifests), plays out to
+YouTube Music and the fork's own sources (JioSaavn, hi-res addons — lossless
+FLAC and Dolby Atmos from their manifests), plays out to
 AirPlay speakers, recognizes what's playing (a Shazam fingerprint port),
 pairs with the phone apps (Mochy Link, BitChord LAN Connect), and has
 Listen Together / jam sync through its own relay server (`server/`, a
@@ -38,7 +38,7 @@ The workspace starts empty every session: no Rust toolchain, no `gh`, no
 everything the environment needs lives in the repo:
 
 ```bash
-scripts/bootstrap.sh   # once per session, ~3–5 min: Rust, gh, ~/gtk-local
+scripts/bootstrap.sh   # once per session, ~3–5 min: Rust (+ clippy), gh, ~/gtk-local
 . scripts/env.sh       # in EVERY shell that builds or runs the app
 ```
 
@@ -57,17 +57,26 @@ faster recipe, add it to docs/sandbox.md in the same commit.
 ```bash
 cargo check              # type-check — fast, needs no .so files
 cargo check --tests      # also type-check the tests — the quick loop
+cargo clippy --locked --all-targets -- -D warnings   # the lint gate; clippy comes with bootstrap
 cargo test --no-run      # compile tests — needs the .so files from bootstrap
-CARGO_PROFILE_TEST_DEBUG=false cargo test -j1   # compile and run everything (without -j1 the sandbox OOM-kills the final crate's rustc's)
+CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1   # compile and run everything (without -j1 the sandbox OOM-kills the final crate's rustc's)
 cargo test module_name:: # one module's tests
 cargo build              # target/debug/bitchord — run it with env.sh sourced
 ```
+
+The clippy gate above is the CI lint contract: run it before handing work over.
+Bootstrap installs the clippy component itself — the rustup `minimal` profile
+alone doesn't carry it, and `cargo clippy` without it fails with a missing
+component, which has stalled a session.
 
 The Linux build's OpenSSL is vendored — `openssl = { features = ["vendored"] }`
 for native-tls — and compiles from source in ~2 min (perl, cc and make are in
 the image). Don't chase a system `libssl.so.3` or set `OPENSSL_DIR`/
 `OPENSSL_NO_VENDOR` for it: nothing here needs them, and the detour has cost a
-session before (docs/sandbox.md has the detail).
+session before (docs/sandbox.md has the detail). One image quirk that does
+need acting on: a system `libcrypto.a` can hijack the test link with
+undefined `ZSTD_*` symbols — docs/sandbox.md has the fix (copy the vendored
+archives into `~/gtk-local` and `cargo clean -p openssl-sys`).
 
 CI and release builds pass `--locked`, so keep `Cargo.lock` in sync. Tests
 that need the network, a signed-in account or `YTM_*` env vars are

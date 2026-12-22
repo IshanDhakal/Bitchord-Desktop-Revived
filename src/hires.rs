@@ -881,11 +881,7 @@ fn base_url_with(base: &str, segments: &[&str]) -> anyhow::Result<url::Url> {
 /// grace while the rest answer, then played. An upgrade keeps comparing lossless
 /// answers until the deadline. `None` means no source returned a playable copy.
 ///
-/// This speaks only the addon protocol. A link that also runs Monochrome is added to the
-/// Monochrome list too (Settings › Add a custom provider asks a pasted link both ways),
-/// so its Monochrome turn comes from its own row in the source list — asking every
-/// Bitchord addon as Monochrome too would only put the same questions to servers that
-/// answered as Bitchord addons.
+/// This speaks only the addon protocol (see `probe_link`).
 pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
     find_notified(http, sources, track, atmos, deadline, lookup, None).await
 }

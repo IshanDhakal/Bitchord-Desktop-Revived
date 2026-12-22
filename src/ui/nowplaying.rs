@@ -1936,12 +1936,11 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         let hires_playing = app.audio_info.as_ref().is_some_and(|(_, i)| i.lossless() || i.atmos);
         // The upgrade button shows whenever an upgrade could come from somewhere —
         // any of the configured music sources, not just the custom addon URLs, since
-        // Monochrome servers, Monochrome's built-in streamer, and JioSaavn all swap
-        // a YouTube stream in place the same way (see `try_upgrade_hires`).
+        // JioSaavn swaps a YouTube stream in place the same way (see `try_upgrade_hires`).
         let addons_ready = app.addons_on && app.hires_sources.iter().enumerate().any(|(i, s)| {
             !s.trim().is_empty() && app.hires_enabled.get(i).copied().unwrap_or(true)
         });
-        let any_upgrade_source = addons_ready || app.mono_servers_on || app.monochrome || app.jiosaavn;
+        let any_upgrade_source = addons_ready || app.jiosaavn;
         let song_format = app.playing_id().is_some_and(|id| !crate::local::is_local(id)
             && (app.audio_info.as_ref().is_some_and(|(_, i)| i.dolby())
                 || app.backend.song_choice(app.generation, id) != crate::backend::SongChoice::Follow));
