@@ -2969,6 +2969,7 @@ impl eframe::App for App {
             self.set_mini(ctx, on, now);
         }
         self.mini.tick(ctx, now, self.fullscreen);
+        self.mini.snap_after_swipe(ctx, frame, now);
         recognize::tick(self, ctx);
         self.tray_window(ctx, frame);
         crate::tray::finish_interaction();
@@ -3060,7 +3061,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Linux: links asked for this frame are opened with the session's own environment (see `open`).
         let _links = crate::open::DrainLinks(ctx.clone());
@@ -3167,7 +3168,7 @@ impl eframe::App for App {
         }
         // The pill draws itself, its card, its shape and the toast.
         if layout == mini::Layout::Mini && mini::pill_active() {
-            mini::pill(self, ui, now);
+            mini::pill(self, ui, frame, now);
             self.draw_backup_prompt(&ctx, true);
             dev_screenshot(&ctx, now);
             return;
@@ -3367,6 +3368,8 @@ impl eframe::App for App {
                 log::info!("wheel t={:.3} {e:?}", raw.time.unwrap_or(0.0));
             }
         }
+        // A two-finger swipe over the mini player owns the gesture before the playback controls.
+        self.mini.swipe_input(ctx, raw);
         let viewport_h = raw.screen_rect.map_or(800.0, |r| r.height());
         // Ahead of smooth scrolling: the wheel over a cover sets the volume, and over a seek
         // bar seeks, rather than scrolls.

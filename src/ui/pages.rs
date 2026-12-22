@@ -4094,6 +4094,10 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
                 app.mini.set_pinned(ui.ctx(), on);
             }
         });
+        divider(ui);
+        setting_row(ui, tr!("settings-mini-swipe"), Some(tr!("settings-mini-swipe-desc")), |ui| {
+            toggle(ui, &mut app.mini.swipe_to_corner, tr!("settings-mini-swipe"));
+        });
     });
 }
 
