@@ -3646,24 +3646,27 @@ mod tests {
             frame(&mut view, vec![]);
         }
         let at = pos2(100.0, 250.0);
-        let mut press = |view: &mut View, at: Pos2, button| {
+        // A press settles for as many frames as asked after the release — the menu's
+        // rows come in with its morph out of the pointer (BitChord-PC's Menu), so a
+        // click only reaches one once the 0.5 s of it has passed.
+        let mut press = |view: &mut View, at: Pos2, button, settle: usize| {
             frame(view, vec![Event::PointerMoved(at), click(at, button, true)]);
             let r = frame(view, vec![click(at, button, false)]);
-            for _ in 0..5 {
+            for _ in 0..settle {
                 frame(view, vec![]);
             }
             r
         };
-        let Some(s) = press(&mut view, at, PointerButton::Primary).0 else { panic!("a click didn't seek") };
+        let Some(s) = press(&mut view, at, PointerButton::Primary, 5).0 else { panic!("a click didn't seek") };
         let clicked = format!("line {}", (s / 4.0).round());
         // The menu opens at the pointer: its first row is Copy line, the second Copy lyrics.
-        let (seek, copied, _) = press(&mut view, at, PointerButton::Secondary);
+        let (seek, copied, _) = press(&mut view, at, PointerButton::Secondary, 40);
         assert_eq!((seek, copied), (None, None), "a right-click seeks or copies by itself");
-        let (_, copied, text) = press(&mut view, at + vec2(40.0, 20.0), PointerButton::Primary);
+        let (_, copied, text) = press(&mut view, at + vec2(40.0, 20.0), PointerButton::Primary, 5);
         assert_eq!(copied, Some(Copied::Line));
         assert_eq!(text.as_deref(), Some(clicked.as_str()));
-        press(&mut view, at, PointerButton::Secondary);
-        let (_, copied, text) = press(&mut view, at + vec2(40.0, 50.0), PointerButton::Primary);
+        press(&mut view, at, PointerButton::Secondary, 40);
+        let (_, copied, text) = press(&mut view, at + vec2(40.0, 50.0), PointerButton::Primary, 5);
         assert_eq!(copied, Some(Copied::Lyrics));
         let all = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
         assert_eq!(text.as_deref(), Some(all.as_str()));

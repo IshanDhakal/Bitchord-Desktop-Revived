@@ -23,7 +23,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use egui::{Color32, Rect, Shape, Ui, vec2};
+use egui::{Color32, Pos2, Rect, Shape, Ui, pos2, vec2};
 
 use egui_prismglass::blur::BackdropRequest;
 use egui_prismglass::tokens::GlassSurfaceTokens;
@@ -307,11 +307,317 @@ pub fn menu_shell(style: &mut egui::Style) {
 /// painted around the contents at the rect the frame measures, so the blur never frosts
 /// the menu's own rows. The 6 pt takes the margin `Frame::popup` carried, so nothing
 /// moves or resizes — only the material changes.
+///
+/// While it opens and closes the card morphs out of its trigger's bounds and back
+/// ([BitChord-PC's Menu] — see the section below); the rows lay out at the menu's
+/// full size throughout, so nothing reflows while it runs.
 pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    menu.frame(egui::Frame::NONE)
+    let id = menu.get_id();
+    let ctx = menu.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let k = crate::theme::speed();
+    let mut state = if k > 0.0 { ctx.data(|d| d.get_temp::<Morph>(id)) } else { None };
+    let open = egui::Popup::is_id_open(&ctx, id);
+    if k > 0.0
+        && let Some(s) = &mut state
+        && s.closing.is_none()
+        && !open
+    {
+        // the menu stood open last frame and its close has landed since: the collapse
+        // begins this same frame, so the card never blinks out for one
+        s.closing = Some(now);
+    }
+    if let Some(t0) = state.as_ref().and_then(|s| s.closing) {
+        let acting = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
+        if !open && now - t0 < (0.31 * k) as f64 && !acting {
+            // closing: the card collapses into its trigger until the window is up
+            if let Some(s) = state.clone() {
+                let out = collapse(&ctx, id, &s, now, contents);
+                ctx.data_mut(|d| d.insert_temp(id, s));
+                return out;
+            }
+        }
+        // the window is up — or the listener is acting again, and the frame's own
+        // `show` below must run to deliver what they pressed (a menu's re-open, for
+        // one): the collapse gives way at once rather than swallowing the click
+        ctx.data_mut(|d| d.remove::<Morph>(id));
+        state = None;
+    }
+    let anchor = menu.get_anchor_rect().filter(|r| r.is_finite());
+    let out = menu
+        .frame(egui::Frame::NONE)
         .style(menu_shell)
-        .show(|ui| framed(ui, egui::Margin::same(crate::theme::MENU_INSET), &Material::menu(ambient(ui.ctx())), contents))
-        .map(|r| r.inner)
+        .show(|ui| {
+            if k > 0.0
+                && let Some(s) = state.as_ref().filter(|s| s.closing.is_none())
+            {
+                morphing(ui, s, now, contents)
+            } else if k > 0.0 && let Some(anchor) = anchor {
+                // a menu just opened: this frame lays the rows out to be measured with
+                // none of them showing — the morph's first frame is the trigger's own
+                // bounds — and the rect they measured is what the card grows to
+                let (out, full) = opening_framed(ui, anchor, contents);
+                state = Some(Morph { anchor, anchor_r: anchor_radius(anchor), full, opened: now, closing: None });
+                out
+            } else {
+                framed(ui, egui::Margin::same(crate::theme::MENU_INSET), &Material::menu(ambient(ui.ctx())), contents)
+            }
+        });
+    if let Some(s) = &mut state {
+        if let Some(full) = out.as_ref().map(|o| o.response.rect) {
+            // the frame that laid the menu out: its measured rect is what it grows to
+            s.full = full;
+        }
+        ctx.data_mut(|d| d.insert_temp(id, s.clone()));
+    }
+    out.map(|r| r.inner)
+}
+
+// ------------------------------------------------------------------ menu morph
+//
+// BitChord-PC's Menu (Menu.tsx): the contextual glass menu morphs out of its trigger
+// button's bounds — the panel springs from the anchor's size and radius to its own,
+// the rows coming in scaled 0.86 and fading over the first half of it — and a close
+// collapses it all back into the trigger, the rows scaling down and fading out ahead
+// of the panel's own last-instant fade, the card gone 0.31 s in. The timing is
+// theirs: `--spring-hero` 0.5 s in, `--spring-close` 0.3 s out, the radius 0.34 s /
+// 0.26 s ease-out, the rows' scale `--spring-soft` 0.46 s (0.03 s in) and their fade
+// 0.22 s ease-out (0.06 s in), the panel's own fade the last 0.1 s of the close.
+//
+// One deliberate divergence: their trigger button hides (its own opacity 0) while
+// its menu is open, so the morph reads as the button becoming the menu. egui call
+// sites paint their own buttons and the fork keeps its glass translucent, so the
+// trigger stays visible under the growing card — under the frost it reads the same.
+
+const SPRING_HERO: [f32; 61] = [
+    0.0, 0.0111, 0.0407, 0.0844, 0.1382, 0.1988, 0.2634, 0.3297, 0.3961, 0.4611, 0.5236, 0.5828, 0.6381, 0.6893,
+    0.7361, 0.7785, 0.8165, 0.8502, 0.8799, 0.9057, 0.928, 0.9471, 0.9632, 0.9766, 0.9877, 0.9966, 1.0037,
+    1.0092, 1.0133, 1.0162, 1.0182, 1.0194, 1.0199, 1.0199, 1.0194, 1.0186, 1.0177, 1.0165, 1.0152, 1.0139,
+    1.0126, 1.0113, 1.01, 1.0088, 1.0077, 1.0066, 1.0056, 1.0048, 1.004, 1.0033, 1.0026, 1.0021, 1.0016, 1.0012,
+    1.0009, 1.0006, 1.0003, 1.0001, 1.0, 0.9999, 1.0
+];
+const SPRING_SOFT: [f32; 61] = [
+    0.0, 0.0085, 0.0314, 0.0656, 0.108, 0.1564, 0.2088, 0.2634, 0.319, 0.3744, 0.4287, 0.4814, 0.5318, 0.5796,
+    0.6246, 0.6666, 0.7054, 0.7412, 0.774, 0.8038, 0.8307, 0.8549, 0.8766, 0.8959, 0.9129, 0.928, 0.9411, 0.9525,
+    0.9624, 0.9709, 0.9782, 0.9843, 0.9894, 0.9937, 0.9972, 1.0, 1.0023, 1.004, 1.0054, 1.0064, 1.007, 1.0075,
+    1.0077, 1.0077, 1.0076, 1.0074, 1.0072, 1.0068, 1.0064, 1.006, 1.0056, 1.0052, 1.0047, 1.0043, 1.0039,
+    1.0035, 1.0032, 1.0028, 1.0025, 1.0022, 1.0
+];
+const SPRING_CLOSE: [f32; 61] = [
+    0.0, 0.0092, 0.0338, 0.0697, 0.1139, 0.1635, 0.2165, 0.2712, 0.3261, 0.3804, 0.4331, 0.4837, 0.5319, 0.5772,
+    0.6196, 0.659, 0.6953, 0.7287, 0.7592, 0.787, 0.8121, 0.8348, 0.8552, 0.8735, 0.8898, 0.9043, 0.9172, 0.9285,
+    0.9386, 0.9474, 0.9551, 0.9618, 0.9677, 0.9728, 0.9772, 0.981, 0.9842, 0.987, 0.9894, 0.9914, 0.9931, 0.9946,
+    0.9958, 0.9968, 0.9976, 0.9983, 0.9988, 0.9993, 0.9996, 0.9999, 1.0001, 1.0003, 1.0004, 1.0005, 1.0006,
+    1.0006, 1.0006, 1.0006, 1.0006, 1.0006, 1.0
+];
+
+/// One of their `linear(...)` springs, read between its evenly spaced stops.
+fn spring(stops: &[f32], t: f32) -> f32 {
+    let n = stops.len() - 1;
+    let x = t.clamp(0.0, 1.0) * n as f32;
+    let i = x.floor() as usize;
+    if i >= n {
+        return stops[n];
+    }
+    stops[i] + (stops[i + 1] - stops[i]) * (x - i as f32)
+}
+
+/// CSS `ease-out` and `ease-in`, the two the morph's other properties run under.
+fn ease_out(t: f32) -> f32 {
+    super::nowplaying::cubic_bezier(0.0, 0.0, 0.58, 1.0, t)
+}
+
+fn ease_in(t: f32) -> f32 {
+    super::nowplaying::cubic_bezier(0.42, 0.0, 1.0, 1.0, t)
+}
+
+/// One menu's morph: where it opened from, and where its close stands.
+#[derive(Clone)]
+struct Morph {
+    /// The trigger's bounds when it opened — the panel starts and ends there.
+    anchor: Rect,
+    /// The trigger's own corner radius, what the panel's starts and ends at.
+    anchor_r: f32,
+    /// The panel's full rect, as last laid out open.
+    full: Rect,
+    /// When it opened.
+    opened: f64,
+    /// When its close began, while the collapse runs.
+    closing: Option<f64>,
+}
+
+/// The trigger's own corner radius, where the card starts and ends: a round
+/// button's own, capped at 16 — their `anchorRadiusPx` reads the CSS one, which
+/// the fork's callers don't publish. A pointer's menu opens from a 10 pt point.
+fn anchor_radius(anchor: Rect) -> f32 {
+    if anchor.width() < 1.0 || anchor.height() < 1.0 {
+        return 10.0;
+    }
+    (anchor.width().min(anchor.height()) / 2.0).min(16.0)
+}
+
+/// The corner of the panel that sits on the trigger while the morph runs, per the
+/// placement egui picked — their `originFor` reads it off the placement: a menu
+/// below its button grows from the button's foot, one above it from its head, a
+/// dropdown from the shared side, a pointer's menu from the point itself.
+fn morph_origin(anchor: Rect, full: Rect) -> Pos2 {
+    if anchor.width() < 1.0 || anchor.height() < 1.0 {
+        return anchor.min;
+    }
+    let near = |a: f32, b: f32| (a - b).abs() < 2.0;
+    let x = if near(full.left(), anchor.left()) {
+        anchor.left()
+    } else if near(full.right(), anchor.right()) {
+        anchor.right()
+    } else {
+        full.center().x
+    };
+    let y = if near(full.top(), anchor.bottom()) {
+        anchor.bottom()
+    } else if near(full.bottom(), anchor.top()) {
+        anchor.top()
+    } else if near(full.top(), anchor.top()) {
+        anchor.top()
+    } else if near(full.bottom(), anchor.bottom()) {
+        anchor.bottom()
+    } else {
+        full.center().y
+    };
+    egui::pos2(x, y)
+}
+
+/// Where the morph's panel stands `since` its phase began: the edges lerp from the
+/// trigger's to the menu's own, the radius alongside — over the spring the phase
+/// runs on (`closing` picks its curve and times, and runs it the other way: from
+/// where the panel stood back to the trigger).
+fn morph_rect(s: &Morph, since: f64, closing: bool) -> (Rect, f32) {
+    let k = crate::theme::speed();
+    let (travel, radius_secs, curve) = if closing { (0.3, 0.26, &SPRING_CLOSE[..]) } else { (0.5, 0.34, &SPRING_HERO[..]) };
+    let (mut p, mut r) = (spring(curve, ((since as f32) / (travel * k)).clamp(0.0, 1.0)), ease_out(((since as f32) / (radius_secs * k)).clamp(0.0, 1.0)));
+    if closing {
+        // the close travels from the panel's own bounds back to the trigger's
+        p = 1.0 - p;
+        r = 1.0 - r;
+    }
+    let p = p as f64;
+    let lerp = |a: f32, b: f32, p: f64| a + (b - a) * p as f32;
+    let rect = Rect {
+        min: egui::pos2(lerp(s.anchor.left(), s.full.left(), p), lerp(s.anchor.top(), s.full.top(), p)),
+        max: egui::pos2(lerp(s.anchor.right(), s.full.right(), p), lerp(s.anchor.bottom(), s.full.bottom(), p)),
+    };
+    (rect, s.anchor_r + (crate::theme::menu_radius() - s.anchor_r) * r)
+}
+
+/// A menu's first open frame: the card sits at the trigger's own bounds with its own
+/// radius, and the rows lay out behind opacity 0 — measured, nothing of them showing —
+/// because the popup runs its sizing pass on this frame.
+fn opening_framed<R>(ui: &mut Ui, anchor: Rect, contents: impl FnOnce(&mut Ui) -> R) -> (R, Rect) {
+    let at = ui.painter().add(Shape::Noop);
+    let opacity = ui.opacity();
+    ui.set_opacity(0.0);
+    let resp = egui::Frame::new().inner_margin(egui::Margin::same(crate::theme::MENU_INSET)).show(ui, contents);
+    ui.set_opacity(opacity);
+    let shapes = shapes(ui, anchor, &Material::menu(ambient(ui.ctx())).at_radius(anchor_radius(anchor)));
+    if !shapes.is_empty() {
+        ui.painter().set(at, egui::Shape::Vec(shapes));
+    }
+    (resp.inner, resp.response.rect)
+}
+
+/// A menu opening: the card grows out of its trigger over the 0.5 s spring, the rows
+/// laid out at the menu's full size all the while — clipped to the growing card,
+/// scaling from 0.86 about the anchored corner as they fade in.
+fn morphing<R>(ui: &mut Ui, s: &Morph, now: f64, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let k = crate::theme::speed();
+    let (rect, radius) = morph_rect(s, now - s.opened, false);
+    // the rows' own scale (`--spring-soft`, 0.03 s in) and fade (ease-out, 0.06 s in)
+    let scale = 0.86 + 0.14 * spring(&SPRING_SOFT, (((now - s.opened - 0.03) as f32) / (0.46 * k)).clamp(0.0, 1.0));
+    let fade = ease_out((((now - s.opened - 0.06) as f32) / (0.22 * k)).clamp(0.0, 1.0));
+    let origin = morph_origin(s.anchor, s.full);
+    let out = glassed(ui, rect, radius, |ui| {
+        let clip = ui.clip_rect();
+        let opacity = ui.opacity();
+        ui.set_clip_rect(rect.intersect(clip));
+        ui.multiply_opacity(fade);
+        let out = contents(ui);
+        ui.set_clip_rect(clip);
+        ui.set_opacity(opacity);
+        out
+    }, origin, scale);
+    if now - s.opened < (0.55 * k) as f64 {
+        ui.ctx().request_repaint();
+    }
+    out
+}
+
+/// The glass card at `rect` (radius `radius`) behind rows laid out at the menu's full
+/// size: the card is painted after them, into the slot reserved ahead of them, so the
+/// blur never frosts the rows and the card stays out of their transform. The rows
+/// are scaled about `origin` (`scale`); the card's own fade — the close's last
+/// instant — is the caller's `ui` opacity, which [`shapes`] carries into the blur
+/// request as `presence`.
+fn glassed<R>(ui: &mut Ui, rect: Rect, radius: f32, contents: impl FnOnce(&mut Ui) -> R, origin: Pos2, scale: f32) -> R {
+    let at = ui.painter().add(Shape::Noop);
+    let resp = egui::Frame::new().inner_margin(egui::Margin::same(crate::theme::MENU_INSET)).show(ui, contents);
+    if scale < 0.9995 {
+        let t = egui::emath::TSTransform::from_translation(origin.to_vec2()) * egui::emath::TSTransform::from_scaling(scale) * egui::emath::TSTransform::from_translation(-origin.to_vec2());
+        let layer = ui.layer_id();
+        ui.ctx().graphics_mut(|g| {
+            let list = g.entry(layer);
+            let end = list.next_idx();
+            list.transform_range(at, end, t);
+        });
+    }
+    let card = shapes(ui, rect, &Material::menu(ambient(ui.ctx())).at_radius(radius));
+    if !card.is_empty() {
+        ui.painter().set(at, egui::Shape::Vec(card));
+    }
+    resp.inner
+}
+
+/// The close's half: the card collapses back into its trigger over the 0.3 s
+/// spring-close, the rows scaling down to 0.86 and fading out ahead of it, the card's
+/// own opacity holding until the last 0.1 s. Drawn on this side of egui's popup
+/// memory — a plain Area at the rect the menu last had, its clicks passed through,
+/// like their `pointer-events-none` — until 0.31 s have passed and it's gone.
+fn collapse<R>(ctx: &egui::Context, id: egui::Id, s: &Morph, now: f64, contents: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let close_at = s.closing?;
+    let k = crate::theme::speed();
+    let since = now - close_at;
+    let (rect, radius) = morph_rect(s, since, true);
+    let scale = 0.86 + 0.14 * (1.0 - ease_in(((since as f32) / (0.22 * k)).clamp(0.0, 1.0)));
+    let fade = 1.0 - ease_in(((since as f32) / (0.1 * k)).clamp(0.0, 1.0));
+    let panel = 1.0 - ease_out((((since - 0.2) as f32) / (0.1 * k)).clamp(0.0, 1.0));
+    let origin = morph_origin(s.anchor, s.full);
+    let out = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(s.full.min)
+        .sense(egui::Sense::hover())
+        .interactable(false)
+        .show(ctx, |ui| {
+            // the same shell and layout the popup wore, so the rows lay out as they did
+            menu_shell(ui.style_mut());
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                // the card's own fade rides the `ui` opacity, which `shapes` carries
+                // into the blur request as `presence`
+                let opacity = ui.opacity();
+                ui.multiply_opacity(panel);
+                let out = glassed(ui, rect, radius, |ui| {
+                    let clip = ui.clip_rect();
+                    let row_opacity = ui.opacity();
+                    ui.set_clip_rect(rect.intersect(clip));
+                    ui.multiply_opacity(fade);
+                    let out = contents(ui);
+                    ui.set_clip_rect(clip);
+                    ui.set_opacity(row_opacity);
+                    out
+                }, origin, scale);
+                ui.set_opacity(opacity);
+                out
+            }).inner
+        });
+    ctx.request_repaint();
+    Some(out.inner)
 }
 
 /// A `SubMenu`'s flyout — its row in a menu opens it — on the same glass as its parent.
@@ -399,6 +705,69 @@ fn tokens(m: &Material) -> GlassSurfaceTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Their springs, as the morph reads them: they rise from 0 to 1 (a hair past it,
+    /// then back — the hero's character), and nothing between the stops runs away.
+    #[test]
+    fn the_morphs_springs_rise_and_settle() {
+        for stops in [&SPRING_HERO, &SPRING_SOFT, &SPRING_CLOSE] {
+            assert_eq!(spring(stops, 0.0), 0.0);
+            assert_eq!(spring(stops, 1.0), 1.0);
+            for i in 0..100 {
+                let t = i as f32 / 99.0;
+                let v = spring(stops, t);
+                assert!((-0.01..1.03).contains(&v), "spring at {t}: {v}");
+            }
+        }
+        // between two stops, a linear read
+        assert!((spring(&SPRING_HERO, 0.5 / 60.0) - 0.0111 / 2.0).abs() < 1e-4);
+        // the hero overshoots past 1 as it settles — its character, kept
+        assert!(SPRING_HERO.iter().any(|&v| v > 1.0));
+    }
+
+    /// The morph's panel starts at the trigger's bounds and ends at the menu's own,
+    /// the radius alongside; the close runs its own, shorter clock.
+    #[test]
+    fn the_panel_travels_between_the_trigger_and_its_own_bounds() {
+        let s = Morph {
+            anchor: Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(30.0, 30.0)),
+            anchor_r: 15.0,
+            full: Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(200.0, 160.0)),
+            opened: 0.0,
+            closing: None,
+        };
+        let (at_open, r) = morph_rect(&s, 0.0, false);
+        assert_eq!(at_open, s.anchor);
+        assert_eq!(r, 15.0);
+        let (full, r) = morph_rect(&s, 100.0, false);
+        assert_eq!(full, s.full);
+        assert!((r - crate::theme::menu_radius()).abs() < 0.01);
+        // the close collapses back, over its own clock: from where it stood, to the
+        // trigger's own bounds and radius
+        let (at_close, _) = morph_rect(&s, 0.0, true);
+        assert_eq!(at_close, s.full);
+        let (gone, r) = morph_rect(&s, 100.0, true);
+        assert_eq!(gone, s.anchor);
+        assert_eq!(r, 15.0);
+    }
+
+    /// The morph scales about the corner the panel sits on the trigger: a menu
+    /// below a button grows from the button's own top-left, one above it from the
+    /// bottom-left; a pointer's menu from the point itself.
+    #[test]
+    fn the_rows_scale_about_the_anchored_corner() {
+        let anchor = Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(30.0, 30.0));
+        let below = Rect::from_min_size(egui::pos2(100.0, 130.0), vec2(200.0, 160.0));
+        assert_eq!(morph_origin(anchor, below), egui::pos2(100.0, 130.0));
+        let above = Rect::from_min_size(egui::pos2(100.0, -30.0), vec2(200.0, 130.0));
+        assert_eq!(morph_origin(anchor, above), egui::pos2(100.0, 100.0));
+        let point = Rect::from_min_size(egui::pos2(300.0, 300.0), vec2(0.0, 0.0));
+        assert_eq!(morph_origin(point, below), egui::pos2(300.0, 300.0));
+        // a button's radius is its own roundness, capped at 16; a pointer's is 10
+        assert_eq!(anchor_radius(anchor), 15.0);
+        assert_eq!(anchor_radius(Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, 56.0))), 16.0);
+        assert_eq!(anchor_radius(point), 10.0);
+    }
 
     /// A surface never blurs past what the GPU pass carries, whatever a preset asks for.
     #[test]
