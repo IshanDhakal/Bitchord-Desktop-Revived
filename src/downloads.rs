@@ -138,7 +138,7 @@ pub fn set_folder(folder: PathBuf) {
 pub fn pick_folder(ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        if let Some(dir) = rfd::FileDialog::new().set_title(tr!("settings-download-folder")).set_directory(folder()).pick_folder() {
+        if let Some(dir) = crate::ui::picking(|| rfd::FileDialog::new().set_title(tr!("settings-download-folder")).set_directory(folder()).pick_folder()) {
             set_folder(dir);
             ctx.request_repaint();
         }

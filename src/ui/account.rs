@@ -12,7 +12,7 @@ impl App {
     pub(super) fn pick_uploads(&self, ctx: &egui::Context) {
         let (slot, ctx) = (self.picked_uploads.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let files = rfd::FileDialog::new().set_title(tr!("nav-upload-music")).add_filter(tr!("ui-audio-quality"), UPLOAD_EXTS).pick_files();
+            let files = super::picking(|| rfd::FileDialog::new().set_title(tr!("nav-upload-music")).add_filter(tr!("ui-audio-quality"), UPLOAD_EXTS).pick_files());
             if let Some(files) = files {
                 *slot.lock().unwrap() = Some(files);
                 ctx.request_repaint();
@@ -26,7 +26,7 @@ impl App {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let file = rfd::FileDialog::new().set_title(tr!("dialog-change-picture")).add_filter("Images", &["jpg", "jpeg", "png", "webp"]).pick_file();
+            let file = super::picking(|| rfd::FileDialog::new().set_title(tr!("dialog-change-picture")).add_filter("Images", &["jpg", "jpeg", "png", "webp"]).pick_file());
             if let Some(file) = file {
                 let result = std::fs::read(file).map_err(Into::into).and_then(|b| crate::art::playlist_cover(&b));
                 let _ = tx.send(result);
@@ -59,7 +59,7 @@ impl App {
     pub(super) fn pick_local(&self, ctx: &egui::Context) {
         let (ctx, added) = (ctx.clone(), self.local_added.clone());
         std::thread::spawn(move || {
-            if let Some(files) = rfd::FileDialog::new().set_title("Add local music").add_filter(tr!("ui-audio-quality"), LOCAL_EXTS).pick_files() {
+            if let Some(files) = super::picking(|| rfd::FileDialog::new().set_title("Add local music").add_filter(tr!("ui-audio-quality"), LOCAL_EXTS).pick_files()) {
                 *added.lock().unwrap() = Some(crate::local::add(files));
                 ctx.request_repaint();
             }
@@ -71,7 +71,7 @@ impl App {
     pub(super) fn pick_local_folder(&self, ctx: &egui::Context) {
         let (ctx, added) = (ctx.clone(), self.local_added.clone());
         std::thread::spawn(move || {
-            if let Some(dir) = rfd::FileDialog::new().set_title("Add a folder of music").pick_folder() {
+            if let Some(dir) = super::picking(|| rfd::FileDialog::new().set_title("Add a folder of music").pick_folder()) {
                 // `local::add` skips what isn't audio, so the folder is handed over as is.
                 let files = std::fs::read_dir(&dir).map(|d| d.filter_map(|e| e.ok().and_then(|e| e.path().is_file().then_some(e.path()))).collect()).unwrap_or_default();
                 *added.lock().unwrap() = Some(crate::local::add(files));

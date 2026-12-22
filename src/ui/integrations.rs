@@ -1165,7 +1165,15 @@ impl App {
         if wayland {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         } else {
-            self.show_window(ctx);
+            if std::mem::take(&mut self.hidden_to_tray) {
+                log::info!("bringing the window back from the tray");
+            }
+            // Re-asserted over the next few frames (see `tray_window`), so one dropped
+            // request doesn't strand the window.
+            self.show_asserts = SHOW_ASSERTS;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
 
@@ -1178,6 +1186,12 @@ impl App {
         // Re-asserted over the next few frames (see `tray_window`), so one dropped
         // request doesn't strand the window.
         self.show_asserts = SHOW_ASSERTS;
+        self.focus_mini_switch_at = None;
+        if self.focus_mini_active {
+            self.focus_mini_active = false;
+            self.focus_mini_interacted = false;
+            self.mini.request(false);
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
