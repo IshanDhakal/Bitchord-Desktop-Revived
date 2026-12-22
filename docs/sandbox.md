@@ -42,15 +42,19 @@ the truth.
 
 ## Sandbox-specific gotchas (confirmed, not guesses)
 
-- **Test binaries OOM while linking.** Default debuginfo makes the final
-  test binary too big for the sandbox's memory and the linker gets killed.
-  Build tests without it, from the first build (switching mid-way
-  recompiles the world — cargo fingerprints include the flag):
+- **`cargo test` OOMs on the final crate — at rustc, not just the linker.**
+  The last crate starts two big rustc's at once (the bin and its test
+  harness; ~1.7 GB each at default debuginfo) and the 4 GB sandbox kills
+  one; the linker can go the same way. Test debuginfo off shrinks both, and
+  `-j1` serializes the two rustc's (the deps are cached by then, so it
+  costs seconds):
 
   ```bash
-  CARGO_PROFILE_TEST_DEBUG=false cargo test --no-run
-  CARGO_PROFILE_TEST_DEBUG=false cargo test
+  CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1
   ```
+
+  `-j` is not part of cargo's fingerprints — the job count can change
+  between runs without recompiling anything.
 
   If the dependencies are already built with debuginfo, relink only the
   final test crate without it: `cargo rustc --bin bitchord --profile test -- -C debuginfo=0`.
@@ -58,6 +62,19 @@ the truth.
   The durable alternative is `[profile.test] debug = false` in Cargo.toml
   (costs backtrace line info in tests). Never retry a killed link with
   debuginfo on.
+
+  Extending `RUSTFLAGS` mid-session (say, adding ld's
+  `-Wl,--no-keep-memory` to spare the link) recompiles the whole world —
+  fingerprints include it — and on this disk that fills it outright; pick
+  the flags once, before the first build.
+- **The vendored OpenSSL builds fine — don't chase a system libssl.** The
+  Linux build links OpenSSL compiled from source by `openssl-src`
+  (Cargo.toml: `openssl = { features = ["vendored"] }`, for native-tls).
+  Perl 5.40, gcc 14 and GNU make are all in the image, and the one-off
+  vendored build costs ~2 min inside the first `cargo check`. A session
+  has been spent hunting a system `libssl.so.3` and hand-setting
+  `OPENSSL_DIR`/`OPENSSL_NO_VENDOR` — nothing here needs them; let it
+  vendor and get on with it.
 - **The workspace filesystem is 9p.** File leases don't work on it, so the
   AppImage file-lease test can never pass here. That failure is the
   environment, not the code — skip it and note that in the PR.

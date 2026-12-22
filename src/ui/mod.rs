@@ -525,6 +525,9 @@ pub struct App {
     discord_link_user: Option<crate::discord_link::User>,
     /// A Discord sign-in window is up; its outcome lands in between.
     discord_link_busy: bool,
+    /// The Discord profile folder is being retired in the background: Connect waits
+    /// for it, so a new sign-in cannot open the folder mid-deletion.
+    discord_cleanup: Option<Arc<AtomicBool>>,
     /// The Last.fm account scrobbles go to; a sign-in in progress and its outcome.
     lastfm_user: Option<String>,
     lastfm_busy: Arc<AtomicBool>,
@@ -1408,6 +1411,7 @@ impl App {
             discord_link_token: crate::vault::get("discord token", &data_dir).and_then(|b| String::from_utf8(b).ok()),
             discord_link_user: get("discord_user").and_then(|s| serde_json::from_str(&s).ok()),
             discord_link_busy: false,
+            discord_cleanup: None,
             discord_prefs,
             discord_enabled,
             discord_sent: None,
@@ -2767,9 +2771,8 @@ impl eframe::App for App {
             match r {
                 integrations::LinkOutcome::Connected(token, user) => {
                     self.discord_link_token = Some(token);
-                    if user.is_some() {
-                        self.discord_link_user = user;
-                    }
+                    // An unanswered lookup links without details: don't keep an old account name.
+                    self.discord_link_user = user;
                     self.set_discord_enabled(self.discord_enabled);
                     self.toast(match &self.discord_link_user {
                         Some(u) => format!("Discord connected as {}", u.name),

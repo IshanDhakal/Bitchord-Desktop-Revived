@@ -58,10 +58,16 @@ faster recipe, add it to docs/sandbox.md in the same commit.
 cargo check              # type-check — fast, needs no .so files
 cargo check --tests      # also type-check the tests — the quick loop
 cargo test --no-run      # compile tests — needs the .so files from bootstrap
-CARGO_PROFILE_TEST_DEBUG=false cargo test   # compile and run everything (plain cargo test can OOM the linker)
+CARGO_PROFILE_TEST_DEBUG=false cargo test -j1   # compile and run everything (without -j1 the sandbox OOM-kills the final crate's rustc's)
 cargo test module_name:: # one module's tests
 cargo build              # target/debug/bitchord — run it with env.sh sourced
 ```
+
+The Linux build's OpenSSL is vendored — `openssl = { features = ["vendored"] }`
+for native-tls — and compiles from source in ~2 min (perl, cc and make are in
+the image). Don't chase a system `libssl.so.3` or set `OPENSSL_DIR`/
+`OPENSSL_NO_VENDOR` for it: nothing here needs them, and the detour has cost a
+session before (docs/sandbox.md has the detail).
 
 CI and release builds pass `--locked`, so keep `Cargo.lock` in sync. Tests
 that need the network, a signed-in account or `YTM_*` env vars are

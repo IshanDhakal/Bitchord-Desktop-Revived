@@ -55,6 +55,16 @@ pub struct User {
     pub avatar_url: Option<String>,
 }
 
+/// The account lookup's answer: the account that took the token, Discord refusing
+/// the token itself (401 here — the same refusal op 4004 means on the gateway; it
+/// never comes good again, only a fresh sign-in page gets past it), or the lookup
+/// not answering (network and the like — not the token's doing).
+pub enum Lookup {
+    Account(User),
+    Refused,
+    Unanswered,
+}
+
 /// How the gateway is doing, for the Settings row: off | connecting | ready | error.
 pub type Status = (&'static str, Option<String>);
 
@@ -499,6 +509,7 @@ impl Service {
         }
     }
 
+    /// Where the linked account's gateway stands.
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -660,48 +671,58 @@ impl Service {
         self.backend.wake();
     }
 
-    /// Where the linked account's gateway stands.
-    pub async fn user_info(&self, token: &str) -> anyhow::Result<User> {
-        let response = self
-            .http
-            .get(format!("{API}/users/@me"))
-            .header("Authorization", token)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await?;
-        if response.status().as_u16() == 401 {
-            anyhow::bail!("Discord refused the token");
-        }
-        let me: Value = match tokio::time::timeout(Duration::from_secs(10), response.json::<Value>()).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => anyhow::bail!("Discord user info timed out"),
+    /// Who the token belongs to, as `/users/@me` answers it.
+    pub async fn user_info(&self, token: &str) -> Lookup {
+        // The vault write and profile cleanup wait for this answer, so a stalled
+        // lookup must not hold the sign-in: it counts as unanswered and goes on.
+        let lookup = async {
+            let response = match self
+                .http
+                .get(format!("{API}/users/@me"))
+                .header("Authorization", token)
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(_) => return Lookup::Unanswered,
+            };
+            if response.status().as_u16() == 401 {
+                return Lookup::Refused;
+            }
+            // An error reply with a JSON body is not an account: it did not answer.
+            if !response.status().is_success() {
+                return Lookup::Unanswered;
+            }
+            let me: Value = match response.json().await {
+                Ok(me) => me,
+                Err(_) => return Lookup::Unanswered,
+            };
+            // A 2xx body with no id or username is not an account: treat it as unanswered.
+            let Some(id) = me.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned) else {
+                return Lookup::Unanswered;
+            };
+            let Some(username) = me.get("username").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned) else {
+                return Lookup::Unanswered;
+            };
+            let name = me
+                .get("global_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&username)
+                .to_string();
+            let avatar_url = me
+                .get("avatar")
+                .and_then(|v| v.as_str())
+                .map(|avatar| format!("https://cdn.discordapp.com/avatars/{id}/{avatar}.png"));
+            Lookup::Account(User {
+                name,
+                username,
+                avatar_url,
+            })
         };
-        let id = me
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let username = me
-            .get("username")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let name = me
-            .get("global_name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&username)
-            .to_string();
-        let avatar_url = me
-            .get("avatar")
-            .and_then(|v| v.as_str())
-            .map(|avatar| format!("https://cdn.discordapp.com/avatars/{id}/{avatar}.png"));
-        Ok(User {
-            name,
-            username,
-            avatar_url,
-        })
+        tokio::time::timeout(Duration::from_secs(6), lookup)
+            .await
+            .unwrap_or(Lookup::Unanswered)
     }
 }
 

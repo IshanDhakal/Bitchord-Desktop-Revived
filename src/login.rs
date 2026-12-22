@@ -294,15 +294,19 @@ fn domain_matches(host: &str, domain: &str) -> bool {
 /// Delete the webview profile so the next sign-in starts fresh (on sign-out, and after
 /// signing in). The browser processes can hold its files for a moment after the
 /// window closes, so it tries again for a few seconds; blocks meanwhile.
-pub fn forget(profile_dir: &std::path::Path) {
+pub fn forget(profile_dir: &std::path::Path) -> bool {
     for tries in 1..=10 {
         match std::fs::remove_dir_all(profile_dir) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) if tries == 10 => log::warn!("couldn't delete the sign-in window's profile {}: {e}", profile_dir.display()),
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(e) if tries == 10 => {
+                log::warn!("couldn't delete the sign-in window's profile {}: {e}", profile_dir.display());
+                return false;
+            }
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
         }
     }
+    false
 }
 
 /// WKWebView has no profile folder (wry ignores the context's on macOS), so each

@@ -71,6 +71,7 @@ fn connection(app: &mut App, ui: &mut Ui) {
         let status = app.discord_link.as_ref().map(|s| s.status()).unwrap_or(("off", None));
         let link_detail = match (&status.1, app.discord_link_busy) {
             (Some(p), _) => p.clone(),
+            (None, true) if app.discord_cleanup.is_some() => "Clearing the old Discord sign-in…".to_owned(),
             (None, true) => "Waiting for the Discord page…".to_owned(),
             (None, false) if linked => match status.0 {
                 "ready" => detail,
