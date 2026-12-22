@@ -77,7 +77,13 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
     };
     painter.rect_filled(screen, 0.0, base_color(app));
     let art = matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed);
-    if let Some(bg) = app.bg.as_ref().filter(|_| art && !app.disable_blur) {
+    // Home, search and the rest wear the idle backdrop — colours that never change —
+    // so the animated pass over them redraws the same picture every frame (and llvmpipe
+    // with weak GPUs pays for it). Those pages stand on a flat fill instead; the panels
+    // over it are told the same, so their frost has nothing to grab (glass.rs).
+    let flat = art && !app.page_wears_art();
+    glass::set_page_backdrop_flat(flat);
+    if let Some(bg) = app.bg.as_ref().filter(|_| art && !flat && !app.disable_blur) {
         let blend = theme::ease_in_out(((now - app.art_changed) / 1.4) as f32);
         if blend < 1.0 {
             // The crossfade to new art finishes even while paused.
@@ -97,6 +103,10 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
                 scale: (b.scale - 0.08).max(1.0) + if still { 0.0 } else { level.min(0.5) * 0.08 },
             },
         );
+    } else if flat {
+        // The static page: black where the dark pages draw, the theme's own floor
+        // where the light ones do. No art, no gradient, nothing moving.
+        painter.rect_filled(screen, 0.0, if light { look.solid() } else { Color32::BLACK });
     } else if mode == BgMode::Solid {
         // Plain colour: nothing over it.
     } else {
@@ -137,7 +147,12 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
         Color32::from_rgba_premultiplied(ch(src.r(), dst.r()), ch(src.g(), dst.g()), ch(src.b(), dst.b()), 255)
     };
     let art = matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed);
-    let mut c = if art
+    // The same flat fill [`background`] paints where no page wears art, so the melt
+    // lands on the colour the page really shows.
+    let flat = art && !app.page_wears_art();
+    let mut c = if flat {
+        if light { look.solid() } else { Color32::BLACK }
+    } else if art
         && !app.disable_blur
         && app.bg.is_some()
         && let Some(a) = app.worn_art()

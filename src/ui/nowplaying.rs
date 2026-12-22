@@ -199,8 +199,16 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
             let scrim_bottom = theme::shade((0.42 * k).min(0.95));
             super::shell::vgradient(ui.painter(), rect, theme::with_alpha(scrim_top, veil), theme::with_alpha(scrim_bottom, veil));
             // The spectrum at the view's foot, over the scrim and behind everything the
-            // view draws above it, whichever tab is showing.
-            super::visualizer::draw(app, ui, rect);
+            // view draws above it, whichever tab is showing. Not on the close flight:
+            // the strip is pinned to the sheet's foot and floored at 160 pt, so as the
+            // sheet collapses into the minibar's 56 pt pill it would stand over the
+            // pill at full height. It drops out the moment the close begins, and the
+            // rest of the close animation carries on as it was.
+            if on {
+                super::visualizer::draw(app, ui, rect);
+            } else {
+                app.visualizer.hide();
+            }
             if app.ambient_light && app.shown_video().is_some() {
                 paint_glow(app, ui, rect);
             }

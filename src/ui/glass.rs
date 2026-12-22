@@ -46,6 +46,21 @@ fn blur_enabled() -> bool {
     BLUR.load(Ordering::Relaxed)
 }
 
+/// Whether the page background under the fixed panels (the sidebar, the queue drawer)
+/// is a flat fill this frame — decided and mirrored by `shell::background`, the one
+/// that paints it, ahead of the panels drawing over it. Where the page stands on its
+/// flat fill a panel's backdrop is one colour, so the frosted grab of it and the plain
+/// film read the same, and the grab pass is spared.
+static FLAT_PAGE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_page_backdrop_flat(flat: bool) {
+    FLAT_PAGE.store(flat, Ordering::Relaxed);
+}
+
+fn page_backdrop_flat() -> bool {
+    FLAT_PAGE.load(Ordering::Relaxed)
+}
+
 /// The playing cover's accent, as the app publishes it each frame for surfaces that have
 /// no `App` at hand (the modals take a bare `Context`). The app's own pink until one
 /// arrives.
@@ -126,6 +141,10 @@ pub struct Material {
     /// How much edge light the bevel carries, 0–1, scaled again by the preset's chrome
     /// glass multiplier.
     sheen: f32,
+    /// A panel that floats over the page background alone (the sidebar, the queue
+    /// drawer): where that background is a flat fill the backdrop blur is skipped —
+    /// there is nothing under the panel a frost would show.
+    over_page: bool,
 }
 
 impl Material {
@@ -138,6 +157,7 @@ impl Material {
             radius,
             ambient,
             sheen: 1.0,
+            over_page: false,
         }
     }
 
@@ -151,6 +171,7 @@ impl Material {
             radius,
             ambient,
             sheen: 0.55,
+            over_page: true,
         }
     }
 
@@ -163,6 +184,7 @@ impl Material {
             radius: crate::theme::menu_radius(),
             ambient,
             sheen: 0.8,
+            over_page: false,
         }
     }
 
@@ -174,6 +196,7 @@ impl Material {
             radius: 14.0,
             ambient,
             sheen: 0.5,
+            over_page: false,
         }
     }
 
@@ -314,6 +337,9 @@ fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
     let tokens = tokens(&m);
     if m.blur > 0.1
         && blur_enabled()
+        // A panel over the page's flat fill frosts one colour: the film over one
+        // colour reads the same, and the grab pass is not free.
+        && !(m.over_page && page_backdrop_flat())
         && let Some(p) = blur_provider(ctx)
     {
         // `presence` carries a fading surface's opacity to the GPU composite and the
@@ -375,6 +401,18 @@ mod tests {
     fn blur_stays_within_the_gpu_pass() {
         assert_eq!(m_blur(30.0), 30.0);
         assert_eq!(m_blur(400.0), MAX_BLUR);
+    }
+
+    /// Only the panels beside the page (the sidebar, the queue drawer) float over the
+    /// page background alone; the island, the dialogs and the cards have content under
+    /// them and keep their grab even where the page behind is flat.
+    #[test]
+    fn only_the_panels_stand_over_the_page_background() {
+        assert!(Material::panel(Color32::BLACK, 0.5, 0.0).over_page);
+        assert!(!Material::island(Color32::BLACK, 20.0).over_page);
+        assert!(!Material::dialog(Color32::BLACK).over_page);
+        assert!(!Material::card(Color32::BLACK).over_page);
+        assert!(!Material::menu(Color32::BLACK).over_page);
     }
 
     /// The mechanism [`framed`] relies on: a slot reserved ahead of the content keeps its

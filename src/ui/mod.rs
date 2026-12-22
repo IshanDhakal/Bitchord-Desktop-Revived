@@ -2496,6 +2496,14 @@ impl App {
         self.worn.as_ref().map(|(_, a)| a)
     }
 
+    /// Whether the background wears a page's own artwork rather than the idle
+    /// backdrop: artist, album and playlist pages wear theirs (and Now playing the
+    /// track's), while home, search and the rest sit on the idle backdrop, whose
+    /// colour never changes — there the background is a flat fill, not the shader.
+    fn page_wears_art(&self) -> bool {
+        self.worn.as_ref().is_some_and(|(key, _)| key != "idle")
+    }
+
     /// The accent [`Self::worn_source`]'s colours carry, read without building or
     /// cloning a backdrop — `accent_color` runs for every widget drawn, and the art
     /// behind the source is a 64×64 image a clone per read would copy for nothing.

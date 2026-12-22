@@ -155,6 +155,32 @@ Placeholders are Fluent's: `tr!("id", count = n)`.
 
 ---
 
+## The fork's own behavior contracts
+
+Deliberate divergences a port or a cleanup must not quietly take out
+(they read like bugs if you don't know they're asked for):
+
+- **Pages that wear no art sit on a static fill, not the animated
+  background.** `shell::background` paints the Kawarp pass only where a
+  page's own artwork is worn (`App::page_wears_art`: artist, album,
+  playlist — and Now playing the track's); home, search and the rest are
+  flat black (the theme's floor in light mode), with `page_line_color`
+  matching. The idle backdrop over those pages never changes colour, and
+  the per-frame pass over it was the homepage lag that only "disable
+  heavy blur" used to hide.
+- **A panel's backdrop blur is skipped where the page behind it is flat**
+  (`glass::set_page_backdrop_flat`, mirrored by `shell::background`):
+  a frost of one colour reads exactly as the fallback film, so the
+  sidebar and the queue drawer don't pay for the grab pass there. The
+  island, dialogs, menus and cards always keep their blur.
+- **Now playing's spectrum drops out the instant its close flight
+  begins** (`nowplaying::overlay`): its strip is pinned to the sheet's
+  foot and floored at 160 pt, so easing out over the 100 ms sink would
+  tower over the 56 pt minibar pill the sheet collapses into. The rest
+  of the close animation is untouched.
+
+---
+
 ## Fixing PR review comments
 
 - **Commit and push first, then resolve threads.** Resolving review threads
