@@ -1351,26 +1351,31 @@ impl WindowsRouteTracker {
         self.pending.as_ref().map(|(_, since)| since + debounce)
     }
 
-    /// Returns true once the observed state has been stable for `debounce` seconds
-    /// and differs from the last settled state. A new play establishes its baseline
-    /// without notifying; late endpoint readiness after that baseline does notify.
-    fn observe(&mut self, key: WindowsRouteKey, now: f64, debounce: f64) -> bool {
-        if self.last.is_none() {
+    fn is_new_generation(&self, key: &WindowsRouteKey) -> bool {
+        !self.last.as_ref().is_some_and(|last| last.generation == key.generation)
+    }
+
+    /// Arm a debounced recheck for the settled key when the backend reports that
+    /// its lookup was cancelled by a transient policy change.
+    fn arm_retry(&mut self, key: WindowsRouteKey, now: f64) {
+        if self.pending.is_none() && self.last.as_ref() == Some(&key) {
+            self.pending = Some((key, now));
+        }
+    }
+
+    /// Returns true when the backend should evaluate the observed state: once for
+    /// a new play whose key differs from the backend's applied policy, once for a
+    /// change stable for `debounce` seconds, and once when a pending change
+    /// settles back on the baseline that its transient excursion cancelled.
+    /// Matching a new play's applied policy keeps the baseline silent.
+    fn observe(&mut self, key: WindowsRouteKey, applied_matches: bool, now: f64, debounce: f64) -> bool {
+        if self.is_new_generation(&key) {
             self.last = Some(key);
             self.pending = None;
-            return false;
+            return !applied_matches;
         }
-        if !self.last.as_ref().is_some_and(|last| last.generation == key.generation) {
-            self.last = Some(key);
-            self.pending = None;
-            return false;
-        }
-        if self.last.as_ref() == Some(&key) {
-            self.pending = None;
-            return false;
-        }
-        match &self.pending {
-            Some((pending, since)) if pending == &key => {
+        if let Some((pending, since)) = &self.pending {
+            if pending == &key {
                 if now - *since >= debounce {
                     self.last = Some(key);
                     self.pending = None;
@@ -1378,11 +1383,15 @@ impl WindowsRouteTracker {
                 } else {
                     false
                 }
-            }
-            _ => {
+            } else {
                 self.pending = Some((key, now));
                 false
             }
+        } else if self.last.as_ref() == Some(&key) {
+            false
+        } else {
+            self.pending = Some((key, now));
+            false
         }
     }
 }
@@ -2762,13 +2771,23 @@ impl App {
                 receiver,
             }
         };
-        let notify = self.windows_route.observe(key, now, WINDOWS_ROUTE_DEBOUNCE_SECS);
+        let new_generation = self.windows_route.is_new_generation(&key);
+        let applied_matches = new_generation
+            && self.playing_track().is_some_and(|track| self.backend.windows_route_policy_matches(self.generation, &track.id));
+        let notify = self.windows_route.observe(key.clone(), applied_matches, now, WINDOWS_ROUTE_DEBOUNCE_SECS);
         if notify {
             if let Some(track) = self.playing_track().cloned() {
                 self.backend.windows_route_changed(self.generation, &track);
             }
-        } else if let Some(deadline) = self.windows_route.pending_deadline(WINDOWS_ROUTE_DEBOUNCE_SECS) {
-            ctx.request_repaint_after(Duration::from_secs_f64((deadline - now).max(0.0)));
+        } else {
+            if self.windows_route.pending_deadline(WINDOWS_ROUTE_DEBOUNCE_SECS).is_none()
+                && self.backend.windows_route_retry_pending(self.generation)
+            {
+                self.windows_route.arm_retry(key, now);
+            }
+            if let Some(deadline) = self.windows_route.pending_deadline(WINDOWS_ROUTE_DEBOUNCE_SECS) {
+                ctx.request_repaint_after(Duration::from_secs_f64((deadline - now).max(0.0)));
+            }
         }
     }
 
@@ -4092,74 +4111,125 @@ mod windows_audio_tests {
     fn route_tracker_debounces_until_a_change_settles() {
         let mut tracker = WindowsRouteTracker::default();
         let base = key(7, "speakers", None, false, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(base.clone(), 1.0, 0.5), "baseline");
-        assert!(!tracker.observe(base.clone(), 2.0, 0.5), "steady");
+        assert!(!tracker.observe(base.clone(), true, 1.0, 0.5), "baseline");
+        assert!(!tracker.observe(base.clone(), true, 2.0, 0.5), "steady");
 
         let changed = key(7, "receiver", None, false, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(changed.clone(), 2.1, 0.5));
-        assert!(!tracker.observe(changed.clone(), 2.4, 0.5), "still settling");
+        assert!(!tracker.observe(changed.clone(), false, 2.1, 0.5));
+        assert!(!tracker.observe(changed.clone(), false, 2.4, 0.5), "still settling");
         let other = key(7, "display", None, false, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(other.clone(), 2.45, 0.5), "transient resets the timer");
-        assert!(!tracker.observe(other.clone(), 2.9, 0.5));
-        assert!(tracker.observe(other.clone(), 2.96, 0.5), "settled once");
-        assert!(!tracker.observe(other, 3.5, 0.5), "never twice for the same state");
+        assert!(!tracker.observe(other.clone(), false, 2.45, 0.5), "transient resets the timer");
+        assert!(!tracker.observe(other.clone(), false, 2.9, 0.5));
+        assert!(tracker.observe(other.clone(), false, 2.96, 0.5), "settled once");
+        assert!(!tracker.observe(other, false, 3.5, 0.5), "never twice for the same state");
     }
 
     #[test]
     fn route_tracker_catches_late_readiness_and_spatial_or_immersive_changes() {
         let mut tracker = WindowsRouteTracker::default();
         let starting = key(1, "", None, false, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(starting, 0.0, 0.5), "baseline before the endpoint is ready");
+        assert!(!tracker.observe(starting, true, 0.0, 0.5), "baseline before the endpoint is ready");
 
         let ready = key(1, "display-a", Some("Dolby Atmos for Home Theater"), true, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(ready.clone(), 1.0, 0.5));
-        assert!(tracker.observe(ready.clone(), 1.5, 0.5), "late endpoint readiness notifies");
-        assert!(!tracker.observe(ready, 2.0, 0.5), "no repeat");
+        assert!(!tracker.observe(ready.clone(), false, 1.0, 0.5));
+        assert!(tracker.observe(ready.clone(), false, 1.5, 0.5), "late endpoint readiness notifies");
+        assert!(!tracker.observe(ready, false, 2.0, 0.5), "no repeat");
 
         let spatial = key(1, "display-a", Some("Windows Sonic for Headphones"), true, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(spatial.clone(), 2.1, 0.5));
-        assert!(tracker.observe(spatial.clone(), 2.6, 0.5), "spatial format change notifies");
-        assert!(!tracker.observe(spatial, 3.0, 0.5), "no repeat");
+        assert!(!tracker.observe(spatial.clone(), false, 2.1, 0.5));
+        assert!(tracker.observe(spatial.clone(), false, 2.6, 0.5), "spatial format change notifies");
+        assert!(!tracker.observe(spatial, false, 3.0, 0.5), "no repeat");
 
         let not_immersive = key(1, "display-a", Some("Windows Sonic for Headphones"), false, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(not_immersive.clone(), 3.1, 0.5));
-        assert!(tracker.observe(not_immersive, 3.6, 0.5), "immersive eligibility change notifies");
+        assert!(!tracker.observe(not_immersive.clone(), false, 3.1, 0.5));
+        assert!(tracker.observe(not_immersive, false, 3.6, 0.5), "immersive eligibility change notifies");
     }
 
     #[test]
     fn route_tracker_notifies_on_quality_change_and_receiver_or_endpoint_eligibility() {
         let mut tracker = WindowsRouteTracker::default();
         let base = key(3, "display-a", None, true, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(base, 0.0, 0.5));
+        assert!(!tracker.observe(base, true, 0.0, 0.5));
 
         let atmos = key(3, "display-a", None, true, WindowsQuality::Atmos, false);
-        assert!(!tracker.observe(atmos.clone(), 0.1, 0.5));
-        assert!(tracker.observe(atmos.clone(), 0.6, 0.5), "quality change notifies");
-        assert!(!tracker.observe(atmos.clone(), 1.0, 0.5), "no repeat");
+        assert!(!tracker.observe(atmos.clone(), false, 0.1, 0.5));
+        assert!(tracker.observe(atmos.clone(), false, 0.6, 0.5), "quality change notifies");
+        assert!(!tracker.observe(atmos.clone(), false, 1.0, 0.5), "no repeat");
 
         let stereo = key(3, "display-a", None, true, WindowsQuality::Stereo, true);
-        assert!(!tracker.observe(stereo.clone(), 1.1, 0.5));
-        assert!(tracker.observe(stereo.clone(), 1.6, 0.5), "receiver eligibility notifies");
-        assert!(!tracker.observe(stereo, 2.0, 0.5), "no repeat");
+        assert!(!tracker.observe(stereo.clone(), false, 1.1, 0.5));
+        assert!(tracker.observe(stereo.clone(), false, 1.6, 0.5), "receiver eligibility notifies");
+        assert!(!tracker.observe(stereo, false, 2.0, 0.5), "no repeat");
 
         let endpoint = key(3, "display-b", None, true, WindowsQuality::Stereo, false);
-        assert!(!tracker.observe(endpoint.clone(), 2.1, 0.5));
-        assert!(tracker.observe(endpoint, 2.6, 0.5), "endpoint change notifies");
+        assert!(!tracker.observe(endpoint.clone(), false, 2.1, 0.5));
+        assert!(tracker.observe(endpoint, false, 2.6, 0.5), "endpoint change notifies");
     }
 
     #[test]
     fn route_tracker_starts_a_new_play_without_notifying_and_clears_pending_on_pause() {
         let mut tracker = WindowsRouteTracker::default();
         let first = key(1, "speakers", None, false, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(first, 0.0, 0.5));
+        assert!(!tracker.observe(first, true, 0.0, 0.5), "matching applied policy is the quiet new-play baseline");
         let changed = key(1, "receiver", None, false, WindowsQuality::Auto, false);
-        assert!(!tracker.observe(changed, 0.1, 0.5));
+        assert!(!tracker.observe(changed, false, 0.1, 0.5));
         tracker.clear_pending();
         assert_eq!(tracker.pending_deadline(0.5), None);
 
         let second = key(2, "receiver", None, false, WindowsQuality::Atmos, false);
-        assert!(!tracker.observe(second.clone(), 0.2, 0.5), "new play baseline");
-        assert!(!tracker.observe(second, 1.0, 0.5), "baseline is stable");
+        assert!(!tracker.observe(second.clone(), true, 0.2, 0.5), "new play baseline");
+        assert!(!tracker.observe(second, true, 1.0, 0.5), "baseline is stable");
+    }
+
+    #[test]
+    fn route_tracker_debounces_return_to_the_cancelled_baseline() {
+        let mut tracker = WindowsRouteTracker::default();
+        let base = key(7, "speakers", None, false, WindowsQuality::Stereo, false);
+        let changed = key(7, "speakers", None, false, WindowsQuality::Atmos, false);
+        assert!(!tracker.observe(base.clone(), true, 0.0, 0.5), "baseline");
+        assert!(!tracker.observe(changed.clone(), false, 0.1, 0.5), "leaving the baseline starts the debounce");
+        assert!(!tracker.observe(base.clone(), false, 0.2, 0.5), "returning to the cancelled key waits for the debounce");
+        assert!(!tracker.observe(base.clone(), false, 0.5, 0.5), "still settling");
+        assert!(tracker.observe(base.clone(), false, 0.71, 0.5), "settled return to the cancelled key notifies once");
+        assert!(!tracker.observe(base, false, 1.3, 0.5), "no repeat");
+    }
+
+    #[test]
+    fn route_tracker_restarts_the_return_debounce_on_a_transient_flip() {
+        let mut tracker = WindowsRouteTracker::default();
+        let base = key(7, "speakers", None, false, WindowsQuality::Stereo, false);
+        let changed = key(7, "speakers", None, false, WindowsQuality::Atmos, false);
+        assert!(!tracker.observe(base.clone(), true, 0.0, 0.5));
+        assert!(!tracker.observe(changed.clone(), false, 0.1, 0.5));
+        assert!(!tracker.observe(base.clone(), false, 0.2, 0.5));
+        assert!(!tracker.observe(changed.clone(), false, 0.3, 0.5));
+        assert!(!tracker.observe(base.clone(), false, 0.4, 0.5));
+        assert!(!tracker.observe(base.clone(), false, 0.8, 0.5), "0.4s is not enough after the last flip");
+        assert!(tracker.observe(base, false, 0.91, 0.5), "settled once after the last flip");
+    }
+
+    #[test]
+    fn route_tracker_first_observation_must_not_hide_a_mismatched_policy() {
+        let mut tracker = WindowsRouteTracker::default();
+        let first = key(7, "speakers", None, false, WindowsQuality::Auto, false);
+        assert!(tracker.observe(first.clone(), false, 0.0, 0.5), "a first key differing from the backend's applied policy notifies");
+        assert!(!tracker.observe(first, false, 0.1, 0.5), "the baseline is then stable");
+    }
+
+    #[test]
+    fn route_tracker_arm_retry_debounces_a_cancelled_backend_lookup() {
+        let mut tracker = WindowsRouteTracker::default();
+        let base = key(7, "speakers", None, false, WindowsQuality::Stereo, false);
+        let other = key(7, "receiver", None, false, WindowsQuality::Stereo, false);
+        assert!(!tracker.observe(base.clone(), true, 0.0, 0.5));
+        tracker.arm_retry(other.clone(), 1.0);
+        assert_eq!(tracker.pending_deadline(0.5), None, "only the settled baseline can arm a retry");
+        tracker.arm_retry(base.clone(), 1.0);
+        assert_eq!(tracker.pending_deadline(0.5), Some(1.5));
+        assert!(!tracker.observe(base.clone(), true, 1.2, 0.5), "retry waits out the debounce");
+        assert!(!tracker.observe(base.clone(), true, 1.49, 0.5));
+        assert!(tracker.observe(base.clone(), true, 1.5, 0.5), "settled cancelled policy rechecks once");
+        assert!(!tracker.observe(base, true, 2.0, 0.5), "and does not repeat");
     }
 }
 
