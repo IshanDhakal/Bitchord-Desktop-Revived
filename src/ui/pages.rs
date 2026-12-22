@@ -4486,6 +4486,12 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        if cfg!(target_os = "macos") {
+            setting_row(ui, tr!("settings-rubber-band-scrolling"), Some(tr!("settings-rubber-band-scrolling-desc")), |ui| {
+                toggle(ui, &mut app.rubber_band, tr!("settings-rubber-band-scrolling"));
+            });
+        }
+        divider(ui);
         settings_zoom(ui);
     });
 }
