@@ -133,7 +133,8 @@ the truth.
   minutes; `cargo check --tests` a couple of minutes after that. Never
   `cargo clean` to fix a slow build.
 - **The disk is small; a session that builds starts by clearing what it can.**
-  Safe to clear: `/tmp` (`rm -rf /tmp/*` — nothing there survives anyway),
+  Safe to clear: stale `/tmp` entries that no running workflow uses (not
+  `/tmp/profile` or `/tmp/shots` from docs/headless.md),
   `pip cache purge`, `npm cache clean --force`, `apt-get clean` where the
   user can run it, and the browser tool caches (`~/.cache/ms-playwright`,
   `~/.cache/puppeteer` — over 1 GB together on one image). A clippy pass
