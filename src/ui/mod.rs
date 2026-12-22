@@ -231,6 +231,8 @@ pub enum Action {
     /// The open playlist's collaboration settings.
     Collaborate,
     DeletePlaylist,
+    /// An album's cover, opened from its page for a full-size preview.
+    PreviewAlbumCover(Vec<crate::model::Thumb>),
     /// A song (to Library › Songs), an album or someone else's playlist: saved (true) or removed.
     SaveToLibrary(Target, bool),
     /// Subscribe to the open artist (true), or unsubscribe.
@@ -283,6 +285,8 @@ enum Dialog {
     /// The artist page's About, from the card on the banner: the channel's picture and
     /// the full description, which the card only previews.
     ArtistAbout { name: String, description: String, avatar: Option<String>, subscribers: Option<u64> },
+    /// An album's cover at full size, over a gray of the page behind it.
+    AlbumCover(dialogs::AlbumCover),
 }
 
 /// The backup-stream prompt's state: hidden until a bot-checked stream is refused,
