@@ -51,6 +51,10 @@ pub struct Listening {
     /// Songs named "Not recommended" from a song's menu; they never come back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub banned: Vec<String>,
+    /// Artists blocked from a song's menu, lowercased, beside the skip-derived ones:
+    /// nothing of theirs grows a row or lines a radio up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<String>,
     /// Liked songs, newest first (the taste counts only the newest fifty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub liked: Vec<Track>,
@@ -127,6 +131,24 @@ impl Listening {
         self.events.retain(|e| e.track.id != id);
     }
 
+    /// An artist was blocked from a song's menu: whatever they're on sits out of
+    /// recommendations until the block is taken back. The skips of theirs still
+    /// stand — a block isn't a clean slate, the way Mochy's `BlockedArtists` sits
+    /// beside its skip-derived rulings.
+    pub fn block_artist(&mut self, name: &str) {
+        let name = name.to_lowercase();
+        if name.is_empty() || self.blocked.iter().any(|b| *b == name) {
+            return;
+        }
+        self.blocked.push(name);
+    }
+
+    /// A block taken back (the toast's Undo). Skip-derived rulings stay theirs.
+    pub fn unblock_artist(&mut self, name: &str) {
+        let name = name.to_lowercase();
+        self.blocked.retain(|b| *b != name);
+    }
+
     /// An unlike takes the song out of the likes the taste reads.
     pub fn unliked(&mut self, id: &str) {
         self.liked.retain(|t| t.id != id);
@@ -155,15 +177,22 @@ impl Listening {
         out
     }
 
-    /// Artists kept out of recommendations: three or more recent skips each.
+    /// Artists kept out of recommendations: the ones blocked from a song's menu, and
+    /// three or more recent skips each.
     pub fn avoid_artists(&self) -> Vec<String> {
+        let mut out = self.blocked.clone();
         let mut counts: std::collections::HashMap<String, u32> = Default::default();
         for s in &self.skips {
             for a in &s.artists {
                 *counts.entry(a.to_lowercase()).or_default() += 1;
             }
         }
-        counts.into_iter().filter(|(_, n)| *n >= 3).map(|(a, _)| a).collect()
+        for (artist, n) in counts {
+            if n >= 3 && !out.iter().any(|b| *b == artist) {
+                out.push(artist);
+            }
+        }
+        out
     }
 
     /// The most played songs in the last `days`, by seconds listened; `offset`
@@ -455,6 +484,30 @@ mod tests {
         l.note_left(song("a", "X", Some(200)), at(0.0), 4.0);
         l.ban("a");
         assert!(l.events.is_empty() && l.skips.is_empty() && l.avoid_songs().len() == 1);
+    }
+
+    #[test]
+    fn a_blocked_artist_sits_out_and_an_unblock_only_takes_the_block_back() {
+        let mut l = Listening::default();
+        // the block, whatever the case of the name they're blocked by
+        l.block_artist("Skip Me");
+        assert_eq!(l.avoid_artists(), vec!["skip me".to_owned()]);
+        // three skips of theirs too: still one ruling, not two
+        for i in 0..3 {
+            l.note_left(song(&format!("s{i}"), "Skip Me", Some(200)), at(0.0), 4.0);
+        }
+        assert_eq!(l.avoid_artists(), vec!["skip me".to_owned()]);
+        // taken back: the skips' own ruling stands
+        l.unblock_artist("skip me");
+        assert_eq!(l.avoid_artists(), vec!["skip me".to_owned()]);
+        // and the block itself survives the round trip to disk
+        l.unblock_artist("skip me");
+        l.block_artist("Again");
+        let back: Listening = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert_eq!(back.blocked, vec!["again".to_owned()]);
+        // an empty name blocks no one
+        l.block_artist("");
+        assert_eq!(l.blocked.len(), 1);
     }
 
     #[test]

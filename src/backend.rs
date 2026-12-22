@@ -1692,11 +1692,19 @@ impl Backend {
                         async move {
                             let queue = ytm::radio(api, &seed.id, me, 25).await.ok()?;
                             let tracks = crate::recommend::pick(queue, taste, hide, 10, 2, &mut crate::recommend::Rng::new());
-                            (!tracks.is_empty()).then(|| crate::recommend::Row {
+                            if tracks.is_empty() {
+                                return None;
+                            }
+                            // the row's garnish: the playlists the seed's Related page
+                            // lists (Mochy's rows carry up to three beside their songs)
+                            let shelves = ytm::related(api, &seed.id, me).await.unwrap_or_default();
+                            let playlists = related_playlists(&shelves, 3);
+                            Some(crate::recommend::Row {
                                 kind: crate::recommend::Kind::BecauseYouLike,
                                 title: seed.title.clone(),
                                 thumb: model::pick(&seed.thumbs, 544).map(str::to_owned),
                                 tracks,
+                                playlists,
                                 endpoint: None,
                             })
                         }
@@ -1719,11 +1727,18 @@ impl Backend {
                             let queue = ytm::radio_playlist(api, &format!("RDATAR{id}"), me, 40).await.ok()?;
                             let others: Vec<Track> = queue.into_iter().filter(|song| song.artists.iter().all(|a| a.id.as_deref() != Some(id) && !a.name.eq_ignore_ascii_case(name))).collect();
                             let tracks = crate::recommend::pick(others, taste, hide, 12, 1, &mut crate::recommend::Rng::new());
-                            (!tracks.is_empty()).then(|| crate::recommend::Row {
+                            if tracks.is_empty() {
+                                return None;
+                            }
+                            // the playlists their page lists ("Featured on", "Playlists by"):
+                            // two, the way Mochy's artist rows carry them
+                            let playlists = page.playlists.iter().take(2).cloned().collect();
+                            Some(crate::recommend::Row {
                                 kind: crate::recommend::Kind::MoreLike,
                                 title: name.to_owned(),
                                 thumb: model::pick(&page.banner, 120).map(str::to_owned),
                                 tracks,
+                                playlists,
                                 endpoint: Some(crate::recommend::Endpoint::Artist(id.to_owned())),
                             })
                         }
@@ -2304,8 +2319,13 @@ impl Backend {
                 songs.truncate(40);
                 crate::recommend::Rng::new().shuffle(&mut songs);
                 let tracks = crate::recommend::pick(songs, taste, hide, 9, 2, &mut crate::recommend::Rng::new());
+                // the page's playlist shelf, shuffled, three of them — Mochy's genre
+                // rows carry theirs the same way
+                let mut playlists = shelf_playlists(&page.shelves);
+                crate::recommend::Rng::new().shuffle(&mut playlists);
+                playlists.truncate(3);
                 let title = page.title;
-                (!tracks.is_empty()).then(|| crate::recommend::Row { kind: *kind, title, tracks, thumb: None, endpoint: Some(crate::recommend::Endpoint::Mood(params)) })
+                (!tracks.is_empty()).then(|| crate::recommend::Row { kind: *kind, title, tracks, playlists, thumb: None, endpoint: Some(crate::recommend::Endpoint::Mood(params)) })
             }
         }))
         .await
@@ -5048,6 +5068,34 @@ async fn itunes_genre(http: &reqwest::Client, name: &str) -> Option<String> {
 /// A release card's year, as its subtitle spells it out ("Album • Artist • 2024").
 fn card_year(c: &Card) -> Option<u64> {
     c.subtitle.split([' ', '•', ',']).find_map(|t| t.trim().parse::<u64>().ok().filter(|y| (1950..=2100).contains(y)))
+}
+
+/// The playlist cards among a Related page's shelves, up to `limit` of them — a
+/// "Because you like" row's garnish.
+fn related_playlists(shelves: &[crate::model::Shelf], limit: usize) -> Vec<Card> {
+    let mut out: Vec<Card> = Vec::new();
+    for s in shelves {
+        if let crate::model::ShelfKind::Cards(cards) = &s.kind {
+            out.extend(cards.iter().filter(|c| matches!(c.target, Target::Playlist(_))).cloned());
+        }
+        out.truncate(limit);
+        if out.len() == limit {
+            break;
+        }
+    }
+    out
+}
+
+/// The cards of the first shelf that lists playlists only — a genre page's playlist
+/// shelf, whose cards a genre row carries beside its songs.
+fn shelf_playlists(shelves: &[crate::model::Shelf]) -> Vec<Card> {
+    shelves
+        .iter()
+        .find_map(|s| match &s.kind {
+            crate::model::ShelfKind::Cards(cards) if !cards.is_empty() && cards.iter().all(|c| matches!(c.target, Target::Playlist(_))) => Some(cards.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Whether `author` names one of the seed artists.

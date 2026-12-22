@@ -18,6 +18,8 @@ pub enum Undo {
     Removal { id: String, rows: Vec<Taken>, seq: u64 },
     /// A playlist deleted, and its card with its place in the library.
     Delete { id: String, card: Option<(usize, Card)> },
+    /// An artist blocked out of recommendations, until the toast is done.
+    Block { name: String },
 }
 
 impl Undo {
@@ -28,6 +30,8 @@ impl Undo {
             Undo::Unlike { send, .. } => Some(send),
             Undo::Removal { id, rows, seq } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id, seq }),
             Undo::Delete { id, .. } => Some(Req::DeletePlaylist(id)),
+            // A block tells no one but the taste, and the taste lives here.
+            Undo::Block { .. } => None,
         }
     }
 }
@@ -227,6 +231,11 @@ impl App {
                     // Not among the cards shown: it comes back with the library.
                     _ => self.request_library(),
                 }
+            }
+            Undo::Block { name } => {
+                self.toast = None;
+                self.listening.unblock_artist(&name);
+                self.store_listening();
             }
         }
     }

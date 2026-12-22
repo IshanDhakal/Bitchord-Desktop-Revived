@@ -1219,6 +1219,14 @@ pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remov
     {
         acts.push(Action::NotRecommended(t.clone()));
     }
+    // Mochy's other ruling: the main artist's songs stay out of recommendations too,
+    // taken back from the toast while it shows.
+    if !crate::local::is_local(&t.id)
+        && let Some(artist) = t.artists.first()
+        && menu_action(ui, Some(icon::USER), &tr!("ui-block-artist", artist = artist.name.clone()))
+    {
+        acts.push(Action::BlockArtist(artist.name.clone()));
+    }
     ui.add_space(3.0);
 }
 
@@ -1688,6 +1696,39 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), o.queue_remove, acts));
     // Right-click anywhere on the row opens the same menu.
     glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, None, o.liked, o.remove.as_ref(), o.queue_remove, acts));
+    resp
+}
+
+/// A playlist among a recommendation row's songs (Mochy's home rows mix them in):
+/// the cover where a song row's sits, the name where the song's title does, and a
+/// click opening the playlist. Nothing else about it behaves like a song.
+pub fn playlist_row(ui: &mut Ui, c: &Card, acts: &mut Vec<Action>) -> Response {
+    let (rect, base) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return base;
+    }
+    let resp = named(base.clone(), &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), base.id.with("h"), pointer_on(&base) && ui.ctx().dragged_id().is_none(), 0.15);
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 8.0, theme::glass(0.07 * h));
+    }
+    let x = rect.left() + 10.0;
+    let cy = rect.center().y;
+    let img = Rect::from_min_size(pos2(x, cy - 20.0), Vec2::splat(40.0));
+    let tr = theme::thumb_radius();
+    paint_cover(ui, img, &c.thumbs, tr, 1.0);
+    if h > 0.0 {
+        ui.painter().rect_filled(img, tr, theme::shade(0.35 * h));
+        ui.painter().text(img.center(), Align2::CENTER_CENTER, "↗", theme::semibold(16.0), theme::with_alpha(theme::text(), h));
+    }
+    // the name where a song row's title stands, the kind where its artists do
+    let title = galley(ui, &c.title, theme::semibold(14.5), theme::text(), rect.right() - 51.0 - x - 54.0);
+    galley_tipped(ui, pos2(x + 54.0, cy - 18.0), title, theme::text(), &c.title);
+    let sub = if c.subtitle.is_empty() { "Playlist".to_owned() } else { format!("Playlist \u{2022} {}", c.subtitle) };
+    ui.painter().text(pos2(x + 54.0, cy + 4.0), Align2::LEFT_CENTER, sub, theme::regular(13.0), theme::text_dim());
+    if resp.clicked() {
+        acts.push(Action::Open(c.target.clone()));
+    }
     resp
 }
 

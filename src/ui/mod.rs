@@ -248,6 +248,9 @@ pub enum Action {
     TransferPick(Track),
     /// Keep this song out of what Home grows from what you play (see `listening`).
     NotRecommended(Track),
+    /// Keep the artist (by name) out of what Home grows and what lines up around
+    /// a song — Mochy's BlockedArtists, undone from the toast while it shows.
+    BlockArtist(String),
 }
 
 /// Edit playlist's picture, changed.

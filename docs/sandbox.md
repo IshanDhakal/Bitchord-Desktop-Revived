@@ -87,8 +87,11 @@ the truth.
   they never link. CI is unaffected (it runs without `env.sh`'s
   RUSTFLAGS). The fix that works without touching `env.sh`: copy the
   freshly built vendored archives into the prefix that is searched first —
-  `out=$(ls -d target/debug/build/openssl-sys-*/out | head -n1); cp "$out"/openssl-build/install/lib/lib{crypto,ssl}.a ~/gtk-local/usr/lib/x86_64-linux-gnu/`
-  — pick one actual `openssl-sys-<hash>/out` for the intended build — then
+  `out=$(ls -d target/debug/build/openssl-sys*/out target/debug/build/openssl-sys/*/out 2>/dev/null | head -n1); cp "$out"/openssl-build/install/lib/lib{crypto,ssl}.a ~/gtk-local/usr/lib/x86_64-linux-gnu/`
+  — the two globs cover both build-dir layouts (cargo ≤1.8x's flat
+  `openssl-sys-<hash>/out`, newer cargo's two-level `openssl-sys/<hash>/out`;
+  the flat one alone matches nothing on the current toolchain); when several
+  `out`s exist, pick one that has `openssl-build/install/lib` — then
   `cargo clean -p openssl-sys` and rerun.
 - **The workspace filesystem is 9p.** File leases don't work on it, so the
   AppImage file-lease test can never pass here. That failure is the

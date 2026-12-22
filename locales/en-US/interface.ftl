@@ -35,6 +35,7 @@ ui-add-queue = Add to queue
 ui-remove-queue = Remove from queue
 ui-add-playlist = Add to playlist
 ui-remove-playlist = Remove from playlist
+ui-block-artist = Block { $artist } from recommendations
 ui-save-library = Save to library
 ui-remove-library = Remove from library
 ui-like = Like

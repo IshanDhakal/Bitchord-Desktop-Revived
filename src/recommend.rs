@@ -2,11 +2,15 @@
 //! the rows themselves — the port of Mochy's `HomeRecommender`: rows from a song
 //! ("Because you like …"), from an artist ("More like …"), from a genre, and the
 //! picking and arranging that keep them fresh (mostly-unheard songs, a few you
-//! know, spread across artists, never anything you skipped).
+//! know, spread across artists, never anything you skipped). Each row carries a
+//! few playlists beside its songs, mixed in a playlist after every three songs
+//! (Mochy's `mix`), from wherever its half of the row grew: a song's Related page,
+//! an artist's, a genre's.
 //!
 //! Everything here is plain math over the local listening history, so the taste is
-//! built wherever the rows are asked for; the network halves (a song's radio, an
-//! artist's page, a genre's page) go through the backend's requests.
+//! built wherever the rows are asked for; the network halves (a song's radio and
+//! Related page, an artist's page, a genre's page) go through the backend's
+//! requests.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -41,9 +45,37 @@ pub struct Row {
     /// What the row grew from: the song, the artist, the genre.
     pub title: String,
     pub tracks: Vec<Track>,
+    /// The playlists the row carries beside its songs (Mochy's rows mix them in: a
+    /// playlist after every three songs, the rest at the end — see [`mix`]).
+    pub playlists: Vec<crate::model::Card>,
     /// The seed's cover, for the header beside the title.
     pub thumb: Option<String>,
     pub endpoint: Option<Endpoint>,
+}
+
+/// Where a mixed row's tile goes: the `tracks`' song at its index, or the
+/// `playlists`' card at its.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mixed {
+    Song(usize),
+    Playlist(usize),
+}
+
+/// Mochy's `mix`: a playlist after every three songs, the rest of the playlists at
+/// the end — a row reads as songs with a place to hear more of them, not songs and
+/// then a shelf of playlists.
+pub fn mix(songs: usize, playlists: usize) -> Vec<Mixed> {
+    let mut out: Vec<Mixed> = Vec::with_capacity(songs + playlists);
+    let mut next = 0;
+    for song in 0..songs {
+        out.push(Mixed::Song(song));
+        if (song + 1) % 3 == 0 && next < playlists {
+            out.push(Mixed::Playlist(next));
+            next += 1;
+        }
+    }
+    out.extend((next..playlists).map(Mixed::Playlist));
+    out
 }
 
 /// Chance where a stronger score is likelier to win but never certain to — a
@@ -338,8 +370,8 @@ pub fn queue_radio(tracks: Vec<Track>, taste: &TasteLite, per_artist: usize, rng
 /// The rows in the order Home shows them: a song row, an artist row and a genre
 /// row in turn, the new genres last (the new-releases card row slots in after the
 /// first round, where the page draws it). A song only shows up in the first row
-/// that has it, and a row left with fewer than four songs is dropped (Mochy's
-/// `arrange`).
+/// that has it, a playlist likewise, and a row left with fewer than four items —
+/// songs and playlists both — is dropped (Mochy's `arrange`).
 pub fn arrange(because: Vec<Row>, more_like: Vec<Row>, your_genres: Vec<Row>, new_genres: Vec<Row>) -> Vec<Row> {
     let mut rounds = [VecDeque::from(because), VecDeque::from(more_like), VecDeque::from(your_genres)];
     let mut ordered = Vec::new();
@@ -352,13 +384,15 @@ pub fn arrange(because: Vec<Row>, more_like: Vec<Row>, your_genres: Vec<Row>, ne
     }
     ordered.extend(new_genres);
     let mut seen = HashSet::new();
+    let mut seen_playlists = HashSet::new();
     ordered
         .into_iter()
         .map(|mut r| {
             r.tracks.retain(|t| seen.insert(t.id.clone()));
+            r.playlists.retain(|c| matches!(&c.target, crate::model::Target::Playlist(id) if seen_playlists.insert(id.clone())));
             r
         })
-        .filter(|r| r.tracks.len() >= 4)
+        .filter(|r| r.tracks.len() + r.playlists.len() >= 4)
         .collect()
 }
 
@@ -580,20 +614,46 @@ mod tests {
 
     #[test]
     fn arranging_deals_the_rows_and_drops_the_thin_ones() {
-        let row = |kind: Kind, title: &str, n: usize| Row { kind, title: title.into(), tracks: (0..n).map(|i| song(&format!("{title}{i}"), "AA", None)).collect(), thumb: None, endpoint: None };
+        let row = |kind: Kind, title: &str, n: usize| Row { kind, title: title.into(), tracks: (0..n).map(|i| song(&format!("{title}{i}"), "AA", None)).collect(), playlists: Vec::new(), thumb: None, endpoint: None };
         let arranged = arrange(vec![row(Kind::BecauseYouLike, "s1", 5)], vec![row(Kind::MoreLike, "m1", 5)], vec![row(Kind::YourGenre, "g1", 5)], vec![row(Kind::NewGenre, "fresh", 5)]);
         let kinds: Vec<Kind> = arranged.iter().map(|r| r.kind).collect();
         assert_eq!(kinds, vec![Kind::BecauseYouLike, Kind::MoreLike, Kind::YourGenre, Kind::NewGenre]);
-        // a row with fewer than four songs after dedup is dropped
+        // a row with fewer than four items after dedup is dropped
         let arranged = arrange(vec![row(Kind::BecauseYouLike, "s1", 3)], vec![], vec![], vec![]);
         assert!(arranged.is_empty());
         // the first row that has a song keeps it
         let dup_s = row(Kind::BecauseYouLike, "s2", 5);
-        let dup_m = Row { kind: Kind::MoreLike, title: "m2".into(), tracks: dup_s.tracks.clone(), thumb: None, endpoint: None };
+        let dup_m = Row { kind: Kind::MoreLike, title: "m2".into(), tracks: dup_s.tracks.clone(), playlists: Vec::new(), thumb: None, endpoint: None };
         let arranged = arrange(vec![dup_s], vec![dup_m], vec![], vec![]);
         // the first row that has a song keeps it; the other one goes thin and is dropped
         assert_eq!(arranged.len(), 1);
         assert_eq!(arranged[0].tracks.len(), 5);
+    }
+
+    #[test]
+    fn a_row_counts_its_playlists_toward_the_four_and_dedups_them() {
+        // two songs and two playlists stand, the way Mochy counts its items
+        let pl = |id: &str| crate::model::Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: crate::model::Target::Playlist(id.into()), round: false, links: Vec::new(), album: None };
+        let row = Row { kind: Kind::BecauseYouLike, title: "s".into(), tracks: vec![song("t1", "AA", None), song("t2", "BB", None)], playlists: vec![pl("PL1"), pl("PL2")], thumb: None, endpoint: None };
+        let arranged = arrange(vec![row], vec![], vec![], vec![]);
+        assert_eq!(arranged.len(), 1);
+        // a playlist shows in the first row that has it; the other row's copy goes
+        let first = Row { kind: Kind::BecauseYouLike, title: "s".into(), tracks: vec![song("t1", "AA", None), song("t2", "BB", None), song("t3", "CC", None), song("t4", "DD", None)], playlists: vec![pl("PL1")], thumb: None, endpoint: None };
+        let second = Row { kind: Kind::MoreLike, title: "m".into(), tracks: vec![song("m1", "EE", None), song("m2", "FF", None), song("m3", "GG", None), song("m4", "HH", None)], playlists: vec![pl("PL1"), pl("PL9")], thumb: None, endpoint: None };
+        let arranged = arrange(vec![first], vec![second], vec![], vec![]);
+        assert_eq!(arranged[0].playlists.len(), 1);
+        assert_eq!(arranged[1].playlists, vec![pl("PL9")]);
+    }
+
+    #[test]
+    fn mixing_deals_a_playlist_after_every_three_songs_the_rest_at_the_end() {
+        // three songs in, the first playlist; six in, the second; the rest trail
+        let m = mix(7, 3);
+        assert_eq!(m, vec![Mixed::Song(0), Mixed::Song(1), Mixed::Song(2), Mixed::Playlist(0), Mixed::Song(3), Mixed::Song(4), Mixed::Song(5), Mixed::Playlist(1), Mixed::Song(6), Mixed::Playlist(2)]);
+        // fewer songs than a round: the playlists gather at the end
+        assert_eq!(mix(2, 2), vec![Mixed::Song(0), Mixed::Song(1), Mixed::Playlist(0), Mixed::Playlist(1)]);
+        assert!(mix(0, 0).is_empty());
+        assert_eq!(mix(3, 0).len(), 3);
     }
 
     #[test]

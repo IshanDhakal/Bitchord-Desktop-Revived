@@ -707,12 +707,13 @@ fn ranked_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut
     }
 }
 
-/// One of Home's recommendation rows (the HomeRecommender port): a song grid with
-/// a header for what it grew from — the seed's cover beside the title, a Show all
-/// onto the artist or genre — and clicking a song starts its radio, as the feed's do.
-/// A row with nowhere to send a Show all (a "Because you like" one) is a handful
-/// of songs rather than a grid's worth: it lays out as big covers, the way Listen
-/// again does.
+/// One of Home's recommendation rows (the HomeRecommender port): its songs with a
+/// few playlists mixed in — a playlist after every three songs, the rest at the end
+/// (Mochy's `mix`) — a header for what the row grew from, the seed's cover beside
+/// the title, a Show all onto the artist or genre, and clicking a song starts its
+/// radio, as the feed's do. A row with nowhere to send a Show all (a "Because you
+/// like" one) is a handful of songs rather than a grid's worth: it lays out as big
+/// covers, the way Listen again does.
 fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, r: &crate::recommend::Row) {
     let strap = match r.kind {
         crate::recommend::Kind::BecauseYouLike => "Because you like",
@@ -730,7 +731,11 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         }
     }
     let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
-    if tracks.is_empty() {
+    // a row carries playlists beside its songs (Mochy's rows do): a playlist after
+    // every three songs, the rest at the end — the drawing maps each place to the
+    // row's own tiles
+    let mixed = crate::recommend::mix(tracks.len(), r.playlists.len());
+    if mixed.is_empty() {
         return;
     }
     let nudge = right as i32 - l as i32;
@@ -738,27 +743,39 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         // Nothing behind a Show all: the songs are the row's whole worth, and
         // covers say more than thin rows do at that size.
         let tile = feed_tile(ui, true);
-        h_scroll(ui, id, nudge, tracks.len(), tile, 20.0, |ui| {
+        h_scroll(ui, id, nudge, mixed.len(), tile, 20.0, |ui| {
             ui.spacing_mut().item_spacing.x = 20.0;
-            for (i, t) in tracks.iter().enumerate() {
-                let is_liked = liked.contains(&t.id);
-                arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, &super::responses::song_card(t), tile, is_liked, None, acts));
+            for (i, m) in mixed.iter().enumerate() {
+                let tile_card = match m {
+                    crate::recommend::Mixed::Song(t) => super::responses::song_card(tracks[*t]),
+                    crate::recommend::Mixed::Playlist(p) => r.playlists[*p].clone(),
+                };
+                let is_liked = matches!(m, crate::recommend::Mixed::Song(t) if liked.contains(&tracks[*t].id));
+                arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, &tile_card, tile, is_liked, None, acts));
             }
         });
         return;
     }
     let col_w = feed_tile(ui, false);
     let mut picked = None;
-    h_scroll(ui, id, nudge, tracks.len().div_ceil(3), col_w, 20.0, |ui| {
+    h_scroll(ui, id, nudge, mixed.len().div_ceil(3), col_w, 20.0, |ui| {
         ui.spacing_mut().item_spacing.x = 20.0;
-        for (c, col) in tracks.chunks(3).enumerate() {
+        for (c, col) in mixed.chunks(3).enumerate() {
             ui.allocate_ui(vec2(col_w, 3.0 * 60.0), |ui| {
                 ui.set_width(col_w);
                 ui.vertical(|ui| {
-                    for (i, t) in col.iter().enumerate() {
-                        let o = rows_ctx.opts(liked, t, None, false);
-                        if arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
-                            picked = Some(c * 3 + i);
+                    for (i, m) in col.iter().enumerate() {
+                        match m {
+                            crate::recommend::Mixed::Song(song) => {
+                                let t = tracks[*song];
+                                let o = rows_ctx.opts(liked, t, None, false);
+                                if arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                                    picked = Some(*song);
+                                }
+                            }
+                            crate::recommend::Mixed::Playlist(p) => {
+                                arrive::item(ui, g, 1 + c + i, 10.0, |ui| widgets::playlist_row(ui, &r.playlists[*p], acts));
+                            }
                         }
                     }
                 });

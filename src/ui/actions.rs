@@ -166,6 +166,13 @@ impl App {
                 self.store_listening();
                 self.toast(format!("\"{}\" won't be recommended", t.title));
             }
+            Action::BlockArtist(name) => {
+                self.listening.block_artist(&name);
+                self.store_listening();
+                // the block only has to be taken back from here — the skips of
+                // theirs, if any, are theirs to keep — so the Undo is a plain one
+                self.toast_undo(format!("Songs by {name} won't be recommended"), Undo::Block { name: name.clone() });
+            }
             Action::Open(Target::Album(id)) => self.go(Page::Album(id)),
             // Library › Songs is a tab, not a playlist page.
             Action::Open(Target::Playlist(id)) if id == LIBRARY_SONGS => self.go(Page::Library(LibTab::Saved)),

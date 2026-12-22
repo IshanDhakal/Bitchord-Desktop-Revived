@@ -65,6 +65,13 @@ cargo build              # target/debug/bitchord — run it with env.sh sourced
 ```
 
 The clippy gate above is the CI lint contract: run it before handing work over.
+
+The hand-over gate is **clippy + the test line above — never a full
+`cargo build`**: `--all-targets` already type-checks the bin, the two
+profiles the gate leaves behind fill about 5 GB of `target/`, and the
+app's own link on top of them is what runs the disk out. Building the bin
+is for actually launching it (docs/headless.md), not for verifying work.
+
 Bootstrap installs the clippy component itself — the rustup `minimal` profile
 alone doesn't carry it, and `cargo clippy` without it fails with a missing
 component, which has stalled a session.
@@ -125,6 +132,11 @@ Placeholders are Fluent's: `tr!("id", count = n)`.
 
 ## Porting from upstream ytm-rs
 
+0. To read upstream history without paying for it in disk: clone shallow
+   (`git clone --depth 1 https://github.com/grapedjuice/ytm-rs.git`),
+   and only deepen as far as the log you need
+   (`git fetch --deepen 100`, or `--unshallow` for all of it). `git log -S`
+   on a shallow clone finds nothing — deepen first, then search.
 1. Read the upstream diff: `git -C <ytm-rs> show <commit> -- src/`.
 2. Never copy a whole file over the fork's version — the fork's files carry
    BitChord features upstream doesn't have. Apply the change surgically.
