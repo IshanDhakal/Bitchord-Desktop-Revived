@@ -256,6 +256,26 @@ impl App {
                     self.prefetch_next();
                 }
             }
+            Action::QueueRemoveMany(rows) => {
+                // The steered phone's own queue, as one removal per row: the link protocol
+                // can remove a row on it, but not many at once.
+                if let Some(remote) = self.steered() {
+                    if self.is_connect_remote() {
+                        self.toast("Queue editing isn't supported while playing on your phone.");
+                    } else {
+                        for row in &rows {
+                            if let Some(spot) = steer_spot(&remote, *row) {
+                                self.connect.link.remote_queue("remove", spot);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(saved) = self.queue.remove_many(&rows) {
+                    self.toast_undo(tr!("status-removed-queue"), Undo::Queue(saved));
+                    self.prefetch_next();
+                }
+            }
             Action::QueueNext(i) => {
                 // A steered phone's up next is its own queue, mirrored here: the link
                 // protocol can jump or remove a row on it, but not reorder one, so the
@@ -797,6 +817,9 @@ impl App {
                     }
                     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 }
+            } else if self.queue.sel.on && self.queue_shown() {
+                // Picking in the queue: its Esc, not the panel behind the picks.
+                self.queue.sel.clear();
             } else {
                 self.np_open = false;
             }
