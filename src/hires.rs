@@ -346,6 +346,9 @@ pub(crate) struct Candidate {
     quality: String,
     format: String,
     atmos: bool,
+    /// The row advertises a non-Atmos (stereo) mode beside any Atmos one, so a
+    /// non-Atmos request can still get its lossless copy.
+    stereo: bool,
     /// The addon marks this row as a lossy rendition (a discovered pick does).
     lossy: bool,
     stream_url: Option<String>,
@@ -512,11 +515,9 @@ impl Client {
                 // Every query's rows are kept: a strong metadata match can still
                 // answer `/stream` with a 404, and the fallback query's rows are
                 // the only recovery `open_first` has for that miss.
-                let candidates = if policy.skip_atmos {
-                    candidates.into_iter().filter(|c| !c.atmos).collect()
-                } else {
-                    candidates
-                };
+                // A row's Atmos hint can be wrong or mixed (audioModes alongside
+                // STEREO): keep every row eligible for a non-Atmos request and let
+                // the verified stream check reject an actual Atmos rendition.
                 for candidate in rank_policy(candidates, &title, &artist, track.duration, prefer_atmos, policy.lossless_first) {
                     if recheck && (!candidate.atmos || is_external(&candidate)) {
                         continue;
@@ -1389,6 +1390,7 @@ fn candidate(v: &Value) -> Option<Candidate> {
         format,
         atmos: hints_atmos(v) || v.get("atmosCandidate").and_then(Value::as_bool) == Some(true)
             || ["isAtmos", "isAtmosOnly"].iter().any(|key| v.get(*key).and_then(Value::as_bool) == Some(true)),
+        stereo: advertises_stereo(v) && v.get("isAtmosOnly").and_then(Value::as_bool) != Some(true),
         lossy: v.get("lossy").and_then(Value::as_bool).unwrap_or(false),
         stream_url: v.get("streamURL").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
     })
@@ -1457,6 +1459,18 @@ fn value_is_atmos(v: &Value) -> bool {
             s.contains("atmos") || s.contains("joc")
         }
         Value::Array(items) => items.iter().any(value_is_atmos),
+        _ => false,
+    }
+}
+
+fn advertises_stereo(v: &Value) -> bool {
+    ["audioMode", "audioModes"].iter().any(|key| v.get(*key).is_some_and(value_is_stereo))
+}
+
+fn value_is_stereo(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.to_ascii_lowercase().contains("stereo"),
+        Value::Array(items) => items.iter().any(value_is_stereo),
         _ => false,
     }
 }
@@ -1585,8 +1599,8 @@ fn is_hires_label(text: &str) -> bool {
     ["hi_res", "hi-res", "hires", "uhd", "24bit", "24-bit", "master"].iter().any(|w| lower.contains(w))
 }
 
-fn candidate_quality_rank(candidate: &Candidate) -> i32 {
-    if candidate.atmos {
+fn candidate_quality_rank(candidate: &Candidate, prefer_atmos: bool) -> i32 {
+    if candidate.atmos && (prefer_atmos || !candidate.stereo) {
         3
     } else if is_hires_label(&candidate.quality) || is_hires_label(&candidate.format) {
         2
@@ -1597,12 +1611,13 @@ fn candidate_quality_rank(candidate: &Candidate) -> i32 {
     }
 }
 
-fn candidate_quality_rank_policy(candidate: &Candidate, lossless_first: bool) -> i32 {
-    if lossless_first && candidate.atmos {
+fn candidate_quality_rank_policy(candidate: &Candidate, lossless_first: bool, prefer_atmos: bool) -> i32 {
+    let atmos_only = candidate.atmos && !(candidate.stereo && !prefer_atmos);
+    if lossless_first && atmos_only {
         // An unsolicited Atmos row is only a fallback when lossless is preferred.
         return -1;
     }
-    candidate_quality_rank(candidate)
+    candidate_quality_rank(candidate, prefer_atmos)
 }
 
 #[cfg(test)]
@@ -1615,7 +1630,7 @@ fn rank_policy(mut candidates: Vec<Candidate>, title: &str, artist: &str, durati
         .drain(..)
         .filter_map(|c| {
             let s = score(&c, title, artist, duration, prefer_atmos)?;
-            let q = candidate_quality_rank_policy(&c, lossless_first);
+            let q = candidate_quality_rank_policy(&c, lossless_first, prefer_atmos);
             Some((c, s, q))
         })
         .collect();
@@ -3230,6 +3245,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            stereo: false,
             lossy: false,
             stream_url: None,
         };
@@ -3249,6 +3265,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            stereo: false,
             lossy: false,
             stream_url: None,
         };
@@ -3324,6 +3341,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            stereo: false,
             lossy: false,
             stream_url: None,
         };
@@ -3340,6 +3358,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            stereo: false,
             lossy: false,
             stream_url: None,
         };
@@ -3360,6 +3379,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            stereo: false,
             lossy: false,
             stream_url: None,
         };
@@ -3380,6 +3400,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos: false,
+            stereo: false,
             lossy: false,
             stream_url: None,
         };
@@ -3399,6 +3420,7 @@ mod tests {
             quality: String::new(),
             format: String::new(),
             atmos,
+            stereo: false,
             lossy: false,
             stream_url: None,
         };
@@ -3994,6 +4016,7 @@ mod tests {
             quality: quality.into(),
             format: "flac".into(),
             atmos,
+            stereo: false,
             lossy: false,
             stream_url: None,
         };
@@ -4011,12 +4034,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn windows_stereo_skips_atmos_candidates_in_search() {
+    async fn windows_stereo_keeps_search_rows_for_the_verified_stream_check() {
         let (base, server) = serve(|path, _| async move {
             let body = match path.as_str() {
                 "/manifest.json" => r#"{"id":"test"}"#,
                 "/search" => r#"{"tracks":[
                     {"id":"atmos","title":"Test Song","artist":"Test Artist","audioMode":"DOLBY_ATMOS"},
+                    {"id":"mixed","title":"Test Song","artist":"Test Artist","audioModes":["STEREO","DOLBY_ATMOS"],"quality":"Lossless","format":"flac"},
                     {"id":"flac","title":"Test Song","artist":"Test Artist","quality":"LOSSLESS","format":"flac"}
                 ]}"#,
                 _ => panic!("unexpected addon request: {path}"),
@@ -4030,12 +4054,145 @@ mod tests {
             ..Default::default()
         };
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let rows = client.picks(&http, &track, false, Lookup::Playback, FindPolicy { skip_atmos: true, ..Default::default() }).await.unwrap();
-        assert!(rows.iter().all(|row| !row.atmos));
-        assert!(rows.iter().any(|row| row.id == "flac"));
-        // The ordinary lookup still keeps the unsolicited Atmos row as a candidate.
-        let rows = client.picks(&http, &track, false, Lookup::Playback, FindPolicy::default()).await.unwrap();
-        assert!(rows.iter().any(|row| row.atmos));
+        // Search hints are not trusted before /stream: skipping happens only for a
+        // verified Atmos rendition, so mixed rows remain eligible for stereo FLAC.
+        for policy in [FindPolicy { lossless_first: true, skip_atmos: true }, FindPolicy::default()] {
+            let rows = client.picks(&http, &track, false, Lookup::Playback, policy).await.unwrap();
+            assert!(
+                rows.iter().any(|row| row.id == "mixed" && row.atmos && row.stereo),
+                "{:?}",
+                rows.iter().map(|r| (&r.id, r.atmos, r.stereo)).collect::<Vec<_>>()
+            );
+            assert!(rows.iter().any(|row| row.id == "flac" && !row.atmos));
+            assert!(rows.iter().any(|row| row.id == "atmos" && row.atmos && !row.stereo));
+            if policy.skip_atmos {
+                assert_eq!(rows[0].id, "mixed", "the mixed lossless row should be tried before the Atmos-only row");
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stereo_and_decoder_free_auto_stream_lossless_from_a_mixed_atmos_row() {
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for policy in [
+            crate::backend::WindowsPolicy::new(crate::backend::WindowsQuality::Stereo, true, true),
+            crate::backend::WindowsPolicy::new(crate::backend::WindowsQuality::Auto, false, false),
+        ] {
+            let (requests, mut seen) = tokio::sync::mpsc::unbounded_channel();
+            let (base, server) = serve_target(move |target| {
+                requests.send(target.clone()).unwrap();
+                let body = match target.split('?').next().unwrap_or("") {
+                    "/manifest.json" => r#"{"id":"test","name":"Test Addon","resources":["search"]}"#,
+                    "/search" => r#"{"tracks":[
+                        {"id":"atmos","title":"Test Song","artist":"Test Artist","audioMode":"DOLBY_ATMOS","format":"flac"},
+                        {"id":"mixed","title":"Test Song","artist":"Test Artist","audioModes":["STEREO","DOLBY_ATMOS"],"quality":"Lossless","format":"flac"}
+                    ]}"#,
+                    "/stream/mixed" => r#"{"url":"https://example.invalid/mixed.flac","format":"flac","size":8192}"#,
+                    _ => return std::future::ready((404, String::new())),
+                };
+                std::future::ready((200, body.to_owned()))
+            }).await;
+            let client = Arc::new(Client::new(&base).unwrap());
+            let prefer_atmos = policy.prefer_atmos();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let stream = tokio::time::timeout(Duration::from_secs(2), find_with_policy(
+                &http,
+                &[client],
+                &track,
+                prefer_atmos,
+                deadline,
+                Lookup::Playback,
+                policy.find_policy(prefer_atmos),
+            )).await
+                .expect("stereo lookup timed out")
+                .expect("the mixed row's stereo FLAC should play");
+            assert_eq!(stream.url, "https://example.invalid/mixed.flac");
+            assert!(stream.info.lossless() && !stream.info.atmos);
+            let mut log = Vec::new();
+            while let Ok(target) = seen.try_recv() { log.push(target); }
+            assert!(log.iter().any(|t| t.split('?').next() == Some("/stream/mixed")), "{log:?}");
+            assert!(!log.iter().any(|t| t.contains("atmos=")), "no Atmos request: {log:?}");
+            assert!(!log.iter().any(|t| t.starts_with("/stream/atmos")), "{log:?}");
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn lossless_first_ranks_a_mixed_row_above_an_atmos_only_row() {
+        let pure = candidate(&serde_json::json!({
+            "id":"pure","title":"Song","artist":"Artist","audioMode":"DOLBY_ATMOS","format":"flac"
+        })).unwrap();
+        let mixed = candidate(&serde_json::json!({
+            "id":"mixed","title":"Song","artist":"Artist","audioModes":["STEREO","DOLBY_ATMOS"],"quality":"Lossless","format":"flac"
+        })).unwrap();
+        assert!(pure.atmos && mixed.atmos);
+        let ranked = rank_policy(vec![pure, mixed], "Song", "Artist", None, false, true);
+        assert_eq!(ranked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["mixed", "pure"]);
+    }
+
+    #[tokio::test]
+    async fn skip_atmos_rejects_a_verified_atmos_stream_from_a_mixed_row() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mp4 = crate::dash::test_dolby_mp4(&[&crate::dash::test_atmos_dolby_frame()]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stream_json = serde_json::json!({
+            "url": format!("{base}/track.m4a"),
+            "format": "m4a", "codec": "eac3_joc", "container": "mp4", "size": mp4.len()
+        }).to_string();
+        let (requests, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (requests, mp4, stream_json) = (requests.clone(), mp4.clone(), stream_json.clone());
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).await.unwrap_or(0) == 0 { return; }
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).await.unwrap_or(0) > 0 && header != "\r\n" { header.clear(); }
+                    drop(reader);
+                    let target = request.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let _ = requests.send(target.clone());
+                    let (status, body): (u16, Vec<u8>) = match target.split('?').next().unwrap_or("") {
+                        "/manifest.json" => (200, br#"{"id":"test"}"#.to_vec()),
+                        "/search" => (200, br#"{"tracks":[{"id":"mixed","title":"Test Song","artist":"Test Artist","audioModes":["STEREO","DOLBY_ATMOS"],"quality":"Lossless","format":"flac"}]}"#.to_vec()),
+                        "/stream/mixed" => (200, stream_json.into_bytes()),
+                        "/track.m4a" => (200, mp4),
+                        _ => (404, Vec::new()),
+                    };
+                    let head = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let found = find_with_policy(
+            &http,
+            &[client],
+            &track,
+            false,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Lookup::Playback,
+            FindPolicy { lossless_first: true, skip_atmos: true },
+        ).await;
+        assert!(found.is_none(), "the verified Atmos rendition must be rejected under Stereo/no-decoder");
+        let mut log = Vec::new();
+        while let Ok(target) = seen.try_recv() { log.push(target); }
+        assert!(log.iter().any(|t| t.starts_with("/stream/mixed")), "{log:?}");
+        assert!(!log.iter().any(|t| t.contains("atmos=")), "no Atmos request: {log:?}");
         server.abort();
     }
 
@@ -4094,6 +4251,7 @@ mod tests {
             quality: quality.to_owned(),
             format: "flac".to_owned(),
             atmos: false,
+            stereo: false,
             lossy: false,
             stream_url: None,
         };

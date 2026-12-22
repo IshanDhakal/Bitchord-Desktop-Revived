@@ -28,6 +28,11 @@ pub const COVER: &str = "local-cover:";
 /// WMA is missing on purpose — YouTube Music takes it for upload, nothing here decodes it.
 const EXTS: &[&str] = &["mp3", "m4a", "mp4", "m4b", "aac", "flac", "ogg", "oga", "wav", "webm", "mka", "mkv"];
 
+/// Decoded stereo PCM a local Dolby file may allocate (about 23 minutes at
+/// 48 kHz/16-bit): longer recordings fall back instead of exhausting memory.
+#[cfg(any(windows, test))]
+const LOCAL_PCM_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
     path: PathBuf,
@@ -154,8 +159,13 @@ pub fn open(id: &str) -> Option<Arc<Shared>> {
 
 #[cfg(windows)]
 pub(crate) fn dolby_file(data: &[u8]) -> Option<Arc<Shared>> {
-    if !crate::stream::single_dolby_track(data) { return None; }
-    let audio = crate::dash::decode_dolby_track(data, 0).ok()?;
+    dolby_file_with_limit(data, LOCAL_PCM_BYTES)
+}
+
+#[cfg(any(windows, test))]
+fn dolby_file_with_limit(data: &[u8], pcm_limit: usize) -> Option<Arc<Shared>> {
+    if !crate::stream::dolby_mp4::single_dolby_track(data) { return None; }
+    let audio = crate::dash::decode_dolby_track_with_limit(data, 0, pcm_limit).ok()?;
     let format = Format::Pcm { rate: audio.sample_rate, channels: 2 };
     let info = crate::hires::Info {
         source: tr!("lyrics-source-local-file").to_owned(), host: String::new(), quality: String::new(),
@@ -391,6 +401,14 @@ mod tests {
     fn local_ids_are_marked() {
         assert!(is_local("local:1234"));
         assert!(!is_local("dQw4w9WgXcQ"));
+    }
+
+    #[test]
+    fn dolby_file_returns_none_when_the_pcm_budget_is_exceeded() {
+        let frame = crate::dash::test_dolby_frame();
+        let two = crate::dash::test_dolby_mp4(&[&frame, &frame]);
+        assert!(dolby_file_with_limit(&two, 1024).is_none());
+        assert!(dolby_file_with_limit(&two, 2048).is_some());
     }
 
     #[test]

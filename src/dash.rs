@@ -19,6 +19,10 @@ use symphonia::core::probe::Hint;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rendition bigger than this isn't a song; don't hold it in memory.
 const MAX_BYTES: usize = 96 * 1024 * 1024;
+/// Encoded bytes demuxed into memory for one Dolby track. Streaming direct
+/// renditions are already capped at MAX_BYTES; a larger local file uses the
+/// no-copy mdat scan instead, which stays under the PCM budget.
+const MAX_DEMUX_BYTES: usize = MAX_BYTES;
 /// Segments fetched at once from a CDN: the file is spread wide and six lanes
 /// fill it fast.
 const CDN_PARALLEL: usize = 6;
@@ -518,7 +522,7 @@ fn has_primary_syncframe(payload: &[u8]) -> bool {
 
 /// One payload's primary frames, decoded and folded into the running downmix in
 /// byte order. The first decoded frame decides the codec label and the JOC claim.
-fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyMix) -> anyhow::Result<()> {
+fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyMix, pcm_limit: usize) -> anyhow::Result<()> {
     let mut i = 0;
     while let Some((at, h)) = next_syncframe(payload, i) {
         i = at + h.frame_bytes;
@@ -536,7 +540,7 @@ fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyM
                         mix.atmos = has_joc(frame, &d.header).unwrap_or(false);
                     }
                 }
-                downmix(&d.channels, &mut mix.pcm);
+                downmix(&d.channels, &mut mix.pcm, pcm_limit)?;
             }
             // Enhanced coupling / AHT and the like: this copy can't play, so the
             // caller falls back to the addon's next one.
@@ -550,10 +554,14 @@ fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyM
 /// DASH and single-file responses share this path so a misleading codec
 /// hint cannot affect the badge, upgrade ranking or native handoff.
 fn decode_dolby(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
+    decode_dolby_with_limit(bytes, bitrate_kbps, usize::MAX)
+}
+
+fn decode_dolby_with_limit(bytes: &[u8], bitrate_kbps: u32, pcm_limit: usize) -> anyhow::Result<Audio> {
     let mut decoder = Decoder::new();
     let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
     for payload in mdat_payloads(bytes) {
-        decode_primary_frames(payload, &mut decoder, &mut mix)?;
+        decode_primary_frames(payload, &mut decoder, &mut mix, pcm_limit)?;
     }
     finish_dolby(bytes, bitrate_kbps, mix, true, None)
 }
@@ -587,9 +595,16 @@ fn finish_dolby(bytes: &[u8], bitrate_kbps: u32, mix: DolbyMix, single: bool, _p
 /// track, so a file with more than one track stays on this stereo decode. A file
 /// the demuxer cannot read keeps the whole-file scan.
 pub(crate) fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
-    let Some((tracks, payloads)) = demux_track_payloads(bytes) else {
+    decode_dolby_track_with_limit(bytes, bitrate_kbps, usize::MAX)
+}
+
+/// The same decode for a local file: every PCM append is checked against
+/// `pcm_limit` before growth, and the demux copy shares the bound. Streaming
+/// callers keep the old `decode_dolby_track` entry point and its limits.
+pub(crate) fn decode_dolby_track_with_limit(bytes: &[u8], bitrate_kbps: u32, pcm_limit: usize) -> anyhow::Result<Audio> {
+    let Some((tracks, payloads)) = demux_track_payloads(bytes, pcm_limit.min(MAX_DEMUX_BYTES)) else {
         log::debug!("Dolby MP4: not demuxable, scanning every mdat");
-        return decode_dolby(bytes, bitrate_kbps);
+        return decode_dolby_with_limit(bytes, bitrate_kbps, pcm_limit);
     };
     let Some(track) = select_dolby_track(&tracks, &payloads) else {
         anyhow::bail!("no Dolby syncframes in the rendition");
@@ -597,10 +612,11 @@ pub(crate) fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Res
     let mut decoder = Decoder::new();
     let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
     let (buf, lens) = &payloads[&track];
-    let mut start = 0;
+    let mut start = 0usize;
     for &len in lens {
-        let end = start + len;
-        decode_primary_frames(&buf[start..end], &mut decoder, &mut mix)?;
+        let end = start.checked_add(len).ok_or_else(|| anyhow::anyhow!("Dolby track packet lengths overflow"))?;
+        let payload = buf.get(start..end).ok_or_else(|| anyhow::anyhow!("Dolby track packet lies outside its payload"))?;
+        decode_primary_frames(payload, &mut decoder, &mut mix, pcm_limit)?;
         start = end;
     }
     finish_dolby(bytes, bitrate_kbps, mix, tracks.len() == 1, Some(buf))
@@ -611,7 +627,7 @@ type TrackPayloads = HashMap<u32, (Vec<u8>, Vec<usize>)>;
 
 /// Every track's packet payloads out of an MP4, read through the same demuxer the
 /// FLAC path uses. `None` when the file doesn't demux.
-fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, TrackPayloads)> {
+fn demux_track_payloads(bytes: &[u8], limit: usize) -> Option<(Vec<u32>, TrackPayloads)> {
     // A trait-object source must own its bytes, so the file is staged once for
     // the demuxer; the packets it hands out are that copy's only product.
     let whole = bytes::Bytes::copy_from_slice(bytes);
@@ -630,6 +646,8 @@ fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, TrackPayloads)> {
             Err(_) => return None,
         };
         let (buf, lens) = payloads.entry(packet.track_id()).or_default();
+        let total = buf.len().checked_add(packet.data.len()).filter(|&total| total <= limit)?;
+        buf.reserve(total - buf.len());
         buf.extend_from_slice(&packet.data);
         lens.push(packet.data.len());
     }
@@ -643,11 +661,11 @@ fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, TrackPayloads)> {
 fn select_dolby_track(tracks: &[u32], payloads: &TrackPayloads) -> Option<u32> {
     tracks.iter().copied().find(|&track| {
         payloads.get(&track).is_some_and(|(buf, lens)| {
-            let mut start = 0;
+            let mut start = 0usize;
             lens.iter().any(|&len| {
-                let end = start + len;
-                let found = has_primary_syncframe(&buf[start..end]);
-                start = end;
+                let Some(payload) = start.checked_add(len).and_then(|end| buf.get(start..end)) else { return false };
+                let found = has_primary_syncframe(payload);
+                start += len;
                 found
             })
         })
@@ -827,10 +845,21 @@ pub(crate) fn mdat_payloads(bytes: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// The bytes a stereo i16 downmix of `frames` adds, refusing overflow and any
+/// total past the budget before the PCM buffer grows.
+fn pcm_growth(current: usize, frames: usize, limit: usize) -> anyhow::Result<usize> {
+    let added = frames.checked_mul(4).ok_or_else(|| anyhow::anyhow!("decoded PCM size overflow"))?;
+    let next = current.checked_add(added).ok_or_else(|| anyhow::anyhow!("decoded PCM size overflow"))?;
+    anyhow::ensure!(next <= limit, "decoded Dolby PCM exceeds the {limit}-byte budget");
+    Ok(next)
+}
+
 /// The 5.1 bed (WAV order L R C LFE Ls Rs) folded to stereo, centre and surrounds
 /// at -3 dB, LFE left out; smaller layouts keep their front pair.
-fn downmix(channels: &[Vec<f32>], pcm: &mut Vec<u8>) {
+fn downmix(channels: &[Vec<f32>], pcm: &mut Vec<u8>, limit: usize) -> anyhow::Result<()> {
     let n = channels.first().map_or(0, Vec::len);
+    let next = pcm_growth(pcm.len(), n, limit)?;
+    pcm.reserve_exact(next - pcm.len());
     let sample = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0) as i16;
     let mut push = |l: f32, r: f32| {
         pcm.extend_from_slice(&sample(l).to_le_bytes());
@@ -850,6 +879,7 @@ fn downmix(channels: &[Vec<f32>], pcm: &mut Vec<u8>) {
         // L R C LFE Ls Rs
         _ => for i in 0..n { push(channels[0][i] + C * (channels[2][i] + channels[4][i]), channels[1][i] + C * (channels[2][i] + channels[5][i])); },
     }
+    Ok(())
 }
 
 fn wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
@@ -869,6 +899,151 @@ fn wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     out.extend_from_slice(&data.to_le_bytes());
     out.extend_from_slice(pcm);
     out
+}
+
+#[cfg(test)]
+fn test_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    out
+}
+
+/// A valid mono 48 kHz E-AC-3 syncframe with zero audio coefficients: 256
+/// samples (one block), which the stereo i16 downmix turns into 1024 bytes.
+#[cfg(test)]
+pub(crate) fn test_dolby_frame() -> Vec<u8> {
+    test_dolby_frame_with(false)
+}
+
+#[cfg(test)]
+pub(crate) fn test_atmos_dolby_frame() -> Vec<u8> {
+    test_dolby_frame_with(true)
+}
+
+#[cfg(test)]
+fn test_dolby_frame_with(joc: bool) -> Vec<u8> {
+    struct Bits { bytes: Vec<u8>, bit: usize }
+    impl Bits {
+        fn put(&mut self, bits: u32, value: u32) {
+            for i in (0..bits).rev() {
+                if self.bit.is_multiple_of(8) { self.bytes.push(0); }
+                if (value >> i) & 1 != 0 {
+                    let at = self.bit / 8;
+                    self.bytes[at] |= 1 << (7 - self.bit % 8);
+                }
+                self.bit += 1;
+            }
+        }
+    }
+    let words: u32 = 32;
+    let mut w = Bits { bytes: Vec::new(), bit: 0 };
+    w.put(16, 0x0B77);
+    w.put(2, 0); // strmtyp: independent
+    w.put(3, 0); // substreamid
+    w.put(11, words - 1);
+    w.put(2, 0); // 48 kHz
+    w.put(2, 0); // one block
+    w.put(3, 1); // mono
+    w.put(1, 0); // lfeon
+    w.put(5, 16); // bsid: E-AC-3
+    w.put(5, 31); // dialnorm
+    w.put(1, 0); // compre
+    w.put(1, 0); // mixmdate
+    w.put(1, 0); // infomdate
+    w.put(1, 0); // convsync
+    if joc {
+        w.put(1, 1); // addbsie
+        w.put(6, 1); // addbsil: two bytes
+        w.put(8, 1); // flag extension type A (JOC)
+        w.put(8, 8); // complexity 1..=16
+    } else {
+        w.put(1, 0); // addbsie
+    }
+    w.put(2, 0); // snroffststr
+    w.put(8, 0); // transproce … spxattene
+    w.put(2, 1); // chexpstr[0]: D15 exponents
+    w.put(1, 0); // convexpstre
+    w.put(10, 0); // frmcsnroffst, frmfsnroffst
+    w.put(1, 0); // dynrnge
+    w.put(1, 0); // spxinu
+    w.put(6, 0); // chbwcod
+    w.put(4, 10); // absolute exponent
+    for _ in 0..24 { w.put(7, 62); } // zero deltas
+    w.put(2, 0); // gainrng
+    w.put(1, 0); // convsnroffste
+    let mut bytes = w.bytes;
+    bytes.resize(words as usize * 2, 0);
+    bytes
+}
+
+/// A minimal single-track E-AC-3 MP4 Symphonia can demux, with one packet per
+/// passed frame. The moov carries the sample tables and mdat holds the frames.
+#[cfg(test)]
+pub(crate) fn test_dolby_mp4(frames: &[&[u8]]) -> Vec<u8> {
+    fn put_u32(out: &mut [u8], at: usize, value: u32) {
+        out[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    assert!(!frames.is_empty());
+    let ftyp = test_box(b"ftyp", b"M4A \0\0\0\0isom");
+    let samples = frames.len() as u32;
+    let duration = samples * 256;
+    let build_moov = |chunk_offset: u32| {
+        let mut mvhd = vec![0u8; 26];
+        put_u32(&mut mvhd, 12, 48_000);
+        put_u32(&mut mvhd, 16, duration);
+        put_u32(&mut mvhd, 20, 0x0001_0000);
+        mvhd[24] = 1;
+        let mut tkhd = vec![0u8; 38];
+        put_u32(&mut tkhd, 12, 1);
+        put_u32(&mut tkhd, 20, duration);
+        tkhd[36] = 1;
+        let mut mdhd = vec![0u8; 24];
+        put_u32(&mut mdhd, 12, 48_000);
+        put_u32(&mut mdhd, 16, duration);
+        let mut hdlr = vec![0u8; 24];
+        hdlr[8..12].copy_from_slice(b"soun");
+        let mvhd = test_box(b"mvhd", &mvhd);
+        let tkhd = test_box(b"tkhd", &tkhd);
+        let mdhd = test_box(b"mdhd", &mdhd);
+        let hdlr = test_box(b"hdlr", &hdlr);
+        let mut stsd = vec![0u8; 8];
+        put_u32(&mut stsd, 4, 1);
+        stsd.extend(test_box(b"ec-3", &[0; 28]));
+        let stsd = test_box(b"stsd", &stsd);
+        let mut stts = vec![0u8; 12];
+        put_u32(&mut stts, 4, 1);
+        put_u32(&mut stts, 8, samples);
+        stts.extend(256u32.to_be_bytes());
+        let stts = test_box(b"stts", &stts);
+        let mut stsc = vec![0u8; 16];
+        put_u32(&mut stsc, 4, 1);
+        put_u32(&mut stsc, 8, 1);
+        put_u32(&mut stsc, 12, samples);
+        stsc.extend(1u32.to_be_bytes());
+        let stsc = test_box(b"stsc", &stsc);
+        let mut stsz = vec![0u8; 12];
+        put_u32(&mut stsz, 8, samples);
+        for frame in frames {
+            stsz.extend((frame.len() as u32).to_be_bytes());
+        }
+        let stsz = test_box(b"stsz", &stsz);
+        let mut stco = vec![0u8; 12];
+        put_u32(&mut stco, 4, 1);
+        put_u32(&mut stco, 8, chunk_offset);
+        let stco = test_box(b"stco", &stco);
+        let stbl = test_box(b"stbl", &[stsd, stts, stsc, stsz, stco].concat());
+        let minf = test_box(b"minf", &stbl);
+        let mdia = test_box(b"mdia", &[mdhd, hdlr, minf].concat());
+        let trak = test_box(b"trak", &[tkhd, mdia].concat());
+        test_box(b"moov", &[mvhd, trak].concat())
+    };
+    let moov_len = build_moov(0).len();
+    let mdat = test_box(b"mdat", &frames.concat());
+    let chunk_offset = (ftyp.len() + moov_len + 8) as u32;
+    let moov = build_moov(chunk_offset);
+    [ftyp, moov, mdat].concat()
 }
 
 #[cfg(test)]
@@ -985,6 +1160,50 @@ mod tests {
         assert_eq!(select_dolby_track(&[1, 2], &payloads), Some(2));
         payloads.get_mut(&2).unwrap().1.clear();
         assert_eq!(select_dolby_track(&[1, 2], &payloads), None);
+    }
+
+    #[test]
+    fn the_verified_atmos_fixture_is_decoded_as_atmos() {
+        let audio = decode_dolby_track(&test_dolby_mp4(&[&test_atmos_dolby_frame()]), 0).unwrap();
+        assert!(audio.atmos);
+        assert_eq!(audio.pcm.len(), 256 * 4);
+    }
+
+    #[test]
+    fn local_pcm_budget_is_checked_before_growth_in_both_decode_paths() {
+        let frame = test_dolby_frame();
+        let frame_pcm = 256 * 4;
+        let two = test_dolby_mp4(&[&frame, &frame]);
+        assert!(demux_track_payloads(&two, 1024).is_some(), "the synthetic MP4 must exercise the demux path");
+        assert!(demux_track_payloads(&two, 32).is_none(), "demux payloads have their own byte bound");
+        assert!(downmix(&[vec![0.0; 256]], &mut Vec::new(), frame_pcm).is_ok());
+        let mut pcm = Vec::new();
+        assert!(downmix(&[vec![0.0; 256]], &mut pcm, frame_pcm - 1).is_err());
+        assert!(pcm.is_empty(), "budget failure must happen before appending");
+        assert!(pcm_growth(0, usize::MAX, usize::MAX).is_err());
+        assert!(pcm_growth(usize::MAX, 1, usize::MAX).is_err());
+        assert!(pcm_growth(0, 3, 12).is_ok());
+        assert!(pcm_growth(0, 3, 11).is_err());
+
+        let mut decoder = Decoder::new();
+        let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
+        let err = decode_primary_frames(&[frame.clone(), frame.clone()].concat(), &mut decoder, &mut mix, frame_pcm).unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err:#}");
+        assert_eq!(mix.pcm.len(), frame_pcm, "the second frame must not grow the buffer");
+
+        let err = match decode_dolby_track_with_limit(&two, 0, frame_pcm) {
+            Err(err) => err,
+            Ok(_) => panic!("two frames must exceed the one-frame budget"),
+        };
+        assert_eq!(err.to_string(), "decoded Dolby PCM exceeds the 1024-byte budget");
+        let one = decode_dolby_track_with_limit(&test_dolby_mp4(&[&frame]), 0, frame_pcm).unwrap();
+        assert_eq!(one.pcm.len(), frame_pcm);
+        let fallback = test_box(b"mdat", &[frame.clone(), frame.clone()].concat());
+        assert!(demux_track_payloads(&fallback, 1024).is_none(), "the fallback fixture has no moov");
+        assert!(decode_dolby_track_with_limit(&fallback, 0, frame_pcm).is_err());
+        // Streaming callers keep the existing unbounded behavior.
+        let full = decode_dolby_track(&two, 0).unwrap();
+        assert_eq!(full.pcm.len(), 2 * frame_pcm);
     }
 
     #[test]
