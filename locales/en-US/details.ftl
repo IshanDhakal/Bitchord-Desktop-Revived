@@ -6,6 +6,7 @@ login-youtube = Sign in to YouTube Music
 login-lyrics = Verifying lyrics access
 backend-unexpected-reply = YouTube didn't respond properly
 backend-signed-out = YouTube Music signed this session out; sign in again
+backend-cookie-no-sapisid = these cookies have no SAPISID cookie, so they aren't from a signed-in session; sign in again
 backend-rating = Song rating
 backend-channel-switch = Switching channel
 backend-channel-wait-likes = Wait until the likes going through are done
