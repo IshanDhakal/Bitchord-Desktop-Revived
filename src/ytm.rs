@@ -3282,7 +3282,7 @@ mod tests {
         assert!(shelf(&shelf_with(more), false).unwrap().speed_dial);
         // So does the title when it is the one linked there.
         let linked = json!({"title": {"runs": [{"text": "Listen again",
-            "navigationEndpoint": {"browseEndpoint": {"browseId": "FEmusic_listen_again"}}}}}});
+            "navigationEndpoint": {"browseEndpoint": {"browseId": "FEmusic_listen_again"}}}]}});
         assert!(shelf(&shelf_with(linked), false).unwrap().speed_dial);
         // A plain carousel, or one whose More goes elsewhere, keeps one row.
         assert!(!shelf(&shelf_with(plain), false).unwrap().speed_dial);
