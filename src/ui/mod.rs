@@ -2252,6 +2252,9 @@ impl App {
     /// once one is known; the panel hands it to [`Self::motion_sprite`].
     pub(super) fn lyrics_canvas(&mut self, track: &crate::model::Track) -> Option<String> {
         if !self.spotify_canvas || crate::theme::motion() <= 0.0 || track.id.is_empty() {
+            // the clip a showing backdrop would have asked for goes with the ask:
+            // the sweep below only runs while something wants a decoder
+            self.motion_views.retain(|k, _| !k.starts_with("lyrics:"));
             return None;
         }
         // The backdrop is a signed-in ask, start to showing: a sign-out in
@@ -2259,6 +2262,8 @@ impl App {
         // lookup is not sent — the same session lifetime the switch's own offer
         // lives inside.
         if !self.transfer.spotify_signed_in() {
+            // the decoder goes with the backdrop it was showing for
+            self.motion_views.retain(|k, _| !k.starts_with("lyrics:"));
             return None;
         }
         if let Some(url) = self.canvas_lyrics.get(&track.id) {
