@@ -3287,6 +3287,25 @@ impl eframe::App for App {
         self.sync_lastfm();
         self.sync_listenbrainz();
         self.sync_speaker_search(ctx);
+        // Toasts go by `clock`: an Undo's time runs out with the window hidden or covered
+        // too, so they're timed, expired and settled above the hidden return — one that
+        // ran out while covered would otherwise stay local until the window shows again.
+        let hold = f64::from(self.toast_hold()) + 0.4;
+        if let Some((_, t)) = &mut self.toast {
+            if *t < 0.0 {
+                *t = wall;
+            } else if wall - *t > hold {
+                self.toast = None;
+            }
+        }
+        if self.toast.is_none() {
+            self.settle();
+        } else if self.undo.is_some()
+            && let Some((_, t)) = &self.toast
+        {
+            // Woken for it to run out when nothing else draws (hidden, say).
+            ctx.request_repaint_after(Duration::from_secs_f64((t + hold - wall).max(0.0) + 0.01));
+        }
         // In the tray, or minimized: nothing would be seen, so nothing is drawn. eframe
         // skips a minimized window itself, but not one hidden in the tray (it can't tell on
         // Windows or X11), and would otherwise draw the whole window, background and all,
@@ -3313,23 +3332,6 @@ impl eframe::App for App {
             playing: self.playing() || self.buffering,
         };
         ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), np));
-        // Toasts go by `clock`: an Undo's time runs out with the window hidden too.
-        let hold = f64::from(self.toast_hold()) + 0.4;
-        if let Some((_, t)) = &mut self.toast {
-            if *t < 0.0 {
-                *t = wall;
-            } else if wall - *t > hold {
-                self.toast = None;
-            }
-        }
-        if self.toast.is_none() {
-            self.settle();
-        } else if self.undo.is_some()
-            && let Some((_, t)) = &self.toast
-        {
-            // Woken for it to run out when nothing else draws (hidden, say).
-            ctx.request_repaint_after(Duration::from_secs_f64((t + hold - wall).max(0.0) + 0.01));
-        }
         // Frame pacing: idle costs nothing. While a song plays, the now-playing view and a
         // page with something moving (the playing row's bars, a drifting background) run
         // at ~30 fps so the seekbar glides; a still page at 10. The synced lyrics ask for
