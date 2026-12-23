@@ -43,7 +43,7 @@ raw-window-handle = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["default-tls", "gzip", "json", "socks", "multipart"] }
 # Reading app.ron the way eframe does, to tell a good copy from a broken one (main.rs).
 ron = "0.12"
-rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-aac", "symphonia-isomp4", "symphonia-flac", "symphonia-alac", "symphonia-wav", "symphonia-mp3", "symphonia-vorbis"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-aac", "symphonia-isomp4", "symphonia-flac", "symphonia-alac", "symphonia-wav", "symphonia-mp3", "symphonia-vorbis"] }
 # The music providers (providers.rs): JioSaavn's links hide behind DES-ECB, and the
 # TrackMatcher port reads the patterns Mochy's modules match with. "alloc" turns on
 # cipher's Vec-based padded helpers, which nothing outside Linux was guaranteeing.
@@ -163,8 +163,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAppleEventDescriptor", "NSAppleEventManager", "NSGeometry", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSString", "NSUserDefaults"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-# Recognize song: recording what plays (recognize/capture.rs). Newer than rodio's own
-# cpal, for its fixed macOS tap (cpal#1123).
+# Recognize song: recording what plays (recognize/capture.rs). The version rodio plays
+# through, so there's one cpal in the app; no older than 0.18.2, for its fixed macOS
+# tap (cpal#1123).
 cpal = "0.18.2"
 
 [target.'cfg(unix)'.dependencies]
