@@ -21,6 +21,19 @@ ui-song = Song
 ui-video = Video
 ui-artist = Artist
 ui-album = Album
+ui-duration-seconds = { $seconds } sec
+ui-duration-minutes = { $minutes } min
+ui-duration-minutes-seconds = { $minutes } min, { $seconds } sec
+ui-duration-hours = { $hours } hr
+ui-duration-hours-minutes = { $hours } hr, { $minutes } min
+ui-duration-days = { $days ->
+    [one] 1 day
+   *[other] { $days } days
+}
+ui-duration-days-hours = { $days ->
+    [one] 1 day
+   *[other] { $days } days
+}, { $hours } hr
 # Song info and Now playing: the playing song's audio. Codec names (Opus, AAC, MP3) stay as they are.
 ui-audio-quality = Audio
 ui-now-playing = Now playing
