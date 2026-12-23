@@ -3140,7 +3140,8 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             return;
         }
         QualityBadge::BitPerfect => {
-            // The compact mark: white at 75%, its entry resolve once per song.
+            // The compact mark: the primary colour at 75% (`text-primary/75`), its
+            // entry resolve once per song.
             let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), BITPERFECT_SIDE));
             let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
             let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -3150,7 +3151,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
             let track = app.current().map(|t| t.id.clone());
             let anim = bitperfect_anim(ui.ctx(), track.as_deref(), true, now);
-            let tint = theme::with_alpha(Color32::WHITE, 0.75 * frame.quality_fade);
+            let tint = theme::with_alpha(app.accent_color(), 0.75 * frame.quality_fade);
             draw_bitperfect(ui, center, BITPERFECT_SIDE, anim, now, tint);
             if frame.mix_fade > 0.001 {
                 compact_mixing(app, ui, center, frame, small);
@@ -3172,8 +3173,9 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
             let prev = ui.opacity();
             ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
-            // The compact mark: white at 75% — confirmed, the way theirs reads
-            let tint = theme::with_alpha(Color32::WHITE, 0.75 * frame.quality_fade);
+            // The compact mark: the primary colour at 75% (`text-primary/75`) — the
+            // accent the fork's own marks always wore, the phone's own compact read
+            let tint = theme::with_alpha(app.accent_color(), 0.75 * frame.quality_fade);
             // An upgrade just landed for this song: the arches resolve and the wave seals
             // in before the mark is the ordinary one again.
             if info.atmos {
