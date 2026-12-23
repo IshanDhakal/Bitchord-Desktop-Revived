@@ -214,6 +214,7 @@ settings-space = Space
 settings-ctrl = Ctrl
 settings-shortcut-open-settings = Open Settings
 settings-shortcut-device = Switch between the two pinned output devices
+settings-shortcut-jump = Jump to 0%, 10% … 90% of the song
 settings-search = Search
 settings-shift = Shift
 settings-lyrics-and-now-playing = Lyrics and now playing

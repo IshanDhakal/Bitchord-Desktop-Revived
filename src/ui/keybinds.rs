@@ -635,23 +635,34 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
                     x = plus.left() - 6.0;
                 }
             }
-            // Next and Previous carry an extra trigger beside the rebindable one
-            // (Shift+N / Shift+P, upstream #834); the fork's bindings hold one
-            // combination per command, so it's listed, dim, next to it.
-            let extra: &[&str] = match cmd {
-                Cmd::Next => &["N"],
-                Cmd::Prev => &["P"],
-                _ => &[],
+            // An extra trigger beside the rebindable one: Shift+N / Shift+P for Next and
+            // Previous (upstream #834), and plain N for Now playing (upstream #1059).
+            // The fork's bindings hold one combination per command, so it's listed, dim,
+            // next to it.
+            let extra: Option<(&str, bool)> = match cmd {
+                Cmd::Next => Some(("N", true)),
+                Cmd::Prev => Some(("P", true)),
+                Cmd::NowPlaying => Some(("N", false)),
+                _ => None,
             };
-            if !extra.is_empty() {
+            if let Some((key, shift)) = extra {
                 let slash = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "/", theme::regular(13.0), theme::text_dim());
                 x = slash.left() - 6.0;
-                x = pages::keycap(ui, pos2(x, mid), extra[0]) - 6.0;
-                let plus = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
-                x = plus.left() - 6.0;
-                x = pages::keycap(ui, pos2(x, mid), tr!("settings-shift")) - 6.0;
+                x = pages::keycap(ui, pos2(x, mid), key) - 6.0;
+                if shift {
+                    let plus = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
+                    x = plus.left() - 6.0;
+                    x = pages::keycap(ui, pos2(x, mid), tr!("settings-shift")) - 6.0;
+                }
             }
         }
+        // 0 to 9 jump to that tenth of the song (upstream #1059): no rebindable command
+        // of their own, so they're listed after the combinations, dim, like the extras.
+        pages::divider(ui);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        let mid = rect.center().y;
+        ui.painter().text(pos2(rect.left(), mid), Align2::LEFT_CENTER, tr!("settings-shortcut-jump"), theme::regular(14.0), theme::text());
+        ui.painter().text(pos2(rect.right() - 14.0, mid), Align2::RIGHT_CENTER, "0 – 9", theme::regular(13.0), theme::text_dim());
         if let Some(cmd) = reset {
             set(app, cmd, cmd.default_combo().to_owned());
         }

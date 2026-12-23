@@ -255,6 +255,25 @@ impl App {
             ctx.request_repaint_after_secs(wait);
         }
     }
+
+    /// Whether a key may seek: a song is on, no seek bar is being dragged (it has the
+    /// position, as it does from the wheel), and in a jam, only with the host's say-so.
+    fn key_can_seek(&self, ctx: &egui::Context) -> bool {
+        let down = ctx.input(|i| i.pointer.any_down());
+        self.current().is_some() && !down && !self.jam.locked()
+    }
+
+    /// 0 to 9: straight to that tenth of the song, as a click on the seek bar would.
+    pub(super) fn seek_to_tenth(&mut self, ctx: &egui::Context, tenth: u8) {
+        if !self.key_can_seek(ctx) {
+            return;
+        }
+        let Some(t) = super::actions::tenth_of(tenth, self.seek_length()) else { return };
+        // Instead of where the wheel or the arrows were headed.
+        self.seek_wheel_drop();
+        self.apply(Action::Seek(t));
+        ctx.request_repaint();
+    }
 }
 
 #[cfg(test)]
