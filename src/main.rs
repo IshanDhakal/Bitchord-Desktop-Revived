@@ -34,6 +34,7 @@ mod dash;
 mod native_atmos;
 mod downloads;
 mod hires;
+mod heatmap;
 mod images;
 mod jam;
 mod innertube;

@@ -1124,6 +1124,9 @@ pub struct App {
     /// SponsorBlock segments for a video, and when one was last skipped.
     segments: Option<(String, Vec<crate::sponsorblock::Segment>)>,
     segment_skipped: Option<std::time::Instant>,
+    /// YouTube's "Most replayed" graphs this run, by video id: `None` while one is on its
+    /// way, or when the video has none.
+    heatmaps: HashMap<String, Option<crate::heatmap::Heatmap>>,
     /// Background animation clock: advances only while music plays, so pausing
     /// freezes the motion instead of jumping when resumed.
     bg_time: f64,
@@ -1907,6 +1910,7 @@ impl App {
             reverb: 0,
             reverb_room: get("reverb_room").map(|v| crate::audio::reverb::RoomSize::from_key(&v)).unwrap_or_default(),
             segments: None,
+            heatmaps: HashMap::new(),
             segment_skipped: None,
             bg_time: 0.0,
             last_frame: 0.0,

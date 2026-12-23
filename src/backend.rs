@@ -127,6 +127,8 @@ pub enum Req {
     ClearCustomLyrics { track: Track, edit: u64 },
     /// SponsorBlock's parts of a video to skip.
     Segments { video_id: String },
+    /// YouTube's "Most replayed" graph of a video.
+    Heatmap { video_id: String },
     /// Romanization and translation for the lyric lines of one source. `generation` comes
     /// back with the answer, so one about lines the lyrics no longer are is never shown.
     LyricsExtras { video_id: String, source: String, lines: Vec<String>, lang: Option<String>, target: String, translate: bool, generation: u64 },
@@ -250,6 +252,7 @@ impl Req {
             Req::Delete { .. } => tr!("widget-delete-download"),
             Req::Lyrics { .. } | Req::ManualLyricsSearch { .. } | Req::SaveCustomLyrics { .. } | Req::ClearCustomLyrics { .. } => tr!("settings-lyrics"),
             Req::Segments { .. } => "SponsorBlock",
+            Req::Heatmap { .. } => tr!("player-most-replayed"),
             Req::LyricsExtras { .. } => tr!("settings-translation"),
             Req::Art { .. } => "Art",
             Req::Canvas { .. } => "Animated cover",
@@ -284,7 +287,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::SongAlbum(_) | Req::AutoRadio { .. } | Req::Lyrics { .. } | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
+        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::SongAlbum(_) | Req::AutoRadio { .. } | Req::Lyrics { .. } | Req::Segments { .. } | Req::Heatmap { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
     }
 }
 
@@ -618,6 +621,8 @@ pub enum Resp {
     /// them was spent on the save), so the song's lyrics have to be asked for again.
     CustomLyricsSaveFailed { video_id: String, edit: u64 },
     Segments { video_id: String, segments: Vec<crate::sponsorblock::Segment> },
+    /// `Ok(None)`: YouTube has no graph for it. `Err`: the lookup failed (offline, say).
+    Heatmap { video_id: String, heatmap: Result<Option<crate::heatmap::Heatmap>, String> },
     /// Romanization/translation for one source's lines, arriving after them.
     LyricsExtras { video_id: String, source: String, target: String, extras: crate::translate::Extras, generation: u64 },
     /// `None`: there's no cover to take colours from (the song has none, or it couldn't
@@ -2091,6 +2096,10 @@ impl Backend {
                 Req::Segments { video_id } => {
                     let segments = crate::sponsorblock::segments(&self.http(), &video_id).await?;
                     Resp::Segments { video_id, segments }
+                }
+                Req::Heatmap { video_id } => {
+                    let heatmap = crate::heatmap::fetch(&self.http(), &video_id).await.map_err(|e| format!("{e:#}"));
+                    Resp::Heatmap { video_id, heatmap }
                 }
                 Req::LyricsExtras { video_id, source, lines, lang, target, translate, generation } => {
                     let key = format!("{video_id}_{source}");

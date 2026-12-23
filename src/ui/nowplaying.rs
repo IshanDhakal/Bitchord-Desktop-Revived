@@ -1401,14 +1401,36 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         None => status.position_smooth().as_secs_f32(),
     };
     let pos = app.seek_drag.unwrap_or(smooth).min(total.max(0.0));
+    // YouTube's "Most replayed" graph, risen over the seek line with Alt held over the
+    // sleeve — the fork's Now Playing keeps a seek line of its own here, apart from the
+    // bar at the foot, so it gets the graph too. Literal ids, so the state carries
+    // across the sleeve's two layouts (lyrics-only and column).
+    let heat_id = egui::Id::unique("np-heat-shown");
+    let open_id = egui::Id::unique("np-heat-open");
+    let heat = (total > 0.0).then(|| app.heatmap(total).cloned()).flatten();
+    let heat_was = if heat.is_some() { ui.ctx().data(|d| d.get_temp::<f32>(heat_id)).unwrap_or(0.0) } else { 0.0 };
     let hit = Rect::from_min_size(pos2(x0, info_y + 55.0), vec2(w, 16.0));
+    // Shown, the graph's strip over the line joins the seek's target: pointed at, it
+    // stays up, and a click on it seeks there. The line itself is laid out from the
+    // ungrown `hit` below, so it stays where it was as the target grows.
+    let target = Rect::from_min_max(pos2(x0, hit.top() - super::shell::HEAT_H * heat_was), hit.right_bottom());
     // Held for the handoff's first half: its last stretch is where the pointer is,
     // and seeking the queue's song from here would cut the mix.
-    let sresp = ui.interact(hit, ui.scope_id().with("np-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
+    let sresp = ui.interact(target, ui.scope_id().with("np-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
     let sresp = if total > 0.0 && !held { sresp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { sresp };
     sresp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, tr!("ui-seek")));
     app.seek_wheel.hover(&sresp);
     let focus = theme::anim_bool(ui.ctx(), "np-seek-h", total > 0.0 && !held && (sresp.hovered() || sresp.dragged()), 0.18);
+    // Alt over the sleeve brings the graph up; then pointing anywhere in the sleeve
+    // keeps it, Alt let go or not.
+    let on_sleeve = sresp.hovered() || sresp.dragged() || ui.rect_contains_pointer(col);
+    let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    // Asked every frame: it keeps track of when Alt went down.
+    let alt = super::shell::alt_alone(ui);
+    let open = heat.is_some() && on_sleeve && (was_open || alt);
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    let heat_shown = if heat.is_some() { theme::anim_bool(ui.ctx(), "np-heat", open, 0.2) } else { 0.0 };
+    ui.ctx().data_mut(|d| d.insert_temp(heat_id, heat_shown));
     let thick = 4.0 + 4.0 * focus;
     let bar = Rect::from_min_max(pos2(x0, hit.center().y - thick / 2.0), pos2(x0 + w, hit.center().y + thick / 2.0));
     ui.painter().rect_filled(bar, thick / 2.0, Color32::from_white_alpha(38));
@@ -1422,8 +1444,8 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         ui.painter().rect_filled(tick, 1.0, theme::with_alpha(app.accent_color(), 0.9));
     }
     let frac = if total > 0.0 { (pos / total).clamp(0.0, 1.0) } else { 0.0 };
+    let fill = theme::lerp_color(Color32::from_white_alpha(163), Color32::from_white_alpha(240), focus);
     if frac > 0.0 {
-        let fill = theme::lerp_color(Color32::from_white_alpha(163), Color32::from_white_alpha(240), focus);
         ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, thick)), thick / 2.0, fill);
     }
     let at = |p: egui::Pos2| (((p.x - x0) / w.max(1.0)).clamp(0.0, 1.0) * total).max(0.0);
@@ -1457,6 +1479,10 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             app.seek_drag = None;
             app.actions.push(Action::Seek(at(p)));
         }
+    }
+    if let Some(heat) = &heat {
+        // Over the sleeve's rows above the line (the artist line), so drawn after them.
+        super::shell::paint_heat(ui.painter(), heat, bar, bar.left() + bar.width() * frac, heat_shown, fill);
     }
 
     // Transport: the reference's row — shuffle, previous, play, next, repeat — 52 tall,

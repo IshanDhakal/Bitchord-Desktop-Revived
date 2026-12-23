@@ -37,6 +37,27 @@ fn gradient(painter: &egui::Painter, rect: Rect, c: [Color32; 4]) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// `vgradient` along a smoothstep, so it has no visible start or end. Carried by the
+/// "Most replayed" graph's shade (ytm-rs ffe10629); the rest of the fork's gradients
+/// never minded the seam.
+pub fn smooth_vgradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    const ROWS: usize = 12;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=ROWS {
+        let t = i as f32 / ROWS as f32;
+        let c = top.lerp_to_gamma(bottom, t * t * (3.0 - 2.0 * t));
+        let y = egui::lerp(rect.top()..=rect.bottom(), t);
+        mesh.colored_vertex(pos2(rect.left(), y), c);
+        mesh.colored_vertex(pos2(rect.right(), y), c);
+        if i > 0 {
+            let at = (i * 2) as u32;
+            mesh.add_triangle(at - 2, at - 1, at);
+            mesh.add_triangle(at - 1, at + 1, at);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// The background mode browse pages use: the theme's own choice, else whatever now
 /// playing uses.
 fn page_mode(look: &crate::preset::Preset) -> crate::preset::BgMode {
@@ -1310,6 +1331,99 @@ pub fn pill_art_rect(ctx: &egui::Context, pill: Rect) -> Rect {
     Rect::from_center_size(pos2(pill.left() + 16.0 + 184.0 + 8.0 + 17.0, pill.center().y), Vec2::splat(34.0))
 }
 
+/// How high YouTube's "Most replayed" graph rises over the seek line, shown in full.
+pub(super) const HEAT_H: f32 = 36.0;
+/// How long Alt is held on its own before the graph shows: not for a quick Alt+Tab.
+const ALT_WAIT: f64 = 0.25;
+
+/// Whether Alt has been held on its own a moment, in the focused window. A key with it
+/// makes it a shortcut (Alt+Left goes back): nothing shows until it's let go. A click
+/// doesn't, so the graph it shows can be clicked to seek.
+pub(super) fn alt_alone(ui: &Ui) -> bool {
+    // Alt itself comes as a key too (`AltLeft`), held down: not another one. A key counts
+    // even when it went down and up within one frame (a quick Alt+Left).
+    let not_alt = |k: &egui::Key| !matches!(k, egui::Key::AltLeft | egui::Key::AltRight);
+    let (down, other, now) = ui.input(|i| {
+        let m = i.modifiers;
+        let key = i.keys_down.iter().any(not_alt) || i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if not_alt(key)));
+        (i.focused && m.alt, m.ctrl || m.shift || m.command || m.mac_cmd || key, i.time)
+    });
+    let id = egui::Id::unique("alt-alone-since");
+    // When it went down, or never (infinity) once it was used with something else.
+    let since = ui.ctx().data_mut(|d| {
+        let since = d.get_temp_mut_or_default::<Option<f64>>(id);
+        *since = match (down, other) {
+            (false, _) => None,
+            (true, true) => Some(f64::INFINITY),
+            (true, false) => Some(since.unwrap_or(now)),
+        };
+        *since
+    });
+    let Some(since) = since else { return false };
+    let left = ALT_WAIT - (now - since);
+    if left > 0.0 && since.is_finite() {
+        ui.ctx().request_repaint_after_secs(left as f32);
+    }
+    left <= 0.0
+}
+
+/// YouTube's "Most replayed" graph over the seek `line`, `shown` of the way up: at rest
+/// (0), only a dot on the line where the most replayed part is. Played up to x `played`.
+pub(super) fn paint_heat(p: &egui::Painter, heat: &crate::heatmap::Heatmap, line: Rect, played: f32, shown: f32, played_c: Color32) {
+    let base = line.top();
+    let t_at = |x: f32| (x - line.left()) / line.width();
+    let y_at = |t: f32| base - (3.0 + (HEAT_H - 3.0) * heat.at(t)) * shown;
+    // A theme's inset can leave no line at all (or one turned inside out).
+    if line.width() < 1.0 {
+        return;
+    }
+    let rest_c = theme::text();
+    let played = played.clamp(line.left(), line.right());
+    if shown > 0.0 {
+        // A shade behind it, so it reads over whatever is under it.
+        let shade = Rect::from_x_y_ranges(line.x_range(), base - (HEAT_H + 20.0) * shown..=base);
+        smooth_vgradient(p, shade, Color32::TRANSPARENT, theme::with_alpha(theme::bg(), 0.92 * shown));
+        // Filled down to the line, fading toward it: what's played in the line's colour.
+        let mut fill = egui::Mesh::default();
+        let mut crests = Vec::new();
+        for (x0, x1, c, top_a, bottom_a) in [(line.left(), played, played_c, 0.75, 0.15), (played, line.right(), rest_c, 0.4, 0.08)] {
+            if x1 - x0 < 0.5 {
+                continue;
+            }
+            let n = ((x1 - x0) / 2.0).ceil() as usize;
+            let mut crest = Vec::with_capacity(n + 1);
+            for i in 0..=n {
+                let x = egui::lerp(x0..=x1, i as f32 / n as f32);
+                let top = pos2(x, y_at(t_at(x)));
+                crest.push(top);
+                let k = fill.vertices.len() as u32;
+                fill.colored_vertex(top, theme::with_alpha(c, top_a * shown));
+                fill.colored_vertex(pos2(x, base), theme::with_alpha(c, bottom_a * shown));
+                if i > 0 {
+                    fill.add_triangle(k - 2, k - 1, k);
+                    fill.add_triangle(k - 1, k + 1, k);
+                }
+            }
+            crests.push((crest, c));
+        }
+        p.add(fill);
+        // Its edge, with a soft glow under it.
+        for (crest, c) in crests {
+            p.add(egui::Shape::line(crest.clone(), egui::Stroke::new(5.0, theme::with_alpha(c, 0.12 * shown))));
+            p.add(egui::Shape::line(crest, egui::Stroke::new(2.0, theme::with_alpha(c, shown))));
+        }
+    }
+    // The most replayed part: a dot on the line that rides up onto the graph's edge.
+    if let Some(peak) = heat.peak {
+        let x = egui::lerp(line.x_range(), peak);
+        let at = pos2(x, egui::lerp(line.center().y..=y_at(peak), shown));
+        let c = if x <= played { played_c } else { rest_c };
+        let r = egui::lerp(2.5..=3.5, shown);
+        p.circle_filled(at, r + 1.0, theme::with_alpha(theme::bg(), 0.5 + 0.4 * shown));
+        p.circle_filled(at, r, c);
+    }
+}
+
 pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rect) {
     let full = ui.max_rect();
     if frosted {
@@ -1518,13 +1632,32 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         None => status.position_smooth().as_secs_f32(),
     };
     let pos = app.seek_drag.unwrap_or(smooth).min(total.max(0.0));
-    let seek_hit = Rect::from_min_max(pos2(text_l, cap.bottom() - 13.0), pos2(text_r, cap.bottom() - 2.0));
+    // YouTube's "Most replayed" graph, risen over the seek line with Alt held over the bar.
+    // Literal ids, not the scope's: the bar is drawn from two places (the island's Area,
+    // and the panel under Now playing), so its open state carries across the swap.
+    let heat_id = egui::Id::unique("bar-heat-shown");
+    let open_id = egui::Id::unique("bar-heat-open");
+    let heat = (total > 0.0).then(|| app.heatmap(total).cloned()).flatten();
+    let heat_was = if heat.is_some() { ctx.data(|d| d.get_temp::<f32>(heat_id)).unwrap_or(0.0) } else { 0.0 };
+    // Shown, the graph's strip over the line is part of the seek's target: pointed at, it
+    // stays up, and a click on it seeks there.
+    let seek_hit = Rect::from_min_max(pos2(text_l, cap.bottom() - 13.0 - HEAT_H * heat_was), pos2(text_r, cap.bottom() - 2.0));
     let sresp = ui.interact(seek_hit, ui.scope_id().with("bar-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
     let sresp = if total > 0.0 && !held { sresp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { sresp };
     sresp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, tr!("ui-seek")));
     // Pointed at, the wheel seeks (see `seek_wheel`).
     app.seek_wheel.hover(&sresp);
     let focus = theme::anim_bool(&ctx, "bar-seek-h", total > 0.0 && !held && (sresp.hovered() || sresp.dragged()), 0.15);
+    // Alt over the bar brings the graph up; then pointing anywhere in it or the bar keeps
+    // it, Alt let go or not.
+    let on_bar = sresp.hovered() || sresp.dragged() || ui.rect_contains_pointer(cap);
+    let was_open = ctx.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    // Asked every frame: it keeps track of when Alt went down.
+    let alt = alt_alone(ui);
+    let open = heat.is_some() && on_bar && (was_open || alt);
+    ctx.data_mut(|d| d.insert_temp(open_id, open));
+    let heat_shown = if heat.is_some() { theme::anim_bool(&ctx, "bar-heat", open, 0.2) } else { 0.0 };
+    ctx.data_mut(|d| d.insert_temp(heat_id, heat_shown));
     let (sx0, sx1) = (text_l, text_r);
     let sy = cap.bottom() - 7.0;
     let thick = 2.0 + 2.0 * focus;
@@ -1843,6 +1976,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         let name = if details.is_empty() { "Playback speed".to_owned() } else { format!("Playback speed · {details}") };
         let resp = rbtn(ui, 4, "tempo", &name);
         tempo_button(app, ui, resp, accent, cap.bottom());
+    }
+
+    if let Some(heat) = &heat {
+        // The graph rises over the pill's rows above the line (upstream's line runs along
+        // its bar's top edge, over the page; the island's runs inside it, under the text),
+        // so it is drawn after them.
+        paint_heat(ui.painter(), heat, line_r, line_r.left() + line_r.width() * frac, heat_shown, accent);
     }
 
     // This line's own drag, kept for itself and cleared when it ends: a position
