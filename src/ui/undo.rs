@@ -702,11 +702,13 @@ impl App {
         self.removal_intents.retain(|(playlist, _), intent| !(*playlist == id && *intent == seq));
     }
 
-    /// YouTube Music refused to take these entries out of this playlist: what it lists
-    /// stands. The Undo's own ask of them, still to go when it settles, stays hidden
-    /// until its own answer comes.
-    pub(super) fn removal_failed(&mut self, id: &str, set_ids: &[String]) {
-        self.lists.edits.removal_failed(id, set_ids);
+    /// YouTube Music refused to take this batch out of this playlist: what it lists
+    /// stands, and the batch's own membership suppression goes with it (see
+    /// [`RecentEdits::removal_failed`]). The Undo's own ask of them, still to go when it
+    /// settles, stays hidden until its own answer comes — its `remove` below puts that
+    /// suppression back for the rows it still holds.
+    pub(super) fn removal_failed(&mut self, id: &str, set_ids: &[String], video_ids: &[String]) {
+        self.lists.edits.removal_failed(id, set_ids, video_ids);
         if let Some(Undo::Removal { id: p, rows, .. }) = &self.undo
             && p == id
         {

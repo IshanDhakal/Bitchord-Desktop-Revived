@@ -964,7 +964,7 @@ impl App {
                     ticks.put_back(&id);
                 }
                 self.removal_failed_result(&id, &video_ids, seq);
-                self.removal_failed(&id, &set_ids);
+                self.removal_failed(&id, &set_ids, &video_ids);
                 if self.lists.known(&id) {
                     self.load_list(&id, false, true);
                 }

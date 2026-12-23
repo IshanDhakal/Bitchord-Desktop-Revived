@@ -291,6 +291,7 @@ impl Lists {
             for t in &rows {
                 if let Some(s) = &t.set_id {
                     gone.set_ids.remove(s);
+                    gone.videos_of.remove(s);
                 }
                 gone.video_ids.remove(&t.track.id);
             }
@@ -439,6 +440,9 @@ pub struct RecentEdits {
 struct RemovalEdits {
     set_ids: HashSet<String>,
     video_ids: HashSet<String>,
+    /// Each entry's video, so a refused entry can give up its song's membership
+    /// suppression without one still pending for another copy of the song.
+    videos_of: HashMap<String, String>,
     age: EditAge,
 }
 
@@ -479,12 +483,28 @@ impl RecentEdits {
         }
     }
 
-    /// YouTube Music refused to take these entries (`setVideoId`s) out of this playlist:
-    /// what it lists of them stands. Other removals asked of it — pending or taken —
-    /// keep their hiding here.
-    pub fn removal_failed(&mut self, playlist: &str, set_ids: &[String]) {
+    /// YouTube Music refused to take this batch out of this playlist (`set_ids`: its
+    /// entries, `video_ids`: its songs, entries and entry-less both): what it lists of
+    /// them stands, and their "which playlists have this song" suppression goes too — a
+    /// playlist not kept as a complete copy would otherwise stay unticked, though the
+    /// song is still in it. A song another pending entry of ours still names (another
+    /// copy of it, removed apart from this batch) keeps that suppression. Removals
+    /// pending or taken keep their hiding here.
+    pub fn removal_failed(&mut self, playlist: &str, set_ids: &[String], video_ids: &[String]) {
         if let Some(r) = self.removals.get_mut(playlist) {
             r.set_ids.retain(|s| !set_ids.contains(s));
+            for s in set_ids {
+                if let Some(v) = r.videos_of.remove(s)
+                    && !r.videos_of.values().any(|other| *other == v)
+                {
+                    r.video_ids.remove(&v);
+                }
+            }
+            for v in video_ids {
+                if !r.videos_of.values().any(|other| *other == v) {
+                    r.video_ids.remove(v);
+                }
+            }
             if r.set_ids.is_empty() && r.video_ids.is_empty() {
                 self.removals.remove(playlist);
             }
@@ -498,10 +518,16 @@ impl RecentEdits {
         let r = self.removals.entry(playlist.to_owned()).or_insert_with(|| RemovalEdits {
             set_ids: HashSet::new(),
             video_ids: HashSet::new(),
+            videos_of: HashMap::new(),
             age: EditAge::new(),
         });
-        r.set_ids.extend(items.iter().filter(|(_, s)| !s.is_empty()).map(|(_, s)| s.clone()));
-        r.video_ids.extend(items.iter().map(|(v, _)| v.clone()));
+        for (v, s) in items {
+            if !s.is_empty() {
+                r.set_ids.insert(s.clone());
+                r.videos_of.insert(s.clone(), v.clone());
+            }
+            r.video_ids.insert(v.clone());
+        }
         r.age = EditAge::new();
     }
 
@@ -886,11 +912,18 @@ pub(super) mod tests {
         lists.arrived(load, collection("PL1", &["a", "b", "c"]), false, &[]).unwrap();
         // Two removals asked: b's still out when a's is refused.
         lists.edits.remove("PL1", &[("a".to_owned(), "set-a".to_owned()), ("b".to_owned(), "set-b".to_owned())]);
-        lists.edits.removal_failed("PL1", &["set-a".to_owned()]);
+        lists.edits.removal_failed("PL1", &["set-a".to_owned()], &["a".to_owned()]);
         // A load lists a again, and keeps b hidden.
         let load = lists.load("PL1", false, false).unwrap().load;
         lists.arrived(load, collection("PL1", &["a", "b", "c"]), false, &[]).unwrap();
         assert_eq!(songs(&lists, "PL1"), ["a", "c"]);
+        // The refused removal no longer unticks the song — a playlist not kept as a
+        // complete copy would stay unticked otherwise, though the song is still in it.
+        // A removal still out (PL2's, asked by the song) unticks as before.
+        lists.edits.remove("PL2", &[("a".to_owned(), String::new())]);
+        let mut ids = HashSet::from(["PL1".to_owned(), "PL2".to_owned()]);
+        lists.correct_playlists_with("a", &mut ids);
+        assert_eq!(ids, HashSet::from(["PL1".to_owned()]));
     }
 
     #[test]
