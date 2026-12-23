@@ -3672,11 +3672,14 @@ impl Backend {
             crate::audio_cache::remove(&self.data_dir, &t.id);
             return Ok((path, false));
         }
+        // As the setting is now: a change while this one downloads is for the next.
+        let format = crate::downloads::format();
         let (source, s) = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None).await?;
         log::info!("download {}: {} bytes from {source:?}", t.id, s.size);
-        // Downloads stay on the file stream: they're saved as the .m4a it is.
+        // Downloads stay on the file stream: they're saved as the .m4a it is, or
+        // converted to an .mp3.
         anyhow::ensure!(s.starts.is_none(), "downloads need the file stream");
-        // Saved as a tagged .m4a, which a feed's MP3 isn't.
+        // Saved as a tagged .m4a or .mp3, which a feed's MP3 isn't.
         anyhow::ensure!(!matches!(s.media, stream::Media::Feed(_)), "episodes of podcasts added by RSS can't be downloaded");
         let shared = s.buffer(false);
         let ahead: Option<stream::Ahead> = behind_player.then(|| {
@@ -3688,7 +3691,16 @@ impl Backend {
         if let Some(e) = shared.error() {
             anyhow::bail!("{e}");
         }
-        let audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("the download stopped early"))?;
+        let mut audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("the download stopped early"))?;
+        if format == crate::downloads::FileFormat::Mp3 {
+            // Encoding takes a core for a second or two a song: an album's worth at once
+            // would take them all, playback's too.
+            static ENCODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let _turn = ENCODING.acquire().await?;
+            let started = std::time::Instant::now();
+            audio = tokio::task::spawn_blocking(move || crate::mp3::encode_mp3(audio)).await??;
+            log::info!("download {}: converted to MP3 in {:.1?}", t.id, started.elapsed());
+        }
         let cover = match model::pick(&t.thumbs, 120).map(|u| sized(u, 1200)) {
             Some(url) => async { self.http().get(url).send().await?.error_for_status()?.bytes().await }.await.ok().map(|b| b.to_vec()),
             None => None,

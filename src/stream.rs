@@ -297,8 +297,14 @@ impl Shared {
 
     /// A buffer that already holds the whole file (a downloaded song).
     pub fn from_bytes(data: Vec<u8>, duration_ms: u64, loudness_db: Option<f32>) -> Arc<Self> {
-        // Saved songs are AAC (downloads take that stream).
-        Self::from_bytes_with_format(data, duration_ms, loudness_db, Format::Aac, None)
+        // Saved songs are AAC (downloads take that stream), or the MP3 a converted one
+        // is: the decoder tells MP3 from AAC by the file's start.
+        let format = if crate::mp3::is_mp3(&data) {
+            Format::File { hint: "mp3", mime: Some("audio/mpeg".to_owned()) }
+        } else {
+            Format::Aac
+        };
+        Self::from_bytes_with_format(data, duration_ms, loudness_db, format, None)
     }
 
     pub fn from_rendition(audio: crate::dash::Audio, loudness: Option<f32>, format: Format, info: Option<crate::hires::Info>) -> Arc<Self> {

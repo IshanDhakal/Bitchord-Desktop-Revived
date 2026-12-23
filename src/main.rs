@@ -50,6 +50,7 @@ mod lyrics;
 mod media;
 mod model;
 mod motion;
+mod mp3;
 mod node;
 mod notify;
 mod occluded;

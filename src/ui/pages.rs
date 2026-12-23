@@ -4482,6 +4482,28 @@ fn settings_downloads(ui: &mut Ui) {
                 crate::downloads::open_folder();
             }
         });
+        divider(ui);
+        let label = |f: crate::downloads::FileFormat| match f {
+            crate::downloads::FileFormat::Aac => tr!("settings-file-format-aac"),
+            crate::downloads::FileFormat::Mp3 => tr!("settings-file-format-mp3"),
+        };
+        let now = crate::downloads::format();
+        // MP3 isn't YouTube's own: what that costs is said once it's picked.
+        let desc = if now == crate::downloads::FileFormat::Mp3 { tr!("settings-file-format-mp3-desc") } else { tr!("settings-file-format-desc") };
+        setting_row(ui, tr!("settings-file-format"), Some(desc), |ui| {
+            let btn = dropdown_button(ui, label(now), 160.0, tr!("settings-file-format"));
+            glass::popup(egui::Popup::menu(&btn), |ui| {
+                ui.set_width(160.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(4.0);
+                for f in crate::downloads::FileFormat::ALL {
+                    if option_row(ui, label(f), f == now).clicked() {
+                        crate::downloads::set_format(f);
+                        ui.close();
+                    }
+                }
+            });
+        });
     });
 }
 

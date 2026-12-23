@@ -33,7 +33,7 @@ pub const KEYS: &[&str] = &[
     "ratings_player_button", "ratings_list_icons", "ratings_confirm_unlike", "ratings_unlike_notices",
     "ratings_unlike_hold_ms",
     // Storage
-    "audio_cache", "audio_cache_gb",
+    "audio_cache", "audio_cache_gb", "download_format",
     // Look
     "appearance", "theme", "font", "accent_controls", "dynamic_colours", "dynamic_playing", "anim_bg",
     "reactive_bg", "disable_blur", "sidebar_collapsed", "artist_column", "reduce_motion",
@@ -61,7 +61,7 @@ const NUMBERS: &[&str] = &[
 const TEXT: &[&str] = &[
     "normalize", "reverb_room", "jiosaavn_quality", "language", "appearance", "theme", "font",
     "lyric_providers", "lyric_lang", "lyric_look", "lyric_font", "signature_api", "np_bg", "np_visualizer",
-    "visual_preset", "update_channel",
+    "visual_preset", "update_channel", "download_format",
 ];
 /// No text preference comes close to this long.
 const MAX_TEXT: usize = 1000;
