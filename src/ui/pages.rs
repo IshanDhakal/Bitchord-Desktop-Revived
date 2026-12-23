@@ -1145,12 +1145,9 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let episodes: Vec<&Track> = r.episodes.iter().filter(|t| rows.shows(t)).collect();
     // A list whose rows are all hidden (explicit ones, say) can still have more to show.
     let more = r.tracks_more.is_some() || r.videos_more.is_some();
-    if !more && tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
-        ui.add_space(18.0);
-        ui.label(RichText::new(tr!("nav-no-results")).font(theme::bold(20.0)).color(theme::text()));
-        return;
-    }
-    // The spelling the answer went by, as it says so.
+    // The spelling the answer went by, as it says so — before the empty return, so a
+    // correction for a search that found nothing can still be taken: the backend reads
+    // the lead whatever the collections came to.
     match &r.spelling {
         Some(Spelling::ShowingFor(words)) => {
             ui.add_space(6.0);
@@ -1164,6 +1161,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             }
         }
         None => {}
+    }
+    if !more && tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
+        ui.add_space(18.0);
+        ui.label(RichText::new(tr!("nav-no-results")).font(theme::bold(20.0)).color(theme::text()));
+        return;
     }
     ui.add_space(14.0);
     // YouTube Music's own Top result, unless it's a song or video that's hidden here.
