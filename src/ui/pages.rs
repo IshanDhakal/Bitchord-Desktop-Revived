@@ -652,6 +652,9 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     video_row(ui, "local-live", "Live shows", &app.live_shows, &mut app.actions);
     video_row(ui, "local-videos", "Music videos for you", &app.videos_for_you, &mut app.actions);
     let Some(h) = &app.home else { return };
+    // The video cards' 16:9 shape follows the Home video settings, both the speed
+    // dial's and the ordinary shelves' rows reading it below.
+    let widescreen = app.home_videos && app.home_video_widescreen;
     let mut more_picks = None;
     let mut hide_title = None;
     for (i, s) in h.shelves.iter().enumerate() {
@@ -732,7 +735,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                         });
                     }
                 } else {
-                    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, None, Some(&mut hide)));
+                    let (l, r, _, _) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, None, Some(&mut hide)));
                     let nudge = r as i32 - l as i32;
                     let tile = feed_tile(ui, true);
                     let acts = &mut app.actions;
@@ -844,7 +847,7 @@ fn draw_local_row(hr: &HomeRows, which: usize, ui: &mut Ui, rows_ctx: &Rows, lik
         2 => card_row(ui, "local-keep", "Keep listening", &hr.keep, acts),
         _ => {
             if !hr.forgotten.is_empty() {
-                song_grid(ui, rows_ctx, liked, acts, "local-forgotten", "Don't forget these songs", None, &hr.forgotten, 3, false, None);
+                song_grid(ui, rows_ctx, liked, acts, "local-forgotten", "Don't forget these songs", None, &hr.forgotten, 3, false, false, None);
             }
         }
     }
@@ -6515,7 +6518,7 @@ mod song_grid_tests {
         ] {
             let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))), events, ..Default::default() };
             ctx.run_ui(raw, |ui| {
-                song_grid(ui, rows_ctx, &liked, &mut acts, "test-shelf", "Song mixes", None, &tracks, 4, true, false, None);
+                song_grid(ui, &rows_ctx, &liked, &mut acts, "test-shelf", "Song mixes", None, &tracks, 4, true, false, None);
             }).textures_delta.clear();
         }
         assert_eq!(acts.len(), 1);
