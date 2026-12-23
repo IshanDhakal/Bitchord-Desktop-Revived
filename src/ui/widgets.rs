@@ -2429,6 +2429,13 @@ fn mixed_page_layout(widths: &[f32], gap: f32, full: f32) -> MixedLayout {
         if i >= last_start {
             stops.push(xs[last_start]);
             page_widths.push((natural_width - xs[last_start]).min(full));
+            // An oversized last card has a tail past the last aligned start: rest at its
+            // end too, or the right arrow gives up before it and only a drag reaches it.
+            let tail = (natural_width - full).max(0.0);
+            if tail > xs[last_start] + 0.5 {
+                stops.push(tail);
+                page_widths.push(full);
+            }
             break;
         }
         stops.push(xs[i]);
@@ -2841,6 +2848,19 @@ mod shelf_scroll_tests {
         assert_eq!(four.stops, [0.0, 198.0]);
         assert_eq!(four.page_widths, [716.0, 856.0]);
         assert_eq!(four.content_width, 1054.0);
+    }
+
+    #[test]
+    fn an_oversized_last_card_gets_a_rest_stop_for_its_tail() {
+        // A video card wider than the shelf: the last whole-card start leaves its tail
+        // past the arrows' reach, so the scroll maximum is a stop of its own.
+        let layout = mixed_page_layout(&[176.0, 313.0], 18.0, 176.0);
+        assert_eq!(layout.stops, [0.0, 194.0, 331.0]);
+        assert_eq!(layout.page_widths, [176.0, 176.0, 176.0]);
+        assert_eq!(layout.content_width, 507.0);
+        // Cards that fit whole keep their stops as they were.
+        let fits = mixed_page_layout(&[176.0, 100.0], 18.0, 176.0);
+        assert_eq!(fits.stops, [0.0, 194.0]);
     }
 
     #[test]
