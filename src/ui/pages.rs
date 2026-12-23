@@ -5400,7 +5400,9 @@ fn network(app: &mut App, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     save = pill(ui, if saved { tr!("settings-saved") } else { tr!("settings-save") }, None, !saved).clicked() && !saved;
                     ui.add_space(8.0);
-                    ui.label(RichText::new(format!("A password in the address is kept in {}.", super::secret_store())).font(theme::regular(12.5)).color(theme::text_dim()));
+                    // Wrapped to the room left in the row: egui's label in a horizontal
+                    // row runs on past the edge, widening the whole Network card.
+                    ui.add(egui::Label::new(RichText::new(format!("A password in the address is kept in {}.", super::secret_store())).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
                 });
                 if save {
                     match proxy::save(app.backend.data_dir(), &custom) {
