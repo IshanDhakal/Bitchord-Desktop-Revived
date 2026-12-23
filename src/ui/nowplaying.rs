@@ -2505,21 +2505,36 @@ fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f
         img.pixels[i] = Color32::from_white_alpha((a * 255.0).round().clamp(0.0, 255.0) as u8);
     }
     let id = egui::Id::unique("quality-wave-anim");
-    let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize)>(id));
-    let mut tex = match stored {
-        Some((t, w, h)) if w == w_px && h == h_px => t,
+    // the fourth slot says whether the texture already stands at the resting
+    // wave: a still image uploads nothing and asks for no frames while it rests
+    let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize, bool)>(id));
+    let solid = matches!(anim, WaveAnim::Idle);
+    let (mut tex, rested) = match stored {
+        Some((t, w, h, drawn)) if w == w_px && h == h_px && (drawn || !solid) => (t, drawn),
         _ => {
             let t = ctx.load_texture("quality-wave-anim", img.clone(), egui::TextureOptions::LINEAR);
-            ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px)));
-            t
+            ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px, solid)));
+            (t, solid)
         }
     };
-    tex.set(img, egui::TextureOptions::LINEAR);
+    if solid {
+        if !rested {
+            // the handle held the animation's last frame: the resting wave takes it back
+            tex.set(img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, (tex.clone(), w_px, h_px, true)));
+        }
+    } else {
+        // the marching and the resolve run on the frame's clock
+        tex.set(img, egui::TextureOptions::LINEAR);
+        if rested {
+            ctx.data_mut(|d| d.insert_temp(id, (tex.clone(), w_px, h_px, false)));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
     let side = height * bloom;
     let rect = Rect::from_center_size(center, vec2(side * WAVE_ASPECT, side));
     let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     ui.painter().image(tex.id(), rect, uv, tint);
-    ctx.request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 /// Dolby's double-D, the solid mark of a confirmed Atmos tier, `height` tall.
@@ -2589,21 +2604,36 @@ fn draw_bitperfect(ui: &Ui, center: Pos2, height: f32, anim: BitPerfectAnim, now
         img.pixels[i] = Color32::from_white_alpha((alpha[i].min(1.0) * 255.0).round() as u8);
     }
     let id = egui::Id::unique("quality-bitperfect");
-    let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize)>(id));
-    let mut tex = match stored {
-        Some((t, w, h)) if w == w_px && h == h_px => t,
+    // the fourth slot says whether the texture already stands at the resting
+    // stroke: a still image uploads nothing and asks for no frames while it rests
+    let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize, bool)>(id));
+    let solid = matches!(anim, BitPerfectAnim::Idle);
+    let (mut tex, rested) = match stored {
+        Some((t, w, h, drawn)) if w == w_px && h == h_px && (drawn || !solid) => (t, drawn),
         _ => {
             let t = ctx.load_texture("quality-bitperfect", img.clone(), egui::TextureOptions::LINEAR);
-            ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px)));
-            t
+            ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px, solid)));
+            (t, solid)
         }
     };
-    tex.set(img, egui::TextureOptions::LINEAR);
+    if solid {
+        if !rested {
+            // the handle held the resolve's last frame: the resting stroke takes it back
+            tex.set(img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, (tex.clone(), w_px, h_px, true)));
+        }
+    } else {
+        // the resolve and its bloom run on the frame's clock
+        tex.set(img, egui::TextureOptions::LINEAR);
+        if rested {
+            ctx.data_mut(|d| d.insert_temp(id, (tex.clone(), w_px, h_px, false)));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
     let side = height * bloom;
     let rect = Rect::from_center_size(center, vec2(side * BITPERFECT_ASPECT, side));
     let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     ui.painter().image(tex.id(), rect, uv, tint);
-    ctx.request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 // ------------------------------------------------------------------ badge fx
