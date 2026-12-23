@@ -884,6 +884,9 @@ pub struct View {
     glow: Glow,
     /// Scratch for the words' glyph quads, so a frame doesn't allocate a Vec per word.
     glyphs: Vec<GlyphQuad>,
+    /// The scroll's active and sung line lists, so a frame doesn't allocate them again.
+    active_scratch: Vec<usize>,
+    sung_scratch: Vec<usize>,
     /// The light renderer's scroll: one eased offset, where the full renderer staggers
     /// every line's move (Sonora's single spring to its per-line ones).
     light_scroll: Trans,
@@ -1154,7 +1157,8 @@ impl View {
         let compact = f.soft || f.own.follow;
         let scroll_time = if compact { t } else { t + SCROLL_OFFSET };
         let user = f.now < self.user_until;
-        let mut active: Vec<usize> = Vec::new();
+        let mut active = std::mem::take(&mut self.active_scratch);
+        active.clear();
         // Leaving reader scrolling (the button, or the timeout) returns to the current line now.
         let mut new_lyric = jumped || (self.was_user && !user);
         self.was_user = user;
@@ -1255,14 +1259,16 @@ impl View {
             self.scrolls.clear();
             self.coast = 0.0;
             self.user_until = 0.0;
-            self.last_scroll = active.clone();
+            self.last_scroll.clone_from(&active);
         } else if !user && !held && (new_lyric || !self.scroll_set) && lines_n > 0 {
             if active.is_empty() {
                 active.push(0);
             }
             let offset = view_h * cfg.target_ratio;
             let last = *active.last().unwrap();
-            let sung: Vec<usize> = active.iter().copied().enumerate().filter(|&(k, i)| scroll_time < layout.blocks[i].start + layout.blocks[i].dur - ENDING_THRESHOLD || k == active.len() - 1).map(|(_, i)| i).collect();
+            let mut sung = std::mem::take(&mut self.sung_scratch);
+            sung.clear();
+            sung.extend(active.iter().copied().enumerate().filter(|&(k, i)| scroll_time < layout.blocks[i].start + layout.blocks[i].dur - ENDING_THRESHOLD || k == active.len() - 1).map(|(_, i)| i));
             let anchor = sung
                 .iter()
                 .rev()
@@ -1312,7 +1318,8 @@ impl View {
                 self.light_scroll.set(top, scroll_now, scroll_duration(0, top - self.scroll_top), 0.0);
                 self.scroll_top = top;
             }
-            self.last_scroll = active.clone();
+            self.last_scroll.clone_from(&active);
+            self.sung_scratch = sung;
         }
 
         // Reader scrolling.
@@ -1705,6 +1712,7 @@ impl View {
             animating = true;
         }
         self.menu_open = menu_open;
+        self.active_scratch = active;
         Out { seek, animating, user_scrolling: user, active_h, copied }
     }
 
