@@ -32,4 +32,33 @@ dialog-remove-picture = Elimină
 dialog-add-duplicates-title = Deja în playlist
 dialog-add-anyway = Adaugă oricum
 dialog-skip-duplicates = Omite dublurile
+dialog-lyrics-title = Caută versuri
+dialog-lyrics-field-title = Titlu
+dialog-lyrics-hint-title = Titlul piesei
+dialog-lyrics-field-artist = Artist
+dialog-lyrics-hint-artist = Numele artistului
+dialog-lyrics-field-album = Album
+dialog-lyrics-hint-album = Opțional
+dialog-lyrics-field-duration = Durată
+dialog-lyrics-hint-duration = de ex. 3:45
+dialog-lyrics-search = Caută
+dialog-lyrics-import = Importă un fișier…
+dialog-lyrics-searching = Se caută…
+dialog-lyrics-no-results = Nu s-au găsit versuri. Modifică titlul sau numele artistului ori importă un fișier.
+dialog-lyrics-import-empty = Fișierul nu conține versuri care să poată fi folosite.
+dialog-lyrics-import-failed = Nu s-a putut citi fișierul: { $error }
+dialog-lyrics-import-too-large = Fișierul este prea mare pentru versuri (peste { $limit } MB).
+dialog-lyrics-import-not-utf8 = Fișierul nu conține text în format UTF-8 sau UTF-16, așa că nu poate fi citit ca versuri.
+dialog-lyrics-search-failed = Nu se pot accesa serviciile de versuri. Verifică conexiunea și încearcă din nou.
+dialog-lyrics-file-filter = Versuri
 lyrics-source-local-file = Fișier local
+dialog-lyrics-lines = { RO_PLURAL($count) ->
+    [one] { $count } vers
+    [few] { $count } versuri
+   *[other] { $count } de versuri
+}
+
+dialog-export-playlist = Exportă playlistul
+dialog-export-csv = Salvează ca CSV…
+dialog-export-json = Salvează ca JSON…
+dialog-export-extension = Folosește extensia .{ $extension } pentru acest format.

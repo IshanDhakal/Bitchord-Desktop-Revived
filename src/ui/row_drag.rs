@@ -373,6 +373,8 @@ mod tests {
                             hide_duration_hover: false,
                             album_artists: false,
                             replays: false,
+                            hidden: false,
+                            artist_col: false,
                         };
                         if track_row(ui, &songs[i], &o, &mut acts).clicked() {
                             clicked.push(i);

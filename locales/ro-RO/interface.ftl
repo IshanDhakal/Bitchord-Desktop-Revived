@@ -3,7 +3,10 @@
 ui-try-again = Încearcă din nou
 ui-new-playlist = Playlist nou
 ui-play = Redă
+ui-play-all = Redă tot
 ui-pause = Pauză
+ui-resume = Reia
+ui-resume-from = Continuă de la „{ $title }”
 ui-previous = Anterior
 ui-next = Următor
 ui-shuffle = Redare aleatorie
@@ -18,6 +21,21 @@ ui-song = Piesă
 ui-video = Videoclip
 ui-artist = Artist
 ui-album = Album
+ui-duration-seconds = { $seconds } s
+ui-duration-minutes = { $minutes } min
+ui-duration-minutes-seconds = { $minutes } min, { $seconds } s
+ui-duration-hours = { $hours } h
+ui-duration-hours-minutes = { $hours } h, { $minutes } min
+ui-duration-days = { RO_PLURAL($days) ->
+    [one] { $days } zi
+    [few] { $days } zile
+   *[other] { $days } de zile
+}
+ui-duration-days-hours = { RO_PLURAL($days) ->
+    [one] { $days } zi
+    [few] { $days } zile
+   *[other] { $days } de zile
+}, { $hours } h
 ui-now-playing = În redare
 ui-open-now-playing = Deschide ecranul de redare
 ui-close-now-playing = Închide ecranul de redare
@@ -28,12 +46,15 @@ ui-save-queue = Salvează lista de redare într-un playlist
 ui-empty-queue = Lista de redare este goală
 ui-auto-similar = Redă automat piese similare
 ui-add-queue = Adaugă în lista de redare
+ui-remove-queue = Elimină din lista de redare
 ui-add-playlist = Adaugă în playlist
 ui-remove-playlist = Elimină din playlist
 ui-save-library = Salvează în bibliotecă
 ui-remove-library = Elimină din bibliotecă
 ui-like = Îmi place
 ui-like-song = Îmi place piesa
+ui-hide-song = Ascunde piesa
+ui-unhide-song = Afișează din nou piesa
 ui-unlike = Retrage aprecierea
 ui-undo = Anulează acțiunea
 ui-undo-shortcut = Anulează acțiunea (Ctrl+Z)
@@ -60,6 +81,7 @@ ui-subscribed = Abonat
 ui-loading = Se încarcă…
 ui-downloaded = Descărcat
 ui-cancel-download = Anulează descărcarea
+ui-export-playlist = Exportă
 ui-back-normal = Revino la modul normal
 ui-sort = Sortează
 ui-sorting = Se sortează…
@@ -70,3 +92,5 @@ ui-custom-order = Ordine personalizată
 ui-newest-first = Cele mai noi întâi
 ui-oldest-first = Cele mai vechi întâi
 ui-recent = Recente
+
+ui-preview-album-cover = Previzualizează coperta albumului

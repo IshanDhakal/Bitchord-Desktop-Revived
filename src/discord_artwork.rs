@@ -383,7 +383,7 @@ impl Artwork {
         let worker = backend.clone();
         backend.spawn(async move {
             let picked =
-                rfd::AsyncFileDialog::new().set_title("Choose Discord artwork").add_filter("Image", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file().await;
+                crate::ui::picking_async(rfd::AsyncFileDialog::new().set_title("Choose Discord artwork").add_filter("Image", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file()).await;
             let result = if let Some(file) = picked {
                 let dir = worker.data_dir().to_owned();
                 let file = file.path().to_owned();

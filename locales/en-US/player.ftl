@@ -65,3 +65,5 @@ player-dolby-digital = Dolby Digital
 player-dolby-plus = Dolby Digital Plus
 player-sleep-off = Off
 player-sleep-song-end = End of song
+player-search-lyrics = Search lyrics…
+player-reset-lyrics = Reset to automatic lyrics

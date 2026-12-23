@@ -131,6 +131,9 @@ const DECO_ENTRY: f64 = 0.35;
 #[derive(Clone)]
 struct Cfg {
     font: String,
+    /// The listener's lyrics font for the lines (empty: none), read with the fonts'
+    /// generation, which a new choice bumps.
+    lyric_font: String,
     weight: Weight,
     size: f32,
     active: Color32,
@@ -264,6 +267,7 @@ impl Cfg {
         let pad = css.as_ref().and_then(|c| c.padding_inline).map_or((0.0, 0.0), |p| (p[0] * rem / 10.0, p[1] * rem / 10.0));
         Self {
             font: theme::effective_font(&s.font),
+            lyric_font: theme::lyric_font_choice(),
             weight,
             size,
             active: own.ink.unwrap_or_else(|| crate::preset::paint(&s.sung_color, accent)),
@@ -305,11 +309,16 @@ impl Cfg {
         self.rem
     }
     // Each takes the text it sets, so a line in a script the font lacks is all Inter.
-    fn main_font(&self, text: &str) -> FontId {
-        theme::lyric_font_for(&self.font, self.weight, self.size, text)
+    // A romanization sung in a line's place keeps the app font, as Settings
+    // says romanizations do.
+    fn main_font(&self, text: &str, romanized: bool) -> FontId {
+        self.line_font(self.weight, self.size, text, romanized)
     }
-    fn bg_font(&self, text: &str) -> FontId {
-        theme::lyric_font_for(&self.font, Weight::Semibold, self.size * self.bg_em, text)
+    fn bg_font(&self, text: &str, romanized: bool) -> FontId {
+        self.line_font(Weight::Semibold, self.size * self.bg_em, text, romanized)
+    }
+    fn line_font(&self, weight: Weight, size: f32, text: &str, romanized: bool) -> FontId {
+        if romanized { theme::lyric_font_for(&self.font, weight, size, text) } else { theme::lyric_line_font_with(&self.lyric_font, &self.font, weight, size, text) }
     }
     fn roman_font(&self, text: &str) -> FontId {
         theme::lyric_font_for(&self.font, Weight::Semibold, self.rem() * 2.0 / 1.25, text)
@@ -629,9 +638,59 @@ fn flow(fonts: &mut FontsView<'_>, toks: Vec<Tok>, font: &FontId, max_w: f32, li
 }
 
 /// Romanization for a line: timed (from the lyrics) or plain text.
+#[derive(Clone, Copy)]
 pub enum Roman<'a> {
     Timed(&'a [Part], &'a str),
     Text(&'a str),
+}
+
+impl<'a> Roman<'a> {
+    pub(super) fn text(self) -> &'a str {
+        match self {
+            Self::Timed(_, text) | Self::Text(text) => text,
+        }
+    }
+}
+
+/// A replacement for layout only. Seeking, copying and saved lyrics keep the source.
+fn main_line(line: &Line, roman: Option<Roman<'_>>, only: bool) -> Option<Line> {
+    if !only || line.instrumental {
+        return None;
+    }
+    let (text, parts) = match roman? {
+        Roman::Timed(parts, text) => (text, parts.to_vec()),
+        Roman::Text(text) => {
+            // Keep a line sweep for line-synced sources. For word sync, share the
+            // original line's duration across the new words.
+            let parts = if line.parts.is_empty() { Vec::new() } else { spread(text, line.start, line.dur) };
+            (text, parts)
+        }
+    };
+    Some(Line { start: line.start, dur: line.dur, text: text.to_owned(), parts, ..Default::default() })
+}
+
+/// `text`'s words as parts sharing `dur` from `start` by their length. Spaces take no
+/// time: they go with the word before them (or, at the start, the first word).
+fn spread(text: &str, start: i32, dur: i32) -> Vec<Part> {
+    let mut words: Vec<String> = Vec::new();
+    for w in text.split_inclusive(char::is_whitespace) {
+        match words.last_mut() {
+            Some(last) if w.trim().is_empty() || last.trim().is_empty() => last.push_str(w),
+            _ => words.push(w.to_owned()),
+        }
+    }
+    let weight = |w: &str| w.trim().chars().count() as i64;
+    let total: i64 = words.iter().map(|w| weight(w)).sum();
+    let at = |done: i64| start + (dur.max(0) as i64 * done / total.max(1)) as i32;
+    let mut done = 0;
+    words
+        .into_iter()
+        .map(|w| {
+            let from = at(done);
+            done += weight(&w);
+            Part { start: from, dur: at(done) - from, text: w, bg: false }
+        })
+        .collect()
 }
 
 fn hash<T: std::hash::Hash>(v: T) -> u64 {
@@ -642,7 +701,7 @@ fn hash<T: std::hash::Hash>(v: T) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_block(fonts: &mut FontsView<'_>, cfg: &Cfg, l: &Line, index: usize, width: f32, roman: Option<Roman>, trans: Option<&str>, agent: Option<&str>) -> Block {
+fn build_block(fonts: &mut FontsView<'_>, cfg: &Cfg, l: &Line, index: usize, width: f32, roman: Option<Roman>, trans: Option<&str>, agent: Option<&str>, romanized: bool) -> Block {
     let em = cfg.size;
     let rtl = crate::bidi::rtl_base(&l.text);
     let align = match agent {
@@ -686,7 +745,7 @@ fn build_block(fonts: &mut FontsView<'_>, cfg: &Cfg, l: &Line, index: usize, wid
     let toks: Vec<Tok> = parts.iter().flat_map(split_part).collect();
     let (main, bg): (Vec<Tok>, Vec<Tok>) = toks.into_iter().partition(|t| !t.bg);
     let joined = |toks: &[Tok]| toks.iter().map(|t| t.text.as_str()).collect::<String>();
-    let font = cfg.main_font(&joined(&main));
+    let font = cfg.main_font(&joined(&main), romanized);
     let f = flow(fonts, main, &font, content_w, line_h, align, rtl);
     for w in f.words {
         block.words.push(Word { pos: w.pos + vec2(0.0, y), ..w });
@@ -697,7 +756,7 @@ fn build_block(fonts: &mut FontsView<'_>, cfg: &Cfg, l: &Line, index: usize, wid
         y += em * 0.1;
         let base = block.words.len();
         let g0 = block.groups.len();
-        let font = cfg.bg_font(&joined(&bg));
+        let font = cfg.bg_font(&joined(&bg), romanized);
         let f = flow(fonts, bg, &font, content_w, line_h, align, rtl);
         for w in f.words {
             block.words.push(Word { pos: w.pos + vec2(0.0, y), group: w.group + g0, ..w });
@@ -875,12 +934,15 @@ pub struct View {
     glow: Glow,
     /// Scratch for the words' glyph quads, so a frame doesn't allocate a Vec per word.
     glyphs: Vec<GlyphQuad>,
+    /// The scroll's active and sung line lists, so a frame doesn't allocate them again.
+    active_scratch: Vec<usize>,
+    sung_scratch: Vec<usize>,
     /// The light renderer's scroll: one eased offset, where the full renderer staggers
     /// every line's move (Sonora's single spring to its per-line ones).
     light_scroll: Trans,
     /// The look as last resolved, and what it was resolved from: it's only built again
     /// when one of those changes, not on every frame.
-    cfg: Option<(CfgKey, String, std::sync::Arc<Cfg>)>,
+    cfg: Option<(CfgKey, String, String, std::sync::Arc<Cfg>)>,
     credits_focused: bool,
     /// The frame (`cumulative_pass_nr`) the view was last drawn in; 0 once its textures
     /// are freed.
@@ -918,6 +980,8 @@ pub struct Frame<'a> {
     pub key: u64,
     pub roman: Vec<Option<Roman<'a>>>,
     pub trans: Vec<Option<&'a str>>,
+    /// Sing the romanization as the main line when available.
+    pub roman_only: bool,
     /// Audible song position (s), already corrected for output latency and the
     /// listener's offsets.
     pub t: f64,
@@ -1057,14 +1121,14 @@ impl View {
             soft: f.soft,
         };
         let cfg = match &self.cfg {
-            Some((key, font, cfg)) if *key == cfg_key && theme::font_choice_is(font) => cfg.clone(),
+            Some((key, font, lyric, cfg)) if *key == cfg_key && theme::font_choice_is(font) && theme::lyric_font_choice_is(lyric) => cfg.clone(),
             _ => {
                 let mut soft = Cfg::new(f.style, f.accent, rect.width(), viewport, f.centered, f.own, f.glow_boost);
                 if f.soft {
                     soft.soften_neighbors();
                 }
                 let cfg = std::sync::Arc::new(soft);
-                self.cfg = Some((cfg_key, theme::font_choice(), cfg.clone()));
+                self.cfg = Some((cfg_key, theme::font_choice(), theme::lyric_font_choice(), cfg.clone()));
                 cfg
             }
         };
@@ -1073,7 +1137,7 @@ impl View {
             self.atlas_gen = self.atlas_gen.wrapping_add(1);
             self.glow = Glow::default();
         }
-        let layout_key = hash((f.key, rect.width().round() as i32, cfg.size.to_bits(), cfg.padding.to_bits(), cfg.max_scale().to_bits(), cfg.centered, &cfg.font, cfg.weight as u8, ui.ctx().pixels_per_point().to_bits()));
+        let layout_key = hash((f.key, rect.width().round() as i32, cfg.size.to_bits(), cfg.padding.to_bits(), cfg.max_scale().to_bits(), cfg.centered, &cfg.font, &cfg.lyric_font, cfg.weight as u8, ui.ctx().pixels_per_point().to_bits()));
         if self.layout.as_ref().is_none_or(|l| l.key != layout_key) {
             self.relayout(ui, &cfg, &f, layout_key, rect);
         }
@@ -1083,6 +1147,7 @@ impl View {
         let richsync = layout.richsync;
         // Lines that aren't credits.
         let lines_n = layout.blocks.iter().filter(|b| b.line.is_some()).count();
+        let line_h = cfg.size * 1.333;
 
         // Clock: the extension shows lyrics this far ahead of the media time.
         let t = f.t + if richsync { RICHSYNC_OFFSET } else { LINE_OFFSET };
@@ -1117,7 +1182,9 @@ impl View {
             }
             animating |= st.exit.is_some();
             if st.selected && t >= b.start {
-                active_h = b.height;
+                // The pill's one-line window shows the row being sung, not the whole
+                // block: a line that wraps scrolls through it row by row.
+                active_h = if f.own.follow { b.height.min(line_h) } else { b.height };
             }
         }
 
@@ -1139,7 +1206,8 @@ impl View {
         let compact = f.soft || f.own.follow;
         let scroll_time = if compact { t } else { t + SCROLL_OFFSET };
         let user = f.now < self.user_until;
-        let mut active: Vec<usize> = Vec::new();
+        let mut active = std::mem::take(&mut self.active_scratch);
+        active.clear();
         // Leaving reader scrolling (the button, or the timeout) returns to the current line now.
         let mut new_lyric = jumped || (self.was_user && !user);
         self.was_user = user;
@@ -1170,7 +1238,6 @@ impl View {
         }
         // How far down its line the singing is: the latest sung word's row, or for a
         // line-synced line, as far as its time has gone.
-        let line_h = cfg.size * 1.333;
         let row_y = |i: usize| -> Option<f32> {
             let b = &layout.blocks[i];
             if scroll_time < b.start {
@@ -1241,14 +1308,16 @@ impl View {
             self.scrolls.clear();
             self.coast = 0.0;
             self.user_until = 0.0;
-            self.last_scroll = active.clone();
+            self.last_scroll.clone_from(&active);
         } else if !user && !held && (new_lyric || !self.scroll_set) && lines_n > 0 {
             if active.is_empty() {
                 active.push(0);
             }
             let offset = view_h * cfg.target_ratio;
             let last = *active.last().unwrap();
-            let sung: Vec<usize> = active.iter().copied().enumerate().filter(|&(k, i)| scroll_time < layout.blocks[i].start + layout.blocks[i].dur - ENDING_THRESHOLD || k == active.len() - 1).map(|(_, i)| i).collect();
+            let mut sung = std::mem::take(&mut self.sung_scratch);
+            sung.clear();
+            sung.extend(active.iter().copied().enumerate().filter(|&(k, i)| scroll_time < layout.blocks[i].start + layout.blocks[i].dur - ENDING_THRESHOLD || k == active.len() - 1).map(|(_, i)| i));
             let anchor = sung
                 .iter()
                 .rev()
@@ -1298,7 +1367,8 @@ impl View {
                 self.light_scroll.set(top, scroll_now, scroll_duration(0, top - self.scroll_top), 0.0);
                 self.scroll_top = top;
             }
-            self.last_scroll = active.clone();
+            self.last_scroll.clone_from(&active);
+            self.sung_scratch = sung;
         }
 
         // Reader scrolling.
@@ -1691,6 +1761,7 @@ impl View {
             animating = true;
         }
         self.menu_open = menu_open;
+        self.active_scratch = active;
         Out { seek, animating, user_scrolling: user, active_h, copied }
     }
 
@@ -1704,12 +1775,13 @@ impl View {
                 .enumerate()
                 .map(|(i, l)| {
                     let agent = if l.instrumental { nearest_agent(lyrics, i) } else { l.agent.clone() };
-                    let roman = f.roman.get(i).and_then(|r| r.as_ref()).map(|r| match r {
-                        Roman::Timed(p, t) => Roman::Timed(p, t),
-                        Roman::Text(t) => Roman::Text(t),
-                    });
+                    let roman = f.roman.get(i).copied().flatten();
                     let trans = f.trans.get(i).copied().flatten();
-                    build_block(fonts, cfg, l, i, width, roman, trans, agent.as_deref())
+                    if let Some(main) = main_line(l, roman, f.roman_only) {
+                        build_block(fonts, cfg, &main, i, width, None, trans, agent.as_deref(), true)
+                    } else {
+                        build_block(fonts, cfg, l, i, width, roman, trans, agent.as_deref(), false)
+                    }
                 })
                 .collect()
         });
@@ -2838,7 +2910,8 @@ struct Glow {
     /// drawn at, where it goes.
     lines: HashMap<(u64, usize), (Slot, LineStep, Rect, f64)>,
     spare: Vec<Slot>,
-    scratch: Vec<f32>,
+    /// The buffers a blur works in, kept from one to the next.
+    scratch: Scratch,
 }
 
 impl Glow {
@@ -3090,7 +3163,7 @@ fn glyph_blank(a: &Coverage, uv: Rect) -> bool {
 /// The lit glyph pixels (coverage × gradient) blurred: CSS `drop-shadow(0 0 r color)`
 /// is a Gaussian with σ = r / 2 of the element's alpha, drawn under it. `ppp`: bitmap
 /// pixels per unit of the quads' coordinates.
-fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, scratch: &mut Vec<f32>) -> Option<(ColorImage, Rect)> {
+fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, work: &mut Scratch) -> Option<(ColorImage, Rect)> {
     let sigma = (j.radius * 0.5 * ppp).max(0.3);
     let pad = (sigma * 3.0).ceil() + 2.0;
     let bounds = j.quads.iter().map(|q| q.0).chain(j.pills.iter().map(|p| p.0)).fold(Rect::NOTHING, |a, r| a.union(r));
@@ -3103,6 +3176,7 @@ fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, scratch: &mut Vec<f32
     if w == 0 || h == 0 || w * h > 4_000_000 {
         return None;
     }
+    let Scratch { img: scratch, blur } = work;
     scratch.clear();
     scratch.resize(w * h, 0.0);
     for &(r, radius, alpha) in &j.pills {
@@ -3152,7 +3226,7 @@ fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, scratch: &mut Vec<f32
             }
         }
     }
-    gaussian(scratch, w, h, sigma);
+    gaussian(scratch, w, h, sigma, blur);
     let pixels = scratch
         .iter()
         .map(|v| {
@@ -3164,18 +3238,95 @@ fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, scratch: &mut Vec<f32
     Some((img, Rect::from_min_size(origin, vec2(w as f32, h as f32) / ppp)))
 }
 
-/// Gaussian blur: a true kernel for small σ (Skia's cut-off is 2), else three box passes
-/// per axis (what browsers use for large blurs). Boxes for a σ under 1 come out as one
-/// 3-tap box, which looks blocky instead of soft.
-fn gaussian(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
+/// The buffers [`rasterize_glow`] and [`gaussian`] work in: kept in [`Glow`], so a line
+/// blurred again reuses them instead of asking for a new screenful of floats each time.
+#[derive(Default)]
+struct Scratch {
+    /// The coverage being blurred.
+    img: Vec<f32>,
+    blur: Blur,
+}
+
+/// [`gaussian`]'s own buffers: the other half of each pass, the smaller copy a wide blur is
+/// worked out on, and a row of running sums.
+#[derive(Default)]
+struct Blur {
+    tmp: Vec<f32>,
+    small: Vec<f32>,
+    acc: Vec<f32>,
+}
+
+/// How much smaller a blur of `sigma` pixels is worked out: a wide one has no detail a
+/// half- or quarter-size copy loses, and that's a quarter or a sixteenth of the pixels.
+/// From where the result stays within about 2/255 of the full-size one: narrower, the
+/// box sizes at half size round too differently (up to 6/255 at σ 5.5).
+fn blur_shrink(sigma: f32) -> usize {
+    if sigma >= 16.0 {
+        4
+    } else if sigma >= 8.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Gaussian blur, zero past the edges. A wide one (σ of 8 pixels and up) is worked out on a
+/// copy 2 or 4 times smaller ([`blur_shrink`]), each of its pixels the average of the ones
+/// it covers, then read back with bilinear filtering; the σ there is taken in by what the
+/// averaging and filtering add (about f/2), so the whole comes out as wide as asked.
+fn gaussian(buf: &mut [f32], w: usize, h: usize, sigma: f32, s: &mut Blur) {
+    let f = blur_shrink(sigma);
+    if f == 1 || w < 2 * f || h < 2 * f {
+        return gaussian_at(buf, w, h, sigma, &mut s.tmp, &mut s.acc);
+    }
+    let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
+    let mut small = std::mem::take(&mut s.small);
+    small.clear();
+    small.resize(sw * sh, 0.0);
+    for (y, row) in buf.chunks_exact(w).enumerate() {
+        let out = &mut small[(y / f) * sw..(y / f + 1) * sw];
+        for (x, v) in row.iter().enumerate() {
+            out[x / f] += v;
+        }
+    }
+    let norm = 1.0 / (f * f) as f32;
+    small.iter_mut().for_each(|v| *v *= norm);
+    let fs = f as f32;
+    gaussian_at(&mut small, sw, sh, (sigma * sigma - fs * fs / 4.0).max(0.0).sqrt() / fs, &mut s.tmp, &mut s.acc);
+    // Back up: each pixel between the four small ones nearest its centre, the edge ones held.
+    let at = |i: usize, n: usize| {
+        let v = ((i as f32 + 0.5) / fs - 0.5).clamp(0.0, (n - 1) as f32);
+        let a = v.floor() as usize;
+        (a, (a + 1).min(n - 1), v - a as f32)
+    };
+    for (y, row) in buf.chunks_exact_mut(w).enumerate() {
+        let (y0, y1, ky) = at(y, sh);
+        let (r0, r1) = (&small[y0 * sw..(y0 + 1) * sw], &small[y1 * sw..(y1 + 1) * sw]);
+        for (x, v) in row.iter_mut().enumerate() {
+            let (x0, x1, kx) = at(x, sw);
+            let top = r0[x0] + (r0[x1] - r0[x0]) * kx;
+            let bottom = r1[x0] + (r1[x1] - r1[x0]) * kx;
+            *v = top + (bottom - top) * ky;
+        }
+    }
+    s.small = small;
+}
+
+/// Gaussian blur at full size: a true kernel for small σ (Skia's cut-off is 2), else three
+/// box passes per axis (what browsers use for large blurs). Boxes for a σ under 1 come out
+/// as one 3-tap box, which looks blocky instead of soft.
+fn gaussian_at(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f32>, acc: &mut Vec<f32>) {
+    if tmp.len() < buf.len() {
+        tmp.resize(buf.len(), 0.0);
+    }
+    let tmp = &mut tmp[..buf.len()];
     if sigma < 2.0 {
         let r = (sigma * 3.0).ceil() as usize;
         let mut k: Vec<f32> = (0..=2 * r).map(|i| (-(i as f32 - r as f32).powi(2) / (2.0 * sigma * sigma)).exp()).collect();
         let sum: f32 = k.iter().sum();
         k.iter_mut().for_each(|v| *v /= sum);
-        let mut tmp = vec![0.0f32; buf.len()];
-        convolve(buf, &mut tmp, w, h, &k, true);
-        convolve(&tmp, buf, w, h, &k, false);
+        convolve(buf, tmp, w, h, &k, true);
+        convolve(tmp, buf, w, h, &k, false);
         return;
     }
     // Box sizes for n = 3 (W3C filter effects / "boxes for gauss").
@@ -3188,33 +3339,47 @@ fn gaussian(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
     let wu = wl + 2;
     let m_ideal = (12.0 * sigma * sigma - n * (wl * wl) as f32 - 4.0 * n * wl as f32 - 3.0 * n) / (-4.0 * wl as f32 - 4.0);
     let m = m_ideal.round() as i32;
-    let mut tmp = vec![0.0f32; buf.len()];
     for i in 0..3 {
         let size = if i < m { wl } else { wu };
         let r = ((size - 1) / 2).max(0) as usize;
         if r == 0 {
             continue;
         }
-        box_pass(buf, &mut tmp, w, h, r, true);
-        box_pass(&tmp, buf, w, h, r, false);
+        box_pass(buf, tmp, w, h, r, true, acc);
+        box_pass(tmp, buf, w, h, r, false, acc);
     }
 }
 
-/// One axis of a separable kernel (odd length, centred), zero past the edges.
+/// One axis of a separable kernel (odd length, centred), zero past the edges. Down the
+/// columns it goes a row at a time, each output row summed from whole input rows, so the
+/// memory is read in order; every pixel adds the same terms in the same order either way.
 fn convolve(src: &[f32], dst: &mut [f32], w: usize, h: usize, k: &[f32], horizontal: bool) {
     let r = (k.len() / 2) as isize;
-    let (n, lines) = if horizontal { (w, h) } else { (h, w) };
-    let at = |line: usize, i: usize| if horizontal { line * w + i } else { i * w + line };
-    for line in 0..lines {
-        for i in 0..n {
-            let mut acc = 0.0;
-            for (j, kv) in k.iter().enumerate() {
-                let s = i as isize + j as isize - r;
-                if s >= 0 && (s as usize) < n {
-                    acc += src[at(line, s as usize)] * kv;
+    if horizontal {
+        for (line, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+            for (i, d) in out.iter_mut().enumerate() {
+                let mut acc = 0.0;
+                for (j, kv) in k.iter().enumerate() {
+                    let s = i as isize + j as isize - r;
+                    if s >= 0 && (s as usize) < w {
+                        acc += line[s as usize] * kv;
+                    }
+                }
+                *d = acc;
+            }
+        }
+        return;
+    }
+    for (i, out) in dst.chunks_exact_mut(w).enumerate() {
+        out.fill(0.0);
+        for (j, kv) in k.iter().enumerate() {
+            let s = i as isize + j as isize - r;
+            if s >= 0 && (s as usize) < h {
+                let line = &src[s as usize * w..(s as usize + 1) * w];
+                for (d, v) in out.iter_mut().zip(line) {
+                    *d += v * kv;
                 }
             }
-            dst[at(line, i)] = acc;
         }
     }
 }
@@ -3246,22 +3411,49 @@ fn paint_pill(buf: &mut [f32], w: usize, h: usize, min: Vec2, size: Vec2, radius
     }
 }
 
-fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (n, lines) = if horizontal { (w, h) } else { (h, w) };
-    let idx = |line: usize, i: usize| if horizontal { line * w + i } else { i * w + line };
+/// One axis of a box blur of radius `r` (a running sum), zero past the edges. Down the
+/// columns it keeps a running sum per column and goes a row at a time, so the memory is
+/// read in order; each column's sum takes the same steps either way.
+fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizontal: bool, acc: &mut Vec<f32>) {
     let norm = 1.0 / (2 * r + 1) as f32;
-    for line in 0..lines {
-        let mut acc = 0.0;
-        for i in 0..=r.min(n - 1) {
-            acc += src[idx(line, i)];
-        }
-        for i in 0..n {
-            dst[idx(line, i)] = acc * norm;
-            if i + r + 1 < n {
-                acc += src[idx(line, i + r + 1)];
+    if horizontal {
+        for (line, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+            let mut acc = 0.0;
+            for v in &line[..=r.min(w - 1)] {
+                acc += v;
             }
-            if i >= r {
-                acc -= src[idx(line, i - r)];
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = acc * norm;
+                if i + r + 1 < w {
+                    acc += line[i + r + 1];
+                }
+                if i >= r {
+                    acc -= line[i - r];
+                }
+            }
+        }
+        return;
+    }
+    acc.clear();
+    acc.resize(w, 0.0);
+    let row = |i: usize| &src[i * w..(i + 1) * w];
+    for i in 0..=r.min(h - 1) {
+        for (a, v) in acc.iter_mut().zip(row(i)) {
+            *a += v;
+        }
+    }
+    for i in 0..h {
+        for (d, a) in dst[i * w..(i + 1) * w].iter_mut().zip(acc.iter()) {
+            *d = a * norm;
+        }
+        if i + r + 1 < h {
+            for (a, v) in acc.iter_mut().zip(row(i + r + 1)) {
+                *a += v;
+            }
+        }
+        if i >= r {
+            for (a, v) in acc.iter_mut().zip(row(i - r)) {
+                *a -= v;
             }
         }
     }
@@ -3370,6 +3562,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn romanized_lines_keep_timing_and_fall_back_to_the_original() {
+        use crate::lyrics::{Line, Lyrics, Part, Provider, Sync};
+        let part = |start, text: &str| Part { start, dur: 400, text: text.to_owned(), bg: false };
+        let lines = vec![
+            // Shipped with its own timing.
+            Line { start: 0, dur: 800, text: "君に".into(), parts: vec![part(0, "君"), part(400, "に")], romanization: Some("kimi ni".into()), timed_roman: vec![part(0, "kimi "), part(400, "ni")], ..Default::default() },
+            // Only the translation service's, untimed.
+            Line { start: 1000, dur: 800, text: "会いたい".into(), parts: vec![part(1000, "会い"), part(1400, "たい")], ..Default::default() },
+            Line { start: 2000, dur: 800, text: "hello".into(), parts: vec![part(2000, "hello")], ..Default::default() },
+        ];
+        let lyrics = Lyrics { lines, sync: Sync::Word, provider: Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+        let extras = crate::translate::Extras { roman: vec![None, Some("ai tai".into()), Some("hello".into())], trans: vec![], lines_hash: 0 };
+        let extras = ("v".to_owned(), Provider::BLyricsRich.key().to_owned(), "en".to_owned(), extras);
+        let (roman, _) = super::super::nowplaying::decorations(true, false, "en", Some(&extras), "v", &lyrics);
+        let displayed = |i: usize, only| main_line(&lyrics.lines[i], roman[i], only);
+        assert!(displayed(0, false).is_none());
+        let timed = displayed(0, true).unwrap();
+        assert_eq!(timed.text, "kimi ni");
+        assert_eq!(timed.parts, lyrics.lines[0].timed_roman);
+        let untimed = displayed(1, true).unwrap();
+        assert_eq!(untimed.text, "ai tai");
+        let word = |start, dur, text: &str| Part { start, dur, text: text.to_owned(), bg: false };
+        assert_eq!(untimed.parts, vec![word(1000, 320, "ai "), word(1320, 480, "tai")]);
+        assert!(displayed(2, true).is_none());
+        let (off, _) = super::super::nowplaying::decorations(false, false, "en", Some(&extras), "v", &lyrics);
+        assert!(main_line(&lyrics.lines[0], off[0], true).is_none());
+        assert_eq!(lyrics.lines[0].text, "君に");
+    }
+
+    #[test]
+    fn spread_romanization_spaces_take_no_singing_time() {
+        let part = |start, dur, text: &str| Part { start, dur, text: text.to_owned(), bg: false };
+        assert_eq!(spread(" ai  tai", 0, 500), vec![part(0, 200, " ai  "), part(200, 300, "tai")]);
+    }
+
+    #[test]
+    fn romanized_only_keeps_missing_blank_and_instrumental_lines() {
+        let mut lyrics = Lyrics {
+            lines: vec![
+                Line { text: "朝".into(), romanization: Some("asa".into()), start: 500, dur: 700, ..Default::default() },
+                Line { text: "夜".into(), romanization: Some("  ".into()), ..Default::default() },
+                Line { instrumental: true, romanization: Some("music".into()), ..Default::default() },
+            ],
+            sync: Sync::Line, provider: crate::lyrics::Provider::BLyricsSynced, language: None, songwriters: vec![], unison: None,
+        };
+        let (roman, _) = super::super::nowplaying::decorations(true, false, "en", None, "v", &lyrics);
+        let line = main_line(&lyrics.lines[0], roman[0], true).unwrap();
+        assert_eq!((line.text.as_str(), line.start, line.dur), ("asa", 500, 700));
+        assert!(line.parts.is_empty());
+        assert!(roman[1].is_none() && roman[2].is_none());
+        lyrics.lines[0].romanization = None;
+        let (roman, _) = super::super::nowplaying::decorations(true, false, "en", None, "v", &lyrics);
+        assert!(main_line(&lyrics.lines[0], roman[0], true).is_none());
+    }
+
+    /// When a romanization replaces a line it keeps the app font, as
+    /// Settings promises for romanizations, while lyric lines take the lyrics font.
+    #[test]
+    fn a_romanization_sung_in_place_keeps_the_app_font() {
+        let mut cfg = Cfg::new(&LyricStyle::default(), Color32::WHITE, 600.0, 600.0, false, Own::default(), 0.0);
+        (cfg.font, cfg.lyric_font) = ("DM Sans".into(), "Figtree".into());
+        let family = |f: FontId| match f.family {
+            egui::FontFamily::Name(n) => n.to_string(),
+            _ => String::new(),
+        };
+        let lyric = family(cfg.main_font("kimi ni", false));
+        let roman = family(cfg.main_font("kimi ni", true));
+        assert!(lyric.starts_with("figtree-"), "{lyric}");
+        assert!(roman.starts_with("dmsans-"), "{roman}");
+        assert!(family(cfg.bg_font("ai tai", true)).starts_with("dmsans-"));
+        assert!(family(cfg.bg_font("ai tai", false)).starts_with("figtree-"));
+    }
+
+    #[test]
     fn compact_lyrics_follow_wrapped_rows_when_their_words_start() {
         let mut lines = vec![Line {
             start: 1000,
@@ -3395,7 +3661,7 @@ mod tests {
                 let now = t + 100.0;
                 let input = egui::RawInput { time: Some(now), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
                 let mut out = ctx.run_ui(input, |ui| {
-                    let f = Frame { lyrics: &lyrics, key: 1, roman: vec![], trans: vec![], t: t - RICHSYNC_OFFSET, playing: true, now, rect, style: &style, accent: Color32::RED, centered: false, own: Own { size: Some(24.0), padding: Some(0.0), anchor: Some(0.5), follow, ..Own::default() }, glow_boost: 0.0, light: false, soft, copy_menu: false };
+                    let f = Frame { lyrics: &lyrics, key: 1, roman: vec![], trans: vec![], roman_only: false, t: t - RICHSYNC_OFFSET, playing: true, now, rect, style: &style, accent: Color32::RED, centered: false, own: Own { size: Some(24.0), padding: Some(0.0), anchor: Some(0.5), follow, ..Own::default() }, glow_boost: 0.0, light: false, soft, copy_menu: false };
                     view.show(ui, f);
                 });
                 out.textures_delta.clear();
@@ -3438,7 +3704,7 @@ mod tests {
                 let now = t + 100.0;
                 let input = egui::RawInput { time: Some(now), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
                 let mut out = ctx.run_ui(input, |ui| {
-                    let f = Frame { lyrics: &lyrics, key: 1, roman: vec![], trans: vec![], t: t - LINE_OFFSET, playing: true, now, rect, style: &style, accent: Color32::RED, centered: false, own: Own { size: Some(24.0), padding: Some(0.0), anchor: Some(0.5), follow, ..Own::default() }, glow_boost: 0.0, light: false, soft, copy_menu: false };
+                    let f = Frame { lyrics: &lyrics, key: 1, roman: vec![], trans: vec![], roman_only: false, t: t - LINE_OFFSET, playing: true, now, rect, style: &style, accent: Color32::RED, centered: false, own: Own { size: Some(24.0), padding: Some(0.0), anchor: Some(0.5), follow, ..Own::default() }, glow_boost: 0.0, light: false, soft, copy_menu: false };
                     view.show(ui, f);
                 });
                 out.textures_delta.clear();
@@ -3560,7 +3826,7 @@ mod tests {
             let mut seek = None;
             let mut out = ctx.run_ui(input, |ui| {
                 let n = lyrics.lines.len();
-                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), glow_boost: 0.0, light: false, soft: false, copy_menu: false };
+                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), glow_boost: 0.0, light: false, soft: false, copy_menu: false };
                 seek = view.show(ui, f).seek;
             });
             out.textures_delta.clear();
@@ -3631,7 +3897,7 @@ mod tests {
             let (mut seek, mut copied) = (None, None);
             let mut out = ctx.run_ui(input, |ui| {
                 let n = lyrics.lines.len();
-                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), glow_boost: 0.0, light: false, soft: false, copy_menu: true };
+                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), glow_boost: 0.0, light: false, soft: false, copy_menu: true };
                 let out = view.show(ui, f);
                 (seek, copied) = (out.seek, out.copied);
             });
@@ -3854,6 +4120,126 @@ mod tests {
         assert!(m.at(55.0) > 0.0 && m.at(55.0) < 1.0);
         assert_eq!(m.at(70.0), 0.0);
         assert_eq!(m.cuts().len(), 2);
+        // Right to left, it's lit from the right.
+        let rtl = lit_gradient(&word, 0, 1, word, &look, false, true);
+        assert_eq!(rtl.at(90.0), 1.0);
+        assert!(rtl.at(45.0) > 0.0 && rtl.at(45.0) < 1.0);
+        assert_eq!(rtl.at(30.0), 0.0);
+    }
+
+    /// A line's coverage as `rasterize_glow` lays it out: a few glyph-like strokes, a dot,
+    /// and the padding a blur of `sigma` gets around them.
+    fn test_line(sigma: f32) -> (Vec<f32>, usize, usize) {
+        let pad = (sigma * 3.0).ceil() as usize + 2;
+        let (cw, ch) = (180, 40);
+        let (w, h) = (cw + pad * 2, ch + pad * 2);
+        let mut buf = vec![0.0f32; w * h];
+        for (x0, y0, x1, y1, a) in [(0, 0, 6, 40, 1.0), (14, 10, 40, 16, 0.8), (50, 5, 53, 38, 1.0), (60, 20, 120, 22, 0.5), (150, 30, 151, 31, 1.0), (160, 0, 180, 40, 0.3)] {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    buf[(y + pad) * w + x + pad] = a;
+                }
+            }
+        }
+        (buf, w, h)
+    }
+
+    #[test]
+    fn a_wide_blur_on_a_smaller_copy_matches_the_full_size_one() {
+        let mut s = Blur::default();
+        // The worst cases of a sweep in 1/4 steps, and both sizes' first.
+        for sigma in [8.0, 8.25, 9.5, 12.0, 15.75, 16.0, 16.25, 24.0, 40.0] {
+            assert!(blur_shrink(sigma) > 1);
+            let (src, w, h) = test_line(sigma);
+            let mut full = src.clone();
+            gaussian_at(&mut full, w, h, sigma, &mut Vec::new(), &mut Vec::new());
+            let mut small = src.clone();
+            gaussian(&mut small, w, h, sigma, &mut s);
+            let peak = full.iter().copied().fold(0.0, f32::max);
+            let err = full.iter().zip(&small).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            // About two steps of the 8-bit image it becomes: less than a quarter pixel more
+            // blur already changes it by (2.2-3/255 here; the line's cache keeps a line's
+            // image for that), and the box sizes' own rounding moves it twice as much.
+            assert!(err < 2.5 / 255.0, "σ {sigma}: off by {err} (peak {peak})");
+            // Nothing lost or added: the line is as bright, overall, as it was.
+            let (a, b): (f32, f32) = (full.iter().sum(), small.iter().sum());
+            assert!((a - b).abs() < a * 0.01, "σ {sigma}: {a} vs {b}");
+        }
+        // A narrow one is blurred at full size, as before.
+        assert_eq!(blur_shrink(7.9), 1);
+        let (src, w, h) = test_line(7.0);
+        let (mut a, mut b) = (src.clone(), src);
+        gaussian_at(&mut a, w, h, 7.0, &mut Vec::new(), &mut Vec::new());
+        gaussian(&mut b, w, h, 7.0, &mut s);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn passes_down_the_columns_add_up_as_before() {
+        // The passes as they were, a column at a time.
+        fn convolve_by_column(src: &[f32], dst: &mut [f32], w: usize, h: usize, k: &[f32]) {
+            let r = (k.len() / 2) as isize;
+            for line in 0..w {
+                for i in 0..h {
+                    let mut acc = 0.0;
+                    for (j, kv) in k.iter().enumerate() {
+                        let s = i as isize + j as isize - r;
+                        if s >= 0 && (s as usize) < h {
+                            acc += src[s as usize * w + line] * kv;
+                        }
+                    }
+                    dst[i * w + line] = acc;
+                }
+            }
+        }
+        fn box_by_column(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+            let norm = 1.0 / (2 * r + 1) as f32;
+            for line in 0..w {
+                let mut acc = 0.0;
+                for i in 0..=r.min(h - 1) {
+                    acc += src[i * w + line];
+                }
+                for i in 0..h {
+                    dst[i * w + line] = acc * norm;
+                    if i + r + 1 < h {
+                        acc += src[(i + r + 1) * w + line];
+                    }
+                    if i >= r {
+                        acc -= src[(i - r) * w + line];
+                    }
+                }
+            }
+        }
+        let (src, w, h) = test_line(6.0);
+        // Not just ones and zeros: sums of these round differently in another order.
+        let src: Vec<f32> = src.iter().enumerate().map(|(i, v)| v * (0.3 + (i % 17) as f32 * 0.037)).collect();
+        let k = [0.05, 0.2, 0.5, 0.2, 0.05];
+        let (mut a, mut b) = (vec![0.0; w * h], vec![1.0; w * h]);
+        convolve_by_column(&src, &mut a, w, h, &k);
+        convolve(&src, &mut b, w, h, &k, false);
+        assert_eq!(a, b);
+        let mut acc = Vec::new();
+        for r in [1, 4, 30, h + 5] {
+            box_by_column(&src, &mut a, w, h, r);
+            box_pass(&src, &mut b, w, h, r, false, &mut acc);
+            assert_eq!(a, b, "radius {r}");
+        }
+    }
+
+    #[test]
+    fn blur_buffers_are_kept_from_one_blur_to_the_next() {
+        let mut s = Blur::default();
+        let (src, w, h) = test_line(10.0);
+        let mut buf = src.clone();
+        gaussian(&mut buf, w, h, 10.0, &mut s);
+        let kept = (s.tmp.as_ptr(), s.small.as_ptr(), s.acc.as_ptr());
+        assert!(!s.tmp.is_empty() && !s.small.is_empty() && !s.acc.is_empty());
+        let first = buf;
+        let mut buf = src;
+        gaussian(&mut buf, w, h, 10.0, &mut s);
+        // Same buffers, not new ones; and what they held before doesn't leak into the next.
+        assert_eq!(kept, (s.tmp.as_ptr(), s.small.as_ptr(), s.acc.as_ptr()));
+        assert_eq!(first, buf);
     }
 
     #[test]
@@ -3905,7 +4291,7 @@ mod tests {
                 input.time = Some(now);
                 input
             }, |ui| {
-                let f = Frame { lyrics: &lyrics, key: 7, roman: vec![], trans: vec![], t, playing: true, now, rect, style: &style, accent: Color32::WHITE, centered: false, own: Own::default(), glow_boost: 0.0, light: true, soft: false, copy_menu: false };
+                let f = Frame { lyrics: &lyrics, key: 7, roman: vec![], trans: vec![], roman_only: false, t, playing: true, now, rect, style: &style, accent: Color32::WHITE, centered: false, own: Own::default(), glow_boost: 0.0, light: true, soft: false, copy_menu: false };
                 moving = view.show(ui, f).animating;
             });
             // The blurred pictures upload textures; a headless test has no renderer to
@@ -3963,6 +4349,7 @@ mod tests {
                     key: 42,
                     roman: vec![Some(Roman::Text("romaji one")), Some(Roman::Text("romaji two"))],
                     trans: vec![None, None],
+                    roman_only: false,
                     t: 1.5,
                     playing: true,
                     now,
@@ -3984,12 +4371,12 @@ mod tests {
         // Frame 1 lays out the song; frame 2 settles `self.cfg` as the opaque cache entry.
         run(&mut view, false, 1.0);
         run(&mut view, false, 1.05);
-        assert!(!view.cfg.as_ref().expect("cfg built").2.shadow);
+        assert!(!view.cfg.as_ref().expect("cfg built").3.shadow);
         let lines_opaque = view.glow.lines.len();
         assert!(lines_opaque > 0);
 
         run(&mut view, true, 1.1);
-        assert!(view.cfg.as_ref().expect("cfg updated").2.shadow);
+        assert!(view.cfg.as_ref().expect("cfg updated").3.shadow);
         assert!(view.glow.lines.len() > lines_opaque, "blurred line cache must separate shadow=false from shadow=true");
 
         drop(view);

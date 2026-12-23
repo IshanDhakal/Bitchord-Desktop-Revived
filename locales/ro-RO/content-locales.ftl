@@ -1,4 +1,8 @@
 ### Names in the Song info language and country pickers.
+# Display names derived from Unicode CLDR through Intl.DisplayNames.
+
+## Languages
+
 content-language-ar = Arabă
 content-language-de = Germană
 content-language-en = Engleză (SUA)

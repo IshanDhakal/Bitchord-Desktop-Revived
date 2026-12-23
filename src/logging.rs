@@ -25,11 +25,11 @@ enum Kind {
 
 /// Log to `dir/bitchord.log`, with the last run kept beside it as `.prev.log`.
 pub fn init(dir: &Path) {
-    // Dev hook: YTM_LOG=<path> logs there (test runs beside a running copy).
-    if let Some(path) = std::env::var_os("YTM_LOG") {
-        setup(dir, Kind::Dev(path.into()));
-    } else {
-        setup(dir, Kind::Main);
+    // Dev hook: YTM_LOG=<path> logs there (test runs beside a running copy); an empty
+    // value is no override, so the main log takes it back.
+    match std::env::var_os("YTM_LOG").filter(|p| !p.is_empty()) {
+        Some(path) => setup(dir, Kind::Dev(path.into())),
+        None => setup(dir, Kind::Main),
     }
 }
 
@@ -61,10 +61,16 @@ fn setup(dir: &Path, kind: Kind) {
                 Err(e) => (None, format!("nowhere (couldn't open {}: {e})", path.display())),
             }
         }
-        Kind::Dev(path) => match std::fs::File::create(path) {
-            Ok(f) => (Some(f), path.display().to_string()),
-            Err(e) => (None, format!("nowhere (couldn't create {}: {e})", path.display())),
-        },
+        Kind::Dev(path) => {
+            // The override may name a directory that doesn't exist yet.
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::File::create(path) {
+                Ok(f) => (Some(f), path.display().to_string()),
+                Err(e) => (None, format!("nowhere (couldn't create {}: {e})", path.display())),
+            }
+        }
     };
 
     let mut builder = env_logger::Builder::from_env(

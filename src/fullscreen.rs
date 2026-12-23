@@ -95,16 +95,6 @@ pub fn window_shaped() -> bool {
     true
 }
 
-/// Move the window's corner to `x`, `y` (pixels) now, not after the frame the way
-/// eframe does: with its shape set in the same frame, what's drawn moves with it.
-#[cfg_attr(not(windows), allow(unused_variables))]
-pub fn move_window(x: i32, y: i32) -> bool {
-    #[cfg(windows)]
-    return imp::move_window(x, y);
-    #[cfg(not(windows))]
-    false
-}
-
 #[cfg(windows)]
 mod imp {
     use std::sync::{Mutex, OnceLock};
@@ -218,12 +208,6 @@ mod imp {
             }
             false
         }
-    }
-
-    pub fn move_window(x: i32, y: i32) -> bool {
-        let Some(&h) = WINDOW.get() else { return false };
-        // SAFETY: the app's own window.
-        unsafe { SetWindowPos(HWND(h as *mut _), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.is_ok()
     }
 
     pub fn work_area() -> Option<egui::Rect> {

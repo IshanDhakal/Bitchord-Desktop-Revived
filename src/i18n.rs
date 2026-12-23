@@ -488,6 +488,15 @@ mod tests {
             let args = FluentArgs::from_iter([("count", arg(count)), ("shown", arg(count.to_string()))]);
             assert_eq!(lookup("pl-PL", "status-plays", Some(&args)), expected);
         }
+        // Romanian's own plurals, through the RO_PLURAL function the ro-RO bundle carries:
+        // the last two digits decide, so 101 and 119 are "few" where 100 and 120 aren't.
+        for (days, expected) in [
+            (0, "0 zile"), (1, "1 zi"), (2, "2 zile"), (20, "20 de zile"),
+            (100, "100 de zile"), (101, "101 zile"), (119, "119 zile"), (120, "120 de zile"),
+        ] {
+            let args = FluentArgs::from_iter([("days", arg(days))]);
+            assert_eq!(lookup("ro-RO", "ui-duration-days", Some(&args)), expected);
+        }
     }
 
     /// The plural follows the count, not its short form, which Fluent can't read as a number.

@@ -32,10 +32,11 @@ pub enum Cmd {
     MiniPlayer,
     Back,
     Forward,
+    SwitchDevice,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 18] = [
+    pub const ALL: [Cmd; 19] = [
         Self::OpenSettings,
         Self::TogglePlay,
         Self::Next,
@@ -54,6 +55,7 @@ impl Cmd {
         Self::MiniPlayer,
         Self::Back,
         Self::Forward,
+        Self::SwitchDevice,
     ];
 
     pub fn label(self) -> &'static str {
@@ -76,6 +78,7 @@ impl Cmd {
             Self::MiniPlayer => "Mini player",
             Self::Back => "Back",
             Self::Forward => "Forward",
+            Self::SwitchDevice => tr!("settings-shortcut-device"),
         }
     }
 
@@ -100,6 +103,7 @@ impl Cmd {
             Self::MiniPlayer => "keybind_mini",
             Self::Back => "keybind_back",
             Self::Forward => "keybind_forward",
+            Self::SwitchDevice => "keybind_switch_device",
         }
     }
 
@@ -128,6 +132,8 @@ impl Cmd {
             Self::MiniPlayer => "ctrl+M",
             Self::Back => if cfg!(target_os = "macos") { "cmd+ArrowLeft" } else { "alt+ArrowLeft" },
             Self::Forward => if cfg!(target_os = "macos") { "cmd+ArrowRight" } else { "alt+ArrowRight" },
+            // Unset until it's picked: a combination taken from every app isn't asked for.
+            Self::SwitchDevice => "",
         }
     }
 }
@@ -628,6 +634,22 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
                     let plus = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
                     x = plus.left() - 6.0;
                 }
+            }
+            // Next and Previous carry an extra trigger beside the rebindable one
+            // (Shift+N / Shift+P, upstream #834); the fork's bindings hold one
+            // combination per command, so it's listed, dim, next to it.
+            let extra: &[&str] = match cmd {
+                Cmd::Next => &["N"],
+                Cmd::Prev => &["P"],
+                _ => &[],
+            };
+            if !extra.is_empty() {
+                let slash = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "/", theme::regular(13.0), theme::text_dim());
+                x = slash.left() - 6.0;
+                x = pages::keycap(ui, pos2(x, mid), extra[0]) - 6.0;
+                let plus = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
+                x = plus.left() - 6.0;
+                x = pages::keycap(ui, pos2(x, mid), tr!("settings-shift")) - 6.0;
             }
         }
         if let Some(cmd) = reset {
