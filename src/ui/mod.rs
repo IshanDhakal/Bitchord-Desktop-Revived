@@ -262,6 +262,19 @@ pub enum Action {
     BlockArtist(String),
 }
 
+/// Giving memory back while the window stays hidden (`trim_hidden`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Trim {
+    /// Not yet.
+    No,
+    /// Pictures forgotten; one frame is painted so their textures go now.
+    Paint,
+    /// Painted: what's no longer used can be paged out.
+    Page,
+    /// Done, until the window is shown again.
+    Done,
+}
+
 /// Edit playlist's picture, changed.
 enum NewCover {
     /// A picture picked, with its image URI and the JPEG to send.
@@ -1240,6 +1253,10 @@ pub struct App {
     exiting: bool,
     /// Minimized, or hidden in the tray: the window's geometry isn't worth saving.
     window_hidden: bool,
+    /// When the window was last hidden (`trim_hidden`).
+    hidden_since: Option<std::time::Instant>,
+    /// How far giving memory back has got while hidden.
+    trim: Trim,
     /// Settings › Window: a notification for each new song while the window is in the background.
     song_notifications: bool,
     /// Settings › Window: the song in the OS's media controls, which take play and pause from there.
@@ -1624,6 +1641,8 @@ impl App {
             started_at: std::time::Instant::now(),
             exiting: false,
             window_hidden: false,
+            hidden_since: None,
+            trim: Trim::No,
             song_notifications: get("song_notifications").is_some_and(|v| v == "1"),
             media_controls: get("media_controls").is_none_or(|v| v == "1"),
             notifier: None,
@@ -3009,6 +3028,7 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         self.sync_macos_menu(ctx);
         self.window_hidden = self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true));
+        self.trim_hidden(ctx);
         if let Some((slot, result)) = self.discord_artwork.take_import() {
             match result {
                 Ok(file) => self.discord_prefs.images[slot].file = Some(file),
@@ -3106,6 +3126,12 @@ impl eframe::App for App {
         // too, so it goes on before the hidden window's early return.
         recognize::popout(self, &ctx);
         if self.window_hidden {
+            if self.trim == Trim::Paint {
+                // This frame was painted while hidden for it: the forgotten textures went
+                // now, not with the first frame after the window is back.
+                self.trim = Trim::Page;
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
             // Hidden to the tray or minimized: nothing decodes for.
             if self.video.take().is_some() {
                 self.video_frame = None;
