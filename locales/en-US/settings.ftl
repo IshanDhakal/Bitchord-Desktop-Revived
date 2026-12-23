@@ -95,6 +95,7 @@ settings-widescreen-home-videos = Widescreen thumbnails on Home
 settings-widescreen-home-videos-desc = Show music videos on Home in 16:9 widescreen instead of cropping them into squares.
 settings-skip-non-music-parts = Skip non-music parts
 settings-romanization = Romanization
+settings-roman-only = Romanized lyrics only
 settings-translation = Translation
 settings-translate-into = Translate into
 settings-text-size = Text size

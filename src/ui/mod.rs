@@ -1186,6 +1186,7 @@ pub struct App {
     /// When the playing song's lyrics are asked for (`ask_lyrics`).
     lyrics_ask: lyrics_ask::LyricsAsk,
     show_roman: bool,
+    roman_only: bool,
     show_trans: bool,
     /// Synced lyrics animate at the screen's refresh rate rather than 60 fps.
     lyrics_full_rate: bool,
@@ -1890,6 +1891,7 @@ impl App {
             lyrics_extras_gen: 0,
             lyrics_ask: Default::default(),
             show_roman: get("show_roman").is_none_or(|v| v == "1"),
+            roman_only: get("roman_only").is_some_and(|v| v == "1"),
             show_trans: get("show_trans").is_none_or(|v| v == "1"),
             lyrics_full_rate: get("lyrics_full_rate").is_some_and(|v| v == "1"),
             lyric_prefs: lyric_prefs::Prefs::load(&get),
@@ -3861,6 +3863,7 @@ impl App {
         storage.set_string("keep_pitch", b(self.keep_pitch));
         storage.set_string("reverb_room", self.reverb_room.key().to_owned());
         storage.set_string("show_roman", b(self.show_roman));
+        storage.set_string("roman_only", b(self.roman_only));
         storage.set_string("show_trans", b(self.show_trans));
         storage.set_string("lyrics_full_rate", b(self.lyrics_full_rate));
         // Background test runs mustn't change the listener's sources or per-song picks.

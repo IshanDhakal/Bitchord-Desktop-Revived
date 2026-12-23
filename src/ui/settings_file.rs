@@ -37,7 +37,7 @@ pub const KEYS: &[&str] = &[
     "reactive_bg", "disable_blur", "sidebar_collapsed", "reduce_motion",
     "rubber_band", "cover_fx", "np_art", "np_bg", "np_vol_dial", "np_visualizer", "visual_preset",
     // Lyrics
-    "show_roman", "show_trans", "lyrics_full_rate", "lyric_providers", "lyric_lang", "lyric_offset",
+    "show_roman", "roman_only", "show_trans", "lyrics_full_rate", "lyric_providers", "lyric_lang", "lyric_offset",
     "lyric_trim_word", "lyric_trim_line", "lyric_scale", "lyric_glow", "lyric_glow_strength",
     "lyric_fx", "lyric_light", "lyric_look", "lyric_font",
     // Window, mini player, tray

@@ -4456,6 +4456,12 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
         setting_row(ui, tr!("settings-romanization"), Some("Japanese, Korean, Chinese, Cyrillic and other scripts in Latin letters. Timed with the lyrics when the source has it."), |ui| {
             toggle(ui, &mut app.show_roman, tr!("settings-romanization"));
         });
+        if app.show_roman {
+            divider(ui);
+            setting_row(ui, tr!("settings-roman-only"), Some("Show the romanization in place of each line. Keep the original where no romanization is available."), |ui| {
+                toggle(ui, &mut app.roman_only, tr!("settings-roman-only"));
+            });
+        }
         divider(ui);
         setting_row(ui, tr!("settings-translation"), Some("Translated by Unison, or Google when it can't. Lyrics that ship their own translation use it."), |ui| {
             toggle(ui, &mut app.show_trans, tr!("settings-translation"));
