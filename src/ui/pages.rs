@@ -313,12 +313,16 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
 /// song starts its radio. Returns whether the arrows reached the end, where there can be
 /// `more` to bring in.
 #[allow(clippy::too_many_arguments)]
-fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize, more: bool, hide: Option<&mut bool>) -> bool {
+fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize, play_all: bool, more: bool, hide: Option<&mut bool>) -> bool {
+    let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
     let g = arrive::group(ui, id);
-    let (l, r, _, _) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, title, strap, None, Some(widgets::shelf_arrows(ui, id, more)), false, None, hide));
+    let action = (play_all && !tracks.is_empty()).then_some(tr!("ui-play-all"));
+    let (l, r, _, play) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, title, strap, None, Some(widgets::shelf_arrows(ui, id, more)), false, action, hide));
+    if play {
+        acts.push(Action::PlayAll(tracks.iter().copied().cloned().collect()));
+    }
     let nudge = r as i32 - l as i32;
     let col_w = feed_tile(ui, false);
-    let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
     let mut picked = None;
     let (_, reached_end) = h_scroll(ui, id, nudge, tracks.len().div_ceil(rows.max(1)), col_w, 20.0, |ui| {
         ui.spacing_mut().item_spacing.x = 20.0;
@@ -670,9 +674,9 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                     });
                 }
             }
-            ShelfKind::Songs { tracks, rows: n } => {
+            ShelfKind::Songs { tracks, rows: n, episodes } => {
                 let more = s.title == "Quick picks" && !h.picks_loading && !h.picks_expanded;
-                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, more, Some(&mut hide)) && more {
+                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, !*episodes, more, Some(&mut hide)) && more {
                     more_picks = tracks.last().map(|t| t.id.clone());
                 }
             }
@@ -848,7 +852,7 @@ fn new(app: &mut App, ui: &mut Ui, now: f64) {
     // Show all where YouTube Music lists more than the row's pick of them.
     card_row_all(ui, "ex-new", new, &e.new_albums, e.new_all.len() > e.new_albums.len(), &mut app.actions, || Action::Go(Page::NewReleases));
     if !e.top.is_empty() {
-        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", tr!("nav-top-songs"), None, &e.top, 4, false, None);
+        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", tr!("nav-top-songs"), None, &e.top, 4, true, false, None);
     }
     card_row(ui, "ex-charts", tr!("nav-charts"), &e.charts, &mut app.actions);
     for g in &e.moods {
@@ -932,8 +936,8 @@ fn mood(app: &mut App, ui: &mut Ui, params: &str, now: f64) {
                     card_row(ui, &id, &s.title, &cards, &mut app.actions);
                 }
             }
-            ShelfKind::Songs { tracks, rows: n } => {
-                song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, false, None);
+            ShelfKind::Songs { tracks, rows: n, episodes } => {
+                song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, !*episodes, false, None);
             }
         }
     }
@@ -6040,3 +6044,79 @@ mod album_artist_tests {
     }
 }
 
+
+#[cfg(test)]
+mod song_grid_tests {
+    use std::collections::HashSet;
+
+    use egui::{Color32, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+    use super::{Rows, song_grid};
+    use crate::model::Track;
+    use crate::ui::{Action, widgets::PlayingSong};
+
+    fn rows(hide_explicit: bool) -> Rows {
+        Rows {
+            current: PlayingSong::default(),
+            playing: false,
+            accent: Color32::WHITE,
+            now: 0.0,
+            hide_explicit,
+            replays: false,
+        }
+    }
+
+    fn track(id: &str, explicit: bool) -> Track {
+        Track { id: id.into(), title: id.into(), explicit, ..Track::default() }
+    }
+
+    fn play_all_center(ctx: &egui::Context, rows_ctx: &Rows, tracks: &[Track], play_all: bool) -> Option<Pos2> {
+        let liked = HashSet::new();
+        let mut acts = Vec::new();
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            song_grid(ui, rows_ctx, &liked, &mut acts, "test-shelf", "Song mixes", None, tracks, 4, play_all, false, None);
+        });
+        out.textures_delta.clear();
+        let label = tr!("ui-play-all");
+        out.platform_output.accesskit_update.as_ref().and_then(|u| {
+            u.nodes.iter().find_map(|(_, node)| {
+                (node.label() == Some(label)).then_some(node.bounds()?).map(|b| pos2((b.x0 as f32 + b.x1 as f32) * 0.5, (b.y0 as f32 + b.y1 as f32) * 0.5))
+            })
+        })
+    }
+
+    #[test]
+    fn play_all_queues_only_visible_songs_and_skips_podcasts() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let liked = HashSet::new();
+        let tracks = [track("a", false), track("b", true), track("c", false)];
+        let rows_ctx = rows(true);
+
+        // First render finds the Play all pill; clicking it queues only the non-explicit songs.
+        let center = play_all_center(&ctx, &rows_ctx, &tracks, true).expect("Play all button missing");
+        let mut acts = Vec::new();
+        for events in [
+            vec![Event::PointerMoved(center), Event::PointerButton { pos: center, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            vec![Event::PointerButton { pos: center, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        ] {
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                song_grid(ui, rows_ctx, &liked, &mut acts, "test-shelf", "Song mixes", None, &tracks, 4, true, false, None);
+            }).textures_delta.clear();
+        }
+        assert_eq!(acts.len(), 1);
+        match &acts[0] {
+            Action::PlayAll(queued) => {
+                let ids: Vec<&str> = queued.iter().map(|t| t.id.as_str()).collect();
+                assert_eq!(ids, ["a", "c"]);
+            }
+            _ => panic!("expected PlayAll"),
+        }
+
+        // Podcast episode shelves and shelves with every track hidden don't show Play all.
+        assert!(play_all_center(&ctx, &rows_ctx, &tracks, false).is_none());
+        assert!(play_all_center(&ctx, &rows_ctx, &[track("b", true)], true).is_none());
+    }
+}

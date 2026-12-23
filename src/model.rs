@@ -199,7 +199,13 @@ pub enum ShelfKind {
     /// Square/round cards in one horizontal row.
     Cards(Vec<Card>),
     /// Song rows laid out in columns of `rows` (Quick picks).
-    Songs { tracks: Vec<Track>, rows: usize },
+    Songs {
+        tracks: Vec<Track>,
+        rows: usize,
+        /// Podcast episodes (Home › Podcasts), which don't queue together as Play all.
+        #[serde(default)]
+        episodes: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -222,4 +228,16 @@ pub struct Chip {
     /// Browse params selecting this mood; `None` clears the filter.
     pub params: Option<String>,
     pub selected: bool,
+}
+
+#[cfg(test)]
+mod song_shelf_tests {
+    use super::{Shelf, ShelfKind};
+
+    #[test]
+    fn older_cached_song_shelves_default_to_songs() {
+        let json = r#"{"title":"Song mixes","strapline":null,"strap_thumb":null,"kind":{"Songs":{"tracks":[],"rows":4}}}"#;
+        let parsed: Shelf = serde_json::from_str(json).unwrap();
+        assert!(matches!(parsed.kind, ShelfKind::Songs { episodes: false, rows: 4, .. }));
+    }
 }

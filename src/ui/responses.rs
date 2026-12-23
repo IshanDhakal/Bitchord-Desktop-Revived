@@ -1778,12 +1778,14 @@ mod drop_banned_shelves_tests {
 
     #[test]
     fn banned_songs_leave_the_feed_and_emptied_shelves_leave_the_page() {
-        let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, kind };
+        // `speed_dial` came to `Shelf` after this test was written (ytm-rs b7d406c3's
+        // port): a plain shelf here has always meant it off.
+        let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, speed_dial: false, kind };
         let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![], album: None };
         let shelves = vec![
-            shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2 }),
+            shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2, episodes: false }),
             shelf("For you", ShelfKind::Cards(vec![card("stay"), card("gone")])),
-            shelf("Only the one", ShelfKind::Songs { tracks: vec![song("gone")], rows: 1 }),
+            shelf("Only the one", ShelfKind::Songs { tracks: vec![song("gone")], rows: 1, episodes: false }),
             shelf(tr!("nav-albums"), ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![], album: None }])),
         ];
         let out = drop_banned_shelves(shelves, &["gone".to_owned()]);

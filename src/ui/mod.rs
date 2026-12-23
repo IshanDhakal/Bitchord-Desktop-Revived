@@ -178,6 +178,8 @@ pub enum Action {
     PlayRows(Vec<queue::Entry>, usize, Option<Vec<Track>>),
     /// Start the found songs as the whole queue, even if the first is already playing.
     PlayFound(Vec<Track>),
+    /// A song shelf's Play all button: its visible songs in order, replacing the queue.
+    PlayAll(Vec<Track>),
     PlayCollection(Target, bool),
     /// An album's or playlist's songs after the current one (`true`), or at the end of the queue.
     QueueCollection(Target, bool),

@@ -62,6 +62,13 @@ impl App {
                 self.queue_list = None;
                 self.play_list(tracks, 0);
             }
+            Action::PlayAll(tracks) => {
+                self.queue_source = None;
+                self.queue_list = None;
+                // A radio still on its way was for the queue this replaces, even if its song is in it.
+                self.radio_pending = None;
+                self.play_list(tracks, 0);
+            }
             // In a locked party the only permitted list play is the room's current song:
             // that's a pause/resume toggle, not a queue replacement.
             Action::PlayRows(entries, i, _) if self.jam.locked() && entries.get(i).is_some_and(|e| self.playing_song().is(&e.track.id)) => self.toggle(),
