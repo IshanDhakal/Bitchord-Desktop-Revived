@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 pub struct Variant {
     pub id: &'static str,
-    /// An ICO whose entries are PNGs, from 16 to 256 px.
+    /// An ICO with entries from 16 to 256 px. Those up to 48 px are plain bitmaps with a mask
+    /// and the larger ones PNGs: on some PCs the taskbar showed the small sizes with black
+    /// patches, and a plain bitmap is the form every reader of icons handles.
     ico: &'static [u8],
 }
 
@@ -41,20 +43,47 @@ pub fn get(id: &str) -> &'static Variant {
 }
 
 impl Variant {
-    /// The PNG of the smallest entry at least `size` px wide (else the largest).
-    pub fn png(&self, size: u32) -> &'static [u8] {
+    /// The smallest entry at least `size` px wide (else the largest), as it is in the ICO:
+    /// a bitmap up to 48 px, a PNG above.
+    pub fn entry(&self, size: u32) -> &'static [u8] {
+        self.pick(size).1
+    }
+
+    fn pick(&self, size: u32) -> (u32, &'static [u8]) {
         let entries = ico_entries(self.ico);
         entries
             .iter()
             .filter(|(w, _)| *w >= size)
             .min_by_key(|(w, _)| *w)
             .or_else(|| entries.iter().max_by_key(|(w, _)| *w))
-            .map_or(&[][..], |(_, png)| *png)
+            .map_or((0, &[][..]), |e| *e)
+    }
+
+    /// The 256 px entry, which is a PNG.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn png(&self) -> &'static [u8] {
+        self.entry(256)
+    }
+
+    /// The pixels of [`Variant::entry`], at the entry's own size.
+    pub fn pixels(&self, size: u32) -> Option<image::RgbaImage> {
+        let entry = self.entry(size);
+        if entry.starts_with(PNG_MAGIC) {
+            return Some(image::load_from_memory(entry).ok()?.into_rgba8());
+        }
+        // A bitmap: a 40-byte header, then rows of BGRA from the bottom up (the mask after
+        // them only repeats where alpha is 0).
+        let w = u32::from_le_bytes(entry.get(4..8)?.try_into().ok()?);
+        let rows = entry.get(40..40 + (w * w * 4) as usize)?;
+        Some(image::RgbaImage::from_fn(w, w, |x, y| {
+            let i = (((w - 1 - y) * w + x) * 4) as usize;
+            image::Rgba([rows[i + 2], rows[i + 1], rows[i], rows[i + 3]])
+        }))
     }
 
     /// Pixels at `size` px, for the window and tray icons.
     pub fn rgba(&self, size: u32) -> Option<image::RgbaImage> {
-        let img = image::load_from_memory(self.png(size)).ok()?.into_rgba8();
+        let img = self.pixels(size)?;
         Some(if img.width() == size { img } else { image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3) })
     }
 
@@ -64,7 +93,10 @@ impl Variant {
     }
 }
 
-/// (width, PNG bytes) of each entry. A width byte of 0 means 256.
+/// How a PNG entry starts.
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// (width, bytes) of each entry. A width byte of 0 means 256.
 fn ico_entries(ico: &'static [u8]) -> Vec<(u32, &'static [u8])> {
     let u16_at = |i: usize| ico.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
     let u32_at = |i: usize| ico.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
@@ -128,7 +160,7 @@ mod window {
             let dpi = GetDpiForWindow(hwnd);
             for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
                 let px = GetSystemMetricsForDpi(metric, dpi).max(16);
-                match CreateIconFromResourceEx(v.png(px as u32), true, 0x0003_0000, px, px, LR_DEFAULTCOLOR) {
+                match CreateIconFromResourceEx(v.entry(px as u32), true, 0x0003_0000, px, px, LR_DEFAULTCOLOR) {
                     Ok(icon) => {
                         SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
                         made.push(icon.0 as usize);
@@ -408,7 +440,7 @@ mod desktop {
         let dir = data_dir.join("icons");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.png", v.id));
-        let png = v.png(256);
+        let png = v.png();
         if std::fs::read(&path).ok().as_deref() != Some(png) {
             std::fs::write(&path, png)?;
         }
@@ -622,10 +654,57 @@ mod tests {
     #[test]
     fn picks_the_smallest_entry_that_fits() {
         let v = get("gear");
-        let w = |png: &[u8]| image::load_from_memory(png).unwrap().width();
-        assert_eq!(w(v.png(16)), 16);
-        assert_eq!(w(v.png(50)), 64);
-        assert_eq!(w(v.png(300)), 256);
+        let w = |size| v.pixels(size).unwrap().width();
+        assert_eq!(w(16), 16);
+        assert_eq!(w(50), 64);
+        assert_eq!(w(300), 256);
         assert_eq!(get("nonsense").id, CLASSIC);
+    }
+
+    #[test]
+    fn small_entries_are_bitmaps_with_a_mask_and_large_ones_pngs() {
+        for v in ALL {
+            for (w, entry) in ico_entries(v.ico) {
+                if w > 48 {
+                    assert!(entry.starts_with(PNG_MAGIC), "{} {w}", v.id);
+                    continue;
+                }
+                let at = |i: usize| u32::from_le_bytes(entry[i..i + 4].try_into().unwrap());
+                // A 40-byte header, both bitmaps' heights in one, 1 plane of 32 bits, not compressed.
+                assert_eq!((at(0), at(4), at(8), at(12), at(16)), (40, w, 2 * w, 1 | (32 << 16), 0), "{} {w}", v.id);
+                let (colors, stride) = ((w * w * 4) as usize, w.div_ceil(32) as usize * 4);
+                let mask = &entry[40 + colors..];
+                assert_eq!(mask.len(), stride * w as usize, "{} {w}", v.id);
+                let img = v.pixels(w).unwrap();
+                assert_eq!(img.dimensions(), (w, w), "{}", v.id);
+                // Rows from the bottom up, each padded to 32 bits; a set bit is a transparent pixel.
+                for (y, row) in mask.chunks_exact(stride).rev().enumerate() {
+                    for x in 0..stride * 8 {
+                        let clear = (x as u32) < w && img.get_pixel(x as u32, y as u32)[3] == 0;
+                        assert_eq!(row[x / 8] & (0x80 >> (x % 8)) != 0, clear, "{} {w} ({x}, {y})", v.id);
+                    }
+                }
+            }
+            for size in [16, 20, 24, 32, 48, 64, 256] {
+                let img = v.rgba(size).unwrap_or_else(|| panic!("{} doesn't decode at {size}", v.id));
+                assert_eq!(img.dimensions(), (size, size), "{}", v.id);
+            }
+            assert!(v.png().starts_with(PNG_MAGIC), "{}", v.id);
+        }
+    }
+
+    /// The red icons carry no pure-red pixel anymore, in any entry or in what the tray is
+    /// given: where a small icon came out with black patches, they followed such pixels.
+    /// (The fork's icons keep their black marks; only the pure red was #FF0000.)
+    #[test]
+    fn the_red_icons_have_no_pure_red() {
+        for v in ["official", "smilering"].map(get) {
+            for (w, _) in ico_entries(v.ico) {
+                let img = v.pixels(w).unwrap();
+                assert_eq!(img.width(), w, "{}", v.id);
+                assert!(img.pixels().all(|p| p[0] != 255 || p[1] >= 1 || p[2] >= 1), "{} {w}", v.id);
+            }
+            assert!(v.rgba(32).unwrap().pixels().all(|p| p[0] != 255 || p[1] >= 1 || p[2] >= 1), "{} tray", v.id);
+        }
     }
 }
