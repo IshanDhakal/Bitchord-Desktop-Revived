@@ -2852,7 +2852,8 @@ struct Glow {
     /// drawn at, where it goes.
     lines: HashMap<(u64, usize), (Slot, LineStep, Rect, f64)>,
     spare: Vec<Slot>,
-    scratch: Vec<f32>,
+    /// The buffers a blur works in, kept from one to the next.
+    scratch: Scratch,
 }
 
 impl Glow {
@@ -3104,7 +3105,7 @@ fn glyph_blank(a: &Coverage, uv: Rect) -> bool {
 /// The lit glyph pixels (coverage × gradient) blurred: CSS `drop-shadow(0 0 r color)`
 /// is a Gaussian with σ = r / 2 of the element's alpha, drawn under it. `ppp`: bitmap
 /// pixels per unit of the quads' coordinates.
-fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, scratch: &mut Vec<f32>) -> Option<(ColorImage, Rect)> {
+fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, work: &mut Scratch) -> Option<(ColorImage, Rect)> {
     let sigma = (j.radius * 0.5 * ppp).max(0.3);
     let pad = (sigma * 3.0).ceil() + 2.0;
     let bounds = j.quads.iter().map(|q| q.0).chain(j.pills.iter().map(|p| p.0)).fold(Rect::NOTHING, |a, r| a.union(r));
@@ -3117,6 +3118,7 @@ fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, scratch: &mut Vec<f32
     if w == 0 || h == 0 || w * h > 4_000_000 {
         return None;
     }
+    let Scratch { img: scratch, blur } = work;
     scratch.clear();
     scratch.resize(w * h, 0.0);
     for &(r, radius, alpha) in &j.pills {
@@ -3166,7 +3168,7 @@ fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, scratch: &mut Vec<f32
             }
         }
     }
-    gaussian(scratch, w, h, sigma);
+    gaussian(scratch, w, h, sigma, blur);
     let pixels = scratch
         .iter()
         .map(|v| {
@@ -3178,18 +3180,95 @@ fn rasterize_glow(atlas: &Coverage, j: &GlowJob, ppp: f32, scratch: &mut Vec<f32
     Some((img, Rect::from_min_size(origin, vec2(w as f32, h as f32) / ppp)))
 }
 
-/// Gaussian blur: a true kernel for small σ (Skia's cut-off is 2), else three box passes
-/// per axis (what browsers use for large blurs). Boxes for a σ under 1 come out as one
-/// 3-tap box, which looks blocky instead of soft.
-fn gaussian(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
+/// The buffers [`rasterize_glow`] and [`gaussian`] work in: kept in [`Glow`], so a line
+/// blurred again reuses them instead of asking for a new screenful of floats each time.
+#[derive(Default)]
+struct Scratch {
+    /// The coverage being blurred.
+    img: Vec<f32>,
+    blur: Blur,
+}
+
+/// [`gaussian`]'s own buffers: the other half of each pass, the smaller copy a wide blur is
+/// worked out on, and a row of running sums.
+#[derive(Default)]
+struct Blur {
+    tmp: Vec<f32>,
+    small: Vec<f32>,
+    acc: Vec<f32>,
+}
+
+/// How much smaller a blur of `sigma` pixels is worked out: a wide one has no detail a
+/// half- or quarter-size copy loses, and that's a quarter or a sixteenth of the pixels.
+/// From where the result stays within about 2/255 of the full-size one: narrower, the
+/// box sizes at half size round too differently (up to 6/255 at σ 5.5).
+fn blur_shrink(sigma: f32) -> usize {
+    if sigma >= 16.0 {
+        4
+    } else if sigma >= 8.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Gaussian blur, zero past the edges. A wide one (σ of 8 pixels and up) is worked out on a
+/// copy 2 or 4 times smaller ([`blur_shrink`]), each of its pixels the average of the ones
+/// it covers, then read back with bilinear filtering; the σ there is taken in by what the
+/// averaging and filtering add (about f/2), so the whole comes out as wide as asked.
+fn gaussian(buf: &mut [f32], w: usize, h: usize, sigma: f32, s: &mut Blur) {
+    let f = blur_shrink(sigma);
+    if f == 1 || w < 2 * f || h < 2 * f {
+        return gaussian_at(buf, w, h, sigma, &mut s.tmp, &mut s.acc);
+    }
+    let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
+    let mut small = std::mem::take(&mut s.small);
+    small.clear();
+    small.resize(sw * sh, 0.0);
+    for (y, row) in buf.chunks_exact(w).enumerate() {
+        let out = &mut small[(y / f) * sw..(y / f + 1) * sw];
+        for (x, v) in row.iter().enumerate() {
+            out[x / f] += v;
+        }
+    }
+    let norm = 1.0 / (f * f) as f32;
+    small.iter_mut().for_each(|v| *v *= norm);
+    let fs = f as f32;
+    gaussian_at(&mut small, sw, sh, (sigma * sigma - fs * fs / 4.0).max(0.0).sqrt() / fs, &mut s.tmp, &mut s.acc);
+    // Back up: each pixel between the four small ones nearest its centre, the edge ones held.
+    let at = |i: usize, n: usize| {
+        let v = ((i as f32 + 0.5) / fs - 0.5).clamp(0.0, (n - 1) as f32);
+        let a = v.floor() as usize;
+        (a, (a + 1).min(n - 1), v - a as f32)
+    };
+    for (y, row) in buf.chunks_exact_mut(w).enumerate() {
+        let (y0, y1, ky) = at(y, sh);
+        let (r0, r1) = (&small[y0 * sw..(y0 + 1) * sw], &small[y1 * sw..(y1 + 1) * sw]);
+        for (x, v) in row.iter_mut().enumerate() {
+            let (x0, x1, kx) = at(x, sw);
+            let top = r0[x0] + (r0[x1] - r0[x0]) * kx;
+            let bottom = r1[x0] + (r1[x1] - r1[x0]) * kx;
+            *v = top + (bottom - top) * ky;
+        }
+    }
+    s.small = small;
+}
+
+/// Gaussian blur at full size: a true kernel for small σ (Skia's cut-off is 2), else three
+/// box passes per axis (what browsers use for large blurs). Boxes for a σ under 1 come out
+/// as one 3-tap box, which looks blocky instead of soft.
+fn gaussian_at(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f32>, acc: &mut Vec<f32>) {
+    if tmp.len() < buf.len() {
+        tmp.resize(buf.len(), 0.0);
+    }
+    let tmp = &mut tmp[..buf.len()];
     if sigma < 2.0 {
         let r = (sigma * 3.0).ceil() as usize;
         let mut k: Vec<f32> = (0..=2 * r).map(|i| (-(i as f32 - r as f32).powi(2) / (2.0 * sigma * sigma)).exp()).collect();
         let sum: f32 = k.iter().sum();
         k.iter_mut().for_each(|v| *v /= sum);
-        let mut tmp = vec![0.0f32; buf.len()];
-        convolve(buf, &mut tmp, w, h, &k, true);
-        convolve(&tmp, buf, w, h, &k, false);
+        convolve(buf, tmp, w, h, &k, true);
+        convolve(tmp, buf, w, h, &k, false);
         return;
     }
     // Box sizes for n = 3 (W3C filter effects / "boxes for gauss").
@@ -3202,33 +3281,47 @@ fn gaussian(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
     let wu = wl + 2;
     let m_ideal = (12.0 * sigma * sigma - n * (wl * wl) as f32 - 4.0 * n * wl as f32 - 3.0 * n) / (-4.0 * wl as f32 - 4.0);
     let m = m_ideal.round() as i32;
-    let mut tmp = vec![0.0f32; buf.len()];
     for i in 0..3 {
         let size = if i < m { wl } else { wu };
         let r = ((size - 1) / 2).max(0) as usize;
         if r == 0 {
             continue;
         }
-        box_pass(buf, &mut tmp, w, h, r, true);
-        box_pass(&tmp, buf, w, h, r, false);
+        box_pass(buf, tmp, w, h, r, true, acc);
+        box_pass(tmp, buf, w, h, r, false, acc);
     }
 }
 
-/// One axis of a separable kernel (odd length, centred), zero past the edges.
+/// One axis of a separable kernel (odd length, centred), zero past the edges. Down the
+/// columns it goes a row at a time, each output row summed from whole input rows, so the
+/// memory is read in order; every pixel adds the same terms in the same order either way.
 fn convolve(src: &[f32], dst: &mut [f32], w: usize, h: usize, k: &[f32], horizontal: bool) {
     let r = (k.len() / 2) as isize;
-    let (n, lines) = if horizontal { (w, h) } else { (h, w) };
-    let at = |line: usize, i: usize| if horizontal { line * w + i } else { i * w + line };
-    for line in 0..lines {
-        for i in 0..n {
-            let mut acc = 0.0;
-            for (j, kv) in k.iter().enumerate() {
-                let s = i as isize + j as isize - r;
-                if s >= 0 && (s as usize) < n {
-                    acc += src[at(line, s as usize)] * kv;
+    if horizontal {
+        for (line, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+            for (i, d) in out.iter_mut().enumerate() {
+                let mut acc = 0.0;
+                for (j, kv) in k.iter().enumerate() {
+                    let s = i as isize + j as isize - r;
+                    if s >= 0 && (s as usize) < w {
+                        acc += line[s as usize] * kv;
+                    }
+                }
+                *d = acc;
+            }
+        }
+        return;
+    }
+    for (i, out) in dst.chunks_exact_mut(w).enumerate() {
+        out.fill(0.0);
+        for (j, kv) in k.iter().enumerate() {
+            let s = i as isize + j as isize - r;
+            if s >= 0 && (s as usize) < h {
+                let line = &src[s as usize * w..(s as usize + 1) * w];
+                for (d, v) in out.iter_mut().zip(line) {
+                    *d += v * kv;
                 }
             }
-            dst[at(line, i)] = acc;
         }
     }
 }
@@ -3260,22 +3353,49 @@ fn paint_pill(buf: &mut [f32], w: usize, h: usize, min: Vec2, size: Vec2, radius
     }
 }
 
-fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (n, lines) = if horizontal { (w, h) } else { (h, w) };
-    let idx = |line: usize, i: usize| if horizontal { line * w + i } else { i * w + line };
+/// One axis of a box blur of radius `r` (a running sum), zero past the edges. Down the
+/// columns it keeps a running sum per column and goes a row at a time, so the memory is
+/// read in order; each column's sum takes the same steps either way.
+fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizontal: bool, acc: &mut Vec<f32>) {
     let norm = 1.0 / (2 * r + 1) as f32;
-    for line in 0..lines {
-        let mut acc = 0.0;
-        for i in 0..=r.min(n - 1) {
-            acc += src[idx(line, i)];
-        }
-        for i in 0..n {
-            dst[idx(line, i)] = acc * norm;
-            if i + r + 1 < n {
-                acc += src[idx(line, i + r + 1)];
+    if horizontal {
+        for (line, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+            let mut acc = 0.0;
+            for v in &line[..=r.min(w - 1)] {
+                acc += v;
             }
-            if i >= r {
-                acc -= src[idx(line, i - r)];
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = acc * norm;
+                if i + r + 1 < w {
+                    acc += line[i + r + 1];
+                }
+                if i >= r {
+                    acc -= line[i - r];
+                }
+            }
+        }
+        return;
+    }
+    acc.clear();
+    acc.resize(w, 0.0);
+    let row = |i: usize| &src[i * w..(i + 1) * w];
+    for i in 0..=r.min(h - 1) {
+        for (a, v) in acc.iter_mut().zip(row(i)) {
+            *a += v;
+        }
+    }
+    for i in 0..h {
+        for (d, a) in dst[i * w..(i + 1) * w].iter_mut().zip(acc.iter()) {
+            *d = a * norm;
+        }
+        if i + r + 1 < h {
+            for (a, v) in acc.iter_mut().zip(row(i + r + 1)) {
+                *a += v;
+            }
+        }
+        if i >= r {
+            for (a, v) in acc.iter_mut().zip(row(i - r)) {
+                *a -= v;
             }
         }
     }
@@ -3886,6 +4006,126 @@ mod tests {
         assert!(m.at(55.0) > 0.0 && m.at(55.0) < 1.0);
         assert_eq!(m.at(70.0), 0.0);
         assert_eq!(m.cuts().len(), 2);
+        // Right to left, it's lit from the right.
+        let rtl = lit_gradient(&word, 0, 1, word, &look, false, true);
+        assert_eq!(rtl.at(90.0), 1.0);
+        assert!(rtl.at(45.0) > 0.0 && rtl.at(45.0) < 1.0);
+        assert_eq!(rtl.at(30.0), 0.0);
+    }
+
+    /// A line's coverage as `rasterize_glow` lays it out: a few glyph-like strokes, a dot,
+    /// and the padding a blur of `sigma` gets around them.
+    fn test_line(sigma: f32) -> (Vec<f32>, usize, usize) {
+        let pad = (sigma * 3.0).ceil() as usize + 2;
+        let (cw, ch) = (180, 40);
+        let (w, h) = (cw + pad * 2, ch + pad * 2);
+        let mut buf = vec![0.0f32; w * h];
+        for (x0, y0, x1, y1, a) in [(0, 0, 6, 40, 1.0), (14, 10, 40, 16, 0.8), (50, 5, 53, 38, 1.0), (60, 20, 120, 22, 0.5), (150, 30, 151, 31, 1.0), (160, 0, 180, 40, 0.3)] {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    buf[(y + pad) * w + x + pad] = a;
+                }
+            }
+        }
+        (buf, w, h)
+    }
+
+    #[test]
+    fn a_wide_blur_on_a_smaller_copy_matches_the_full_size_one() {
+        let mut s = Blur::default();
+        // The worst cases of a sweep in 1/4 steps, and both sizes' first.
+        for sigma in [8.0, 8.25, 9.5, 12.0, 15.75, 16.0, 16.25, 24.0, 40.0] {
+            assert!(blur_shrink(sigma) > 1);
+            let (src, w, h) = test_line(sigma);
+            let mut full = src.clone();
+            gaussian_at(&mut full, w, h, sigma, &mut Vec::new(), &mut Vec::new());
+            let mut small = src.clone();
+            gaussian(&mut small, w, h, sigma, &mut s);
+            let peak = full.iter().copied().fold(0.0, f32::max);
+            let err = full.iter().zip(&small).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            // About two steps of the 8-bit image it becomes: less than a quarter pixel more
+            // blur already changes it by (2.2-3/255 here; the line's cache keeps a line's
+            // image for that), and the box sizes' own rounding moves it twice as much.
+            assert!(err < 2.5 / 255.0, "σ {sigma}: off by {err} (peak {peak})");
+            // Nothing lost or added: the line is as bright, overall, as it was.
+            let (a, b): (f32, f32) = (full.iter().sum(), small.iter().sum());
+            assert!((a - b).abs() < a * 0.01, "σ {sigma}: {a} vs {b}");
+        }
+        // A narrow one is blurred at full size, as before.
+        assert_eq!(blur_shrink(7.9), 1);
+        let (src, w, h) = test_line(7.0);
+        let (mut a, mut b) = (src.clone(), src);
+        gaussian_at(&mut a, w, h, 7.0, &mut Vec::new(), &mut Vec::new());
+        gaussian(&mut b, w, h, 7.0, &mut s);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn passes_down_the_columns_add_up_as_before() {
+        // The passes as they were, a column at a time.
+        fn convolve_by_column(src: &[f32], dst: &mut [f32], w: usize, h: usize, k: &[f32]) {
+            let r = (k.len() / 2) as isize;
+            for line in 0..w {
+                for i in 0..h {
+                    let mut acc = 0.0;
+                    for (j, kv) in k.iter().enumerate() {
+                        let s = i as isize + j as isize - r;
+                        if s >= 0 && (s as usize) < h {
+                            acc += src[s as usize * w + line] * kv;
+                        }
+                    }
+                    dst[i * w + line] = acc;
+                }
+            }
+        }
+        fn box_by_column(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+            let norm = 1.0 / (2 * r + 1) as f32;
+            for line in 0..w {
+                let mut acc = 0.0;
+                for i in 0..=r.min(h - 1) {
+                    acc += src[i * w + line];
+                }
+                for i in 0..h {
+                    dst[i * w + line] = acc * norm;
+                    if i + r + 1 < h {
+                        acc += src[(i + r + 1) * w + line];
+                    }
+                    if i >= r {
+                        acc -= src[(i - r) * w + line];
+                    }
+                }
+            }
+        }
+        let (src, w, h) = test_line(6.0);
+        // Not just ones and zeros: sums of these round differently in another order.
+        let src: Vec<f32> = src.iter().enumerate().map(|(i, v)| v * (0.3 + (i % 17) as f32 * 0.037)).collect();
+        let k = [0.05, 0.2, 0.5, 0.2, 0.05];
+        let (mut a, mut b) = (vec![0.0; w * h], vec![1.0; w * h]);
+        convolve_by_column(&src, &mut a, w, h, &k);
+        convolve(&src, &mut b, w, h, &k, false);
+        assert_eq!(a, b);
+        let mut acc = Vec::new();
+        for r in [1, 4, 30, h + 5] {
+            box_by_column(&src, &mut a, w, h, r);
+            box_pass(&src, &mut b, w, h, r, false, &mut acc);
+            assert_eq!(a, b, "radius {r}");
+        }
+    }
+
+    #[test]
+    fn blur_buffers_are_kept_from_one_blur_to_the_next() {
+        let mut s = Blur::default();
+        let (src, w, h) = test_line(10.0);
+        let mut buf = src.clone();
+        gaussian(&mut buf, w, h, 10.0, &mut s);
+        let kept = (s.tmp.as_ptr(), s.small.as_ptr(), s.acc.as_ptr());
+        assert!(!s.tmp.is_empty() && !s.small.is_empty() && !s.acc.is_empty());
+        let first = buf;
+        let mut buf = src;
+        gaussian(&mut buf, w, h, 10.0, &mut s);
+        // Same buffers, not new ones; and what they held before doesn't leak into the next.
+        assert_eq!(kept, (s.tmp.as_ptr(), s.small.as_ptr(), s.acc.as_ptr()));
+        assert_eq!(first, buf);
     }
 
     #[test]

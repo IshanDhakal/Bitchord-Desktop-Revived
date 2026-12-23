@@ -3262,12 +3262,12 @@ impl eframe::App for App {
             // Woken for it to run out when nothing else draws (hidden, say).
             ctx.request_repaint_after(Duration::from_secs_f64((t + hold - wall).max(0.0) + 0.01));
         }
-        // Frame pacing: idle costs nothing. While a song plays, every page and the
-        // now-playing view run at ~30 fps so the seekbar glides; a page showing the
-        // playing row's bars runs at 60, and the synced lyrics ask for every frame
-        // while they animate (the karaoke sweep must be smooth). Paused draws nothing;
-        // buffering polls at 4 fps. Each egui frame re-lays-out the UI, so frame rate is
-        // the main CPU cost.
+        // Frame pacing: idle costs nothing. While a song plays, the now-playing view and a
+        // page with something moving (the playing row's bars, a drifting background) run
+        // at ~30 fps so the seekbar glides; a still page at 10. The synced lyrics ask for
+        // every frame while they animate (the karaoke sweep must be smooth). Paused draws
+        // nothing; buffering polls at 4 fps. Each egui frame re-lays-out the UI, so frame
+        // rate is the main CPU cost.
         let playing = self.playing();
         let np = nowplaying::open_progress(ctx, self.np_open && self.current().is_some());
         let np_transition = (self.np_open && np < 1.0) || (!self.np_open && np > 0.0);
@@ -3285,10 +3285,10 @@ impl eframe::App for App {
                 Duration::from_millis(33)
             };
             pace::repaint_after(ctx, wait);
-        } else if playing && !self.np_open && !self.mini.busy() && widgets::equalizer_shown(ctx) {
-            // The playing row's bars need a steady, full rate to read as smooth, and only
-            // while the page they sit on is drawn, not under the sheet or the mini player.
-            pace::repaint_after(ctx, Duration::from_millis(16));
+        } else if playing && !self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self) {
+            // Browsing with nothing moving but the progress line and the time: the line
+            // moves a few pixels a second, about one a frame at 10 fps.
+            pace::repaint_after(ctx, Duration::from_millis(100));
         } else if playing {
             // The progress line and the time glide with the extrapolated position
             // (`position_smooth`), which needs a frame to show each step: at 4 fps it stepped.

@@ -49,6 +49,25 @@ fn page_mode(look: &crate::preset::Preset) -> crate::preset::BgMode {
     }
 }
 
+/// Whether the pages move on their own while a song plays, beyond its progress line
+/// and time: a drifting or music-swelling background — the animated pass over the art a
+/// page that wears it runs. Without it, browsing needs far fewer frames (`App::update`).
+pub fn browse_moves(app: &App) -> bool {
+    use crate::preset::BgMode;
+    let look = app.look();
+    let b = &look.background;
+    let mode = page_mode(look);
+    // As `background` paints it: the art pass runs only over a page that wears it, and
+    // never under "disable heavy blur".
+    if app.bg.is_none() || app.disable_blur || !app.page_wears_art() || !matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed) {
+        return false;
+    }
+    // As `background` moves it: the shader's clock, or the art swelling with the music
+    // (a Static page is still, so the swell doesn't move it either).
+    let drifts = app.anim_bg && matches!(b.mode, BgMode::Kawarp | BgMode::CoverFullbleed) && b.speed > 0.0;
+    drifts || (app.reactive_bg && b.reactive > 0.0 && mode != BgMode::CoverStatic)
+}
+
 /// `only`: paint just this part (the rest is covered by now playing).
 /// The background's flat colour, under its art and gradients.
 pub fn base_color(app: &App) -> Color32 {
@@ -75,7 +94,6 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
         Some(r) => ui.painter().with_clip_rect(r),
         None => ui.painter().clone(),
     };
-    painter.rect_filled(screen, 0.0, base_color(app));
     let art = matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed);
     // Home, search and the rest wear the idle backdrop — colours that never change —
     // so the animated pass over them redraws the same picture every frame (and llvmpipe
@@ -83,7 +101,13 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
     // over it are told the same, so their frost has nothing to grab (glass.rs).
     let flat = art && !app.page_wears_art();
     glass::set_page_backdrop_flat(flat);
-    if let Some(bg) = app.bg.as_ref().filter(|_| art && !flat && !app.disable_blur) {
+    let bg = app.bg.as_ref().filter(|_| art && !flat && !app.disable_blur);
+    // The art is drawn opaque over all of it (alpha 1), and the flat branch fills the
+    // whole screen itself: the base colour would never show under either.
+    if bg.is_none() && !flat {
+        painter.rect_filled(screen, 0.0, base_color(app));
+    }
+    if let Some(bg) = bg {
         let blend = theme::ease_in_out(((now - app.art_changed) / 1.4) as f32);
         if blend < 1.0 {
             // The crossfade to new art finishes even while paused.
