@@ -240,9 +240,13 @@ mod tests {
             ("jam_server", "wss://jam.example"),
             ("queue_width", "320"),
             ("lossless_songs", "{\"a\":true}"),
+            ("pinned_a", "wasapi:desk-card"),
+            ("pinned_a_name", "Desk Speakers"),
+            ("pinned_b", "wasapi:usb-headset"),
+            ("pinned_b_name", "USB Headset"),
         ]);
         let text = export(|k| saved.get(k).map(|v| (*v).to_owned()));
-        for kept_out in ["account_cache", "session", "window", "download_dir", "output_device", "output_mode", "bit_perfect", "autostart", "jam_name", "jam_server", "queue_width", "lossless_songs", "secret", "Me", "lyric_pins", "pinned", "lyric_song_offsets", "mini_x11", "320", "exclusive"] {
+        for kept_out in ["account_cache", "session", "window", "download_dir", "output_device", "output_mode", "bit_perfect", "autostart", "jam_name", "jam_server", "queue_width", "lossless_songs", "secret", "Me", "lyric_pins", "pinned", "lyric_song_offsets", "mini_x11", "320", "exclusive", "desk-card", "Desk Speakers", "usb-headset", "USB Headset"] {
             assert!(!text.contains(kept_out), "{kept_out} is in the file");
         }
         let back = parse(&text).unwrap();
@@ -258,7 +262,7 @@ mod tests {
             "asio_device", "asio_device_name", "bit_perfect", "autostart", "jam_name", "jam_server", "jam_user", "jam_device",
             "queue_width", "mini_x11", "volume", "repeat", "recent_searches", "list_sorts", "playlist_order", "hidden_playlists",
             "pinned_playlists", "resume_points", "playlist_left_at", "lossless_songs", "update_seen", "last_version",
-            "discord_user", "discord_options", "lyric_pins", "lyric_song_offsets",
+            "discord_user", "discord_options", "lyric_pins", "lyric_song_offsets", "pinned_a", "pinned_a_name", "pinned_b", "pinned_b_name",
         ];
         for k in KEYS {
             assert!(!never.contains(k), "{k}");

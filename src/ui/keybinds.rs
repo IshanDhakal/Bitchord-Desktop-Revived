@@ -32,10 +32,11 @@ pub enum Cmd {
     MiniPlayer,
     Back,
     Forward,
+    SwitchDevice,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 18] = [
+    pub const ALL: [Cmd; 19] = [
         Self::OpenSettings,
         Self::TogglePlay,
         Self::Next,
@@ -54,6 +55,7 @@ impl Cmd {
         Self::MiniPlayer,
         Self::Back,
         Self::Forward,
+        Self::SwitchDevice,
     ];
 
     pub fn label(self) -> &'static str {
@@ -76,6 +78,7 @@ impl Cmd {
             Self::MiniPlayer => "Mini player",
             Self::Back => "Back",
             Self::Forward => "Forward",
+            Self::SwitchDevice => tr!("settings-shortcut-device"),
         }
     }
 
@@ -100,6 +103,7 @@ impl Cmd {
             Self::MiniPlayer => "keybind_mini",
             Self::Back => "keybind_back",
             Self::Forward => "keybind_forward",
+            Self::SwitchDevice => "keybind_switch_device",
         }
     }
 
@@ -128,6 +132,8 @@ impl Cmd {
             Self::MiniPlayer => "ctrl+M",
             Self::Back => if cfg!(target_os = "macos") { "cmd+ArrowLeft" } else { "alt+ArrowLeft" },
             Self::Forward => if cfg!(target_os = "macos") { "cmd+ArrowRight" } else { "alt+ArrowRight" },
+            // Unset until it's picked: a combination taken from every app isn't asked for.
+            Self::SwitchDevice => "",
         }
     }
 }
