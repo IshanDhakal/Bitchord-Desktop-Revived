@@ -513,6 +513,25 @@ mod tests {
         assert!(drive.step(&spectrum, true, true, false), "playing again wakes it");
     }
 
+    /// The close flight's contract: the sheet collapses into a pill a fraction of the
+    /// spectrum's floored height, so [`Drive::hide`] — what Now playing calls the moment
+    /// a close begins — leaves nothing standing over it. The sink eases over 100 ms;
+    /// a hide is gone the same frame.
+    #[test]
+    fn hide_drops_the_spectrum_at_once() {
+        let spectrum = Spectrum::new();
+        let mut drive = Drive::default();
+        // The first step only starts the clock; the rise needs a second one.
+        drive.step(&spectrum, true, true, false);
+        advance(&mut drive, 50);
+        drive.step(&spectrum, true, true, false);
+        assert!(drive.presence() > 0.0, "shown, the spectrum is coming into view");
+        assert!(drive.listening.is_some());
+        drive.hide();
+        assert_eq!(drive.presence(), 0.0, "a hidden spectrum leaves nothing standing");
+        assert!(drive.listening.is_none(), "the tap goes with it");
+    }
+
     #[test]
     fn paused_bands_keep_repainting_between_analyzer_updates() {
         let spectrum = Spectrum::new();

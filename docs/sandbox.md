@@ -139,12 +139,15 @@ the truth.
   Safe to clear: stale `/tmp` entries that no running workflow uses (not
   `/tmp/profile` or `/tmp/shots` from docs/headless.md),
   `pip cache purge`, `npm cache clean --force`, `apt-get clean` where the
-  user can run it, and the browser tool caches (`~/.cache/ms-playwright`,
-  `~/.cache/puppeteer` — over 1 GB together on one image). A clippy pass
-  and then a test pass leave about 5 GB of `target/` behind (both profiles
-  coexist there), on top of the toolchain and `~/gtk-local`. Never free
-  space by deleting `target/` mid-session: the rebuild costs more time
-  than the space it frees.
+  user can run it, the browser tool caches (`~/.cache/ms-playwright`,
+  `~/.cache/puppeteer` — over 1 GB together on one image), and
+  `~/gtk-local/debs` — the `.deb` files bootstrap downloads are only read
+  while the prefix is being built; once `~/gtk-local/.bootstrap-ready`
+  exists a rerun skips the download wholesale, so the folder (~40 MB) is
+  dead weight. A clippy pass and then a test pass leave about 5 GB of
+  `target/` behind (both profiles coexist there), on top of the toolchain
+  and `~/gtk-local`. Never free space by deleting `target/` mid-session:
+  the rebuild costs more time than the space it frees.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
   missing .so deps by `ldd`, into ~/gtk-local) or stick to

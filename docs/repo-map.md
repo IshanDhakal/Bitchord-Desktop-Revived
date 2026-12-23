@@ -65,7 +65,9 @@
 - `vendor/souvlaki` and `vendor/winit` — patched copies wired in through
   `[patch]` in `Cargo.toml`; their fixes live there, not on crates.io (see
   the notes in souvlaki's `mpris/dbus/controls.rs` and winit's
-  `platform_impl/linux/x11/window.rs`).
+  `platform_impl/linux/x11/window.rs`). `vendor/egui-prismglass` is the
+  design-system crate at 0.5.0, upstream git `main` only (crates.io stops
+  at 0.4.1) — see AGENTS.md before touching its version.
 
 A new Settings section must be added to `sections()` in
 `src/ui/palette.rs` **and** drawn as `(ui, "Name")` — or `(ui, tr!("id"))`

@@ -24,7 +24,9 @@ egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
 # backdrop blur — a live-framebuffer grab pass on the OpenGL renderer, a Dual-Kawase
 # pyramid over the playing cover on wgpu, and a pure-egui frosted fallback everywhere
 # else. Same egui/glow/wgpu generations eframe 0.37 pulls in, so nothing is doubled.
-egui-prismglass = { version = "0.4.1", default-features = false, features = ["blur-glow", "blur-wgpu"] }
+# 0.5.0 (the Liquid Glass bevel edge, LiquidPrism tokens and the docked/hairline API)
+# is not on crates.io yet — vendored, like souvlaki and winit below.
+egui-prismglass = { version = "0.5.0", default-features = false, features = ["blur-glow", "blur-wgpu"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 egui_extras = { version = "0.37.0", default-features = false, features = ["image"] }
 env_logger = { version = "0.11.11", default-features = false, features = ["humantime"] }
@@ -194,6 +196,10 @@ winresource = "0.1.31"
 # vendor/winit/src/platform_impl/windows/event_loop.rs.
 # The X11 backend also requests saved window positions explicitly on KWin so the
 # full window's size doesn't constrain where the mini player can go.
+# egui-prismglass 0.5.0 (the Liquid Glass bevel edge on every surface, the docked
+# hairline API) is only on the upstream git main — not on crates.io — so the vendored
+# copy carries it the same way until it publishes.
 [patch.crates-io]
 souvlaki = { path = "vendor/souvlaki" }
 winit = { path = "vendor/winit" }
+egui-prismglass = { path = "vendor/egui-prismglass" }

@@ -27,7 +27,7 @@ use egui::{Color32, Rect, Shape, Ui, vec2};
 
 use egui_prismglass::blur::BackdropRequest;
 use egui_prismglass::tokens::GlassSurfaceTokens;
-use egui_prismglass::{ThemeMode, blur_provider, glass_surface_shapes_with_ctx};
+use egui_prismglass::{EdgeStyle, ThemeMode, blur_provider, glass_surface_shapes_with_ctx};
 
 /// The far side a blur reaches, points. egui-prismglass clamps internally per backend,
 /// and 48 is where its dual-Kawase pyramid reads as a full frost rather than a smear.
@@ -44,6 +44,21 @@ pub fn set_blur_enabled(on: bool) {
 
 fn blur_enabled() -> bool {
     BLUR.load(Ordering::Relaxed)
+}
+
+/// Whether the page background under the fixed panels (the sidebar, the queue drawer)
+/// is a flat fill this frame — decided and mirrored by `shell::background`, the one
+/// that paints it, ahead of the panels drawing over it. Where the page stands on its
+/// flat fill a panel's backdrop is one colour, so the frosted grab of it and the plain
+/// film read the same, and the grab pass is spared.
+static FLAT_PAGE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_page_backdrop_flat(flat: bool) {
+    FLAT_PAGE.store(flat, Ordering::Relaxed);
+}
+
+fn page_backdrop_flat() -> bool {
+    FLAT_PAGE.load(Ordering::Relaxed)
 }
 
 /// The playing cover's accent, as the app publishes it each frame for surfaces that have
@@ -126,6 +141,10 @@ pub struct Material {
     /// How much edge light the bevel carries, 0–1, scaled again by the preset's chrome
     /// glass multiplier.
     sheen: f32,
+    /// A panel that floats over the page background alone (the sidebar, the queue
+    /// drawer): where that background is a flat fill the backdrop blur is skipped —
+    /// there is nothing under the panel a frost would show.
+    over_page: bool,
 }
 
 impl Material {
@@ -138,6 +157,7 @@ impl Material {
             radius,
             ambient,
             sheen: 1.0,
+            over_page: false,
         }
     }
 
@@ -151,6 +171,7 @@ impl Material {
             radius,
             ambient,
             sheen: 0.55,
+            over_page: true,
         }
     }
 
@@ -163,6 +184,7 @@ impl Material {
             radius: crate::theme::menu_radius(),
             ambient,
             sheen: 0.8,
+            over_page: false,
         }
     }
 
@@ -174,6 +196,7 @@ impl Material {
             radius: 14.0,
             ambient,
             sheen: 0.5,
+            over_page: false,
         }
     }
 
@@ -314,6 +337,9 @@ fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
     let tokens = tokens(&m);
     if m.blur > 0.1
         && blur_enabled()
+        // A panel over the page's flat fill frosts one colour: the film over one
+        // colour reads the same, and the grab pass is not free.
+        && !(m.over_page && page_backdrop_flat())
         && let Some(p) = blur_provider(ctx)
     {
         // `presence` carries a fading surface's opacity to the GPU composite and the
@@ -336,7 +362,9 @@ fn mode() -> ThemeMode {
 /// The material as prismglass tokens. The hairline rim and the bevel's light run through
 /// the theme's `glass()` and the chrome multiplier, so a preset tunes the whole system;
 /// the ambient accent reaches only the prismatic tint, and only as far as the sheen
-/// allows.
+/// allows. Every surface takes the Liquid Glass edge — the machined 3D bevel of the
+/// classic presets, 0.5's `EdgeStyle::Beveled` — not the flat Prism hairline: the fork's
+/// glass was always the liquid one, and the island's rim reads as its lens.
 fn tokens(m: &Material) -> GlassSurfaceTokens {
     let sheen = m.sheen * 0.5 * crate::theme::glass_multiplier().clamp(0.0, 2.0);
     GlassSurfaceTokens {
@@ -363,6 +391,8 @@ fn tokens(m: &Material) -> GlassSurfaceTokens {
         // Real blur frosts for the film; the fallback carries its own weight, so it keeps
         // the tint's full alpha.
         blur_tint_alpha: 0.86,
+        // The liquid look itself: the bevel's key light and bounce, not a flat hairline.
+        edge: EdgeStyle::Beveled,
     }
 }
 
@@ -375,6 +405,39 @@ mod tests {
     fn blur_stays_within_the_gpu_pass() {
         assert_eq!(m_blur(30.0), 30.0);
         assert_eq!(m_blur(400.0), MAX_BLUR);
+    }
+
+    /// Only the panels beside the page (the sidebar, the queue drawer) float over the
+    /// page background alone; the island, the dialogs and the cards have content under
+    /// them and keep their grab even where the page behind is flat.
+    #[test]
+    fn only_the_panels_stand_over_the_page_background() {
+        assert!(Material::panel(Color32::BLACK, 0.5, 0.0).over_page);
+        assert!(!Material::island(Color32::BLACK, 20.0).over_page);
+        assert!(!Material::dialog(Color32::BLACK).over_page);
+        assert!(!Material::card(Color32::BLACK).over_page);
+        assert!(!Material::menu(Color32::BLACK).over_page);
+    }
+
+    /// Liquid for everything: every material the app builds takes the Liquid Glass
+    /// bevel, so a surface someone forgets to carry through a future preset shows up
+    /// here rather than as a flat hairline in the UI.
+    #[test]
+    fn every_material_wears_the_liquid_bevel() {
+        let ambient = Color32::BLACK;
+        for m in [
+            Material::island(ambient, 20.0),
+            Material::panel(ambient, 0.5, 0.0),
+            Material::dialog(ambient),
+            Material::card(ambient),
+            Material::menu(ambient),
+        ] {
+            assert_eq!(tokens(&m).edge, EdgeStyle::Beveled);
+        }
+        // A card asked to take a menu's radius keeps the liquid edge with it.
+        assert_eq!(tokens(&Material::card(ambient).at_radius(12.0)).edge, EdgeStyle::Beveled);
+        // The blur-less capsule (the mini player over a transparent window) keeps it too.
+        assert_eq!(tokens(&Material::card(ambient).without_blur()).edge, EdgeStyle::Beveled);
     }
 
     /// The mechanism [`framed`] relies on: a slot reserved ahead of the content keeps its
