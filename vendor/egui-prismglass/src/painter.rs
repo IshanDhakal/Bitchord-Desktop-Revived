@@ -509,6 +509,8 @@ pub fn paint_prism_backdrop_ui(
         return;
     }
 
+    let time_secs = if theme.motion.reduced { 0.0 } else { time_secs };
+
     if theme.real_blur_enabled
         && let Some(provider) = crate::blur::blur_provider(ui.ctx())
         && provider.render_backdrop(ui, rect, theme, time_secs, orb_intensity)
@@ -539,6 +541,8 @@ pub fn paint_prism_backdrop(
     if theme.backdrop_scene == BackdropScene::None {
         return;
     }
+
+    let time_secs = if theme.motion.reduced { 0.0 } else { time_secs };
 
     if theme.backdrop_scene == BackdropScene::Aurora {
         paint_aurora_fallback(painter, rect, theme, time_secs, orb_intensity);

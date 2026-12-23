@@ -38,7 +38,9 @@ pub(crate) fn set_motion(ctx: &Context, motion: MotionTokens) {
 pub fn animate_presence(ctx: &Context, id: Id, open: bool) -> f32 {
     let motion = motion(ctx);
     if motion.reduced {
-        return if open { 1.0 } else { 0.0 };
+        // Settle egui's stored presence too, so turning motion back on does not replay it.
+        let settled = ctx.animate_bool_with_time(id.with("prism_presence"), open, 0.0);
+        return Easing::EaseOutCubic.apply(settled);
     }
     let secs = if open { motion.base } else { motion.fast };
     Easing::EaseOutCubic.apply(ctx.animate_bool_with_time(id.with("prism_presence"), open, secs))
@@ -290,8 +292,6 @@ pub fn animate_tween(
     });
     let key = id.with("prism_tween");
 
-    let duration = if reduced_motion(ctx) { 0.0 } else { duration };
-
     if !target.is_finite() {
         return ctx
             .data(|d| d.get_temp::<TweenState>(key))
@@ -302,6 +302,18 @@ pub fn animate_tween(
                     0.0
                 }
             });
+    }
+
+    if reduced_motion(ctx) {
+        // Settle at the endpoint, so restoring motion does not tween from the old start.
+        let state = TweenState {
+            start_value: target,
+            target_value: target,
+            start_time: now,
+            current_value: target,
+        };
+        ctx.data_mut(|d| d.insert_temp(key, state));
+        return target;
     }
 
     let mut state = ctx
