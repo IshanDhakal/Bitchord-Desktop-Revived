@@ -1829,7 +1829,7 @@ impl App {
             plain_style: None,
             row_drag: None,
             keybinds: keybinds::State::load(&get),
-            queue_open: false,
+            queue_open: get("queue_open").is_some_and(|v| v == "1"),
             queue_w: shell::load_queue_w(get("queue_width")),
             fullscreen: false,
             video_full: false,
@@ -3666,6 +3666,8 @@ impl eframe::App for App {
             storage.set_string("update_seen", v.clone());
         }
         storage.set_string("update_channel", if self.update_nightly { "nightly" } else { "stable" }.to_owned());
+        // The drawer comes back the way the app was left, like its width does.
+        storage.set_string("queue_open", b(self.queue_open));
         storage.set_string("queue_width", format!("{:.0}", self.queue_w));
         storage.set_string("discord_enabled", b(self.discord_enabled));
         storage.set_string("discord", serde_json::to_string(&self.discord_prefs).unwrap_or_default());
