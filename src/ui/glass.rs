@@ -316,8 +316,20 @@ pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> O
     let ctx = menu.ctx().clone();
     let now = ctx.input(|i| i.time);
     let k = crate::theme::speed();
-    let mut state = if k > 0.0 { ctx.data(|d| d.get_temp::<Morph>(id)) } else { None };
     let open = egui::Popup::is_id_open(&ctx, id);
+    let mut state = if k > 0.0 {
+        ctx.data(|d| d.get_temp::<Morph>(id))
+    } else {
+        // Reduce motion lands menus at once, and the state it leaves behind is
+        // spent: a closed menu's stale morph would start a collapse from the old
+        // rect once motion returns, drawing its ghost for 0.31 s. A menu still
+        // open keeps it, so resuming motion carries on where the morph stood
+        // instead of replaying it from the trigger.
+        if !open {
+            ctx.data_mut(|d| d.remove::<Morph>(id));
+        }
+        None
+    };
     if k > 0.0
         && let Some(s) = &mut state
         && s.closing.is_none()
