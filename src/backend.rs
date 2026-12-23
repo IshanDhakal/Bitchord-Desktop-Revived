@@ -610,6 +610,10 @@ pub enum Resp {
     ManualLyricsSearch { video_id: String, generation: u64, results: Result<LyricsSet, String> },
     /// User-chosen or imported lyrics saved for `video_id` (`edit`: the request's).
     CustomLyricsSaved { video_id: String, lyrics: std::sync::Arc<LyricsSet>, edit: u64 },
+    /// A save of user-chosen or imported lyrics failed: nothing was written, and the
+    /// begun `edit` holds the song's own lyrics back (the ask that would re-request
+    /// them was spent on the save), so the song's lyrics have to be asked for again.
+    CustomLyricsSaveFailed { video_id: String, edit: u64 },
     Segments { video_id: String, segments: Vec<crate::sponsorblock::Segment> },
     /// Romanization/translation for one source's lines, arriving after them.
     LyricsExtras { video_id: String, source: String, target: String, extras: crate::translate::Extras, generation: u64 },
@@ -2021,7 +2025,7 @@ impl Backend {
                 Req::SaveCustomLyrics { video_id, lyrics, edit } => {
                     let set = std::sync::Arc::new(LyricsSet { sources: vec![lyrics] });
                     let (store, id, keep) = (self.lyrics.clone(), video_id.clone(), set.clone());
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                         // Held to the end, so a reset or save after it waits its turn.
                         let mut edits = lyrics_edits();
                         if !newest_edit(&mut edits, &id, edit) {
@@ -2031,8 +2035,15 @@ impl Backend {
                         store.invalidate_recent(&id);
                         Ok(())
                     })
-                    .await??;
-                    Resp::CustomLyricsSaved { video_id, lyrics: set, edit }
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                    match saved {
+                        Ok(()) => Resp::CustomLyricsSaved { video_id, lyrics: set, edit },
+                        Err(e) => {
+                            log::warn!("couldn't save the custom lyrics of {video_id}: {e}");
+                            Resp::CustomLyricsSaveFailed { video_id, edit }
+                        }
+                    }
                 }
                 Req::ClearCustomLyrics { track, edit } => {
                     let (store, id) = (self.lyrics.clone(), track.id.clone());

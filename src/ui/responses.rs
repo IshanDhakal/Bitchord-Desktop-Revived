@@ -654,6 +654,20 @@ impl App {
                 }
                 self.toast(tr!("toast-lyrics-saved"));
             }
+            Resp::CustomLyricsSaveFailed { video_id, edit } => {
+                // A later save or reset owns the song now; its own reply says what happened.
+                if !self.lyric_edits.current(&video_id, edit) {
+                    return;
+                }
+                if let Some(track) = self.shown().filter(|t| t.id == video_id.as_str()).cloned() {
+                    self.toast(tr!("toast-lyrics-save-failed"));
+                    // The save's edit was begun, so an automatic answer asked for before it
+                    // is out of date and lands nowhere, and its ask is spent: the song's
+                    // lyrics go out again under the begun edit, as the reset's failure does.
+                    self.lyrics_ask.asked_elsewhere(&video_id, std::time::Instant::now());
+                    self.backend.request(Req::Lyrics { track, edit });
+                }
+            }
             Resp::CommentsPage { token, page } => super::comments::on_page(&token, page),
             Resp::Segments { video_id, segments } => {
                 if self.playing_id() == Some(video_id.as_str()) {
