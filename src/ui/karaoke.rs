@@ -4371,12 +4371,12 @@ mod tests {
         // Frame 1 lays out the song; frame 2 settles `self.cfg` as the opaque cache entry.
         run(&mut view, false, 1.0);
         run(&mut view, false, 1.05);
-        assert!(!view.cfg.as_ref().expect("cfg built").2.shadow);
+        assert!(!view.cfg.as_ref().expect("cfg built").3.shadow);
         let lines_opaque = view.glow.lines.len();
         assert!(lines_opaque > 0);
 
         run(&mut view, true, 1.1);
-        assert!(view.cfg.as_ref().expect("cfg updated").2.shadow);
+        assert!(view.cfg.as_ref().expect("cfg updated").3.shadow);
         assert!(view.glow.lines.len() > lines_opaque, "blurred line cache must separate shadow=false from shadow=true");
 
         drop(view);
