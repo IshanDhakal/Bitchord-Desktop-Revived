@@ -656,6 +656,9 @@ pub enum Resp {
     RemoveFailed { id: String, video_ids: Vec<String>, set_ids: Vec<String>, error: String, seq: u64 },
     /// The playlists that have the song (`None`: YouTube Music didn't say).
     PlaylistsWith { video_id: String, ids: Option<HashSet<String>> },
+    /// A removal from the library answered: `Ok`, the list it changed; `Err`, why YouTube
+    /// Music didn't take it, though it's gone from here already.
+    RemovedFromLibrary { target: Target, result: Result<String, String> },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
     Collaboration(ytm::Collaboration),
@@ -720,6 +723,8 @@ impl Resp {
                 | Resp::PlaylistsWith { .. }
                 // A playlist edit's answer belongs to the account and channel it ran as.
                 | Resp::PlaylistChanged { .. }
+                // A library removal's answer does too.
+                | Resp::RemovedFromLibrary { .. }
                 // A failed add or removal says where it didn't land: the last
                 // account's playlist, not this one's to unstick a tick for.
                 | Resp::AddFailed { .. }
@@ -2316,24 +2321,38 @@ impl Backend {
                     // `message:` stays on this line: the i18n test's walk reads the ids
                     // PlaylistChanged carries from it.
                     let message: &str = if save { "status-library-saved" } else { "status-library-removed" };
-                    match target {
-                        Target::Song(t) => {
-                            let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
-                            ytm::save_song(api, &account, epoch, &t.id, save).await?;
-                            Resp::PlaylistChanged { id: ytm::LIBRARY_SONGS.to_owned(), message, seq: None }
+                    let changed = async {
+                        match &target {
+                            Target::Song(t) => {
+                                let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+                                ytm::save_song(api, &account, epoch, &t.id, save).await?;
+                                Ok(ytm::LIBRARY_SONGS.to_owned())
+                            }
+                            Target::Album(id) => {
+                                let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+                                let list = ytm::album_playlist(api, id).await?;
+                                ytm::save_collection(api, &account, &list, save).await?;
+                                Ok(list)
+                            }
+                            Target::Playlist(id) => {
+                                let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+                                ytm::save_collection(api, &account, id, save).await?;
+                                Ok(id.clone())
+                            }
+                            Target::Artist(_) => anyhow::bail!("an artist isn't saved to the library"),
                         }
-                        Target::Album(id) => {
-                            let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
-                            let list = ytm::album_playlist(api, &id).await?;
-                            ytm::save_collection(api, &account, &list, save).await?;
-                            Resp::PlaylistChanged { id: list, message, seq: None }
-                        }
-                        Target::Playlist(id) => {
-                            let account = account.clone().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
-                            ytm::save_collection(api, &account, &id, save).await?;
-                            Resp::PlaylistChanged { id, message, seq: None }
-                        }
-                        Target::Artist(_) => anyhow::bail!("an artist isn't saved to the library"),
+                    }
+                    .await;
+                    match (save, changed) {
+                        (true, changed) => Resp::PlaylistChanged { id: changed?, message, seq: None },
+                        // Taken out here already: the app puts back what YouTube Music still has.
+                        (false, result) => Resp::RemovedFromLibrary {
+                            target,
+                            result: result.map_err(|e| {
+                                log::warn!("{what} failed: {e:#}");
+                                format!("{what} failed: {e}")
+                            }),
+                        },
                     }
                 }
                 Req::SpeedDial { target, pin } => {

@@ -297,6 +297,9 @@ impl App {
         let keep = self.keep_lists();
         let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
         let Some(arrival) = self.lists.arrived(load, c, more, &keep) else { return };
+        if id == LIBRARY_SONGS {
+            self.hide_removing_songs();
+        }
         if self.page_list() == Some(id.as_str()) {
             self.loading = false;
         }
@@ -325,6 +328,9 @@ impl App {
         let keep = self.keep_lists();
         let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
         let Some(page) = self.lists.page(&id, load, tracks, set_ids, more, &keep) else { return };
+        if id == LIBRARY_SONGS {
+            self.hide_removing_songs();
+        }
         if id == LIKED_MUSIC {
             if page.kept {
                 self.liked.extend(page.tracks.iter().map(|t| t.id.clone()));

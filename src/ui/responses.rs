@@ -493,8 +493,9 @@ impl App {
                 }
                 // One made here that it doesn't list yet stays in.
                 super::collections::keep_made(&mut l.playlists, &mut self.made_playlists);
-                // One deleted here, waiting on its Undo, stays out.
-                l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p)));
+                // One deleted or removed from library here, waiting on its Undo, stays out.
+                l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p) || self.removing_playlist_from_library(p)));
+                l.albums.retain(|c| !matches!(&c.target, Target::Album(a) if self.removing_album_from_library(a)));
                 super::saved::albums_in(l.albums.iter().filter_map(|c| match &c.target {
                     Target::Album(id) => Some(id.as_str()),
                     _ => None,
@@ -977,6 +978,19 @@ impl App {
                     (false, false) => tr!("status-unsubscribe-failed"),
                 });
             }
+            Resp::RemovedFromLibrary { target, result } => {
+                if let Target::Song(t) = &target {
+                    super::saved::set_removing_song(&t.id, false);
+                }
+                match result {
+                    Ok(id) => match self.library_removal_done(&target) {
+                        // Saved again meanwhile: its answer reloads the library.
+                        Some(save) => self.backend.request(save),
+                        None => self.on_playlist_changed(id, "status-library-removed", None, true),
+                    },
+                    Err(error) => self.library_removal_failed(&target, error),
+                }
+            }
             Resp::Collaboration(c) => {
                 if let Some(Dialog::Collaborate { id, info, busy, .. }) = &mut self.dialog
                     && *id == c.playlist_id
@@ -1404,7 +1418,7 @@ impl App {
             return;
         }
         // These the toast said when they were made (and another now would take an Undo's place).
-        if !matches!(message, "status-removed-playlist" | "status-playlist-deleted") {
+        if !matches!(message, "status-removed-playlist" | "status-playlist-deleted" | "status-library-removed") {
             self.toast(crate::i18n::text(message));
         }
     }
@@ -1481,6 +1495,7 @@ impl App {
         // An Undo made meanwhile was the last account's: it isn't sent as this one.
         self.undo = None;
         self.removal_intents.clear();
+        self.library_removals = Default::default();
         self.logged_in = v;
         super::saved::reset(v);
         self.channels = None;
