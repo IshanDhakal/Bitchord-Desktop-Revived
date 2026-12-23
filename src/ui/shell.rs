@@ -455,6 +455,19 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0 * (1.0 - t)), Sense::hover());
         if a > 0.0 {
             ui.painter().text(head.left_top() + vec2(8.0, 0.0), Align2::LEFT_TOP, "PLAYLISTS", theme::semibold(11.0), theme::with_alpha(theme::text_faint(), a));
+            // A + at the heading's right end starts a new playlist, as the Library page's
+            // pill does. Not on the rail: the heading is gone there, and this rect isn't.
+            if !collapsed {
+                let plus = Rect::from_center_size(pos2(head.right() - 10.0, head.top() + 7.0), Vec2::splat(22.0));
+                let resp = named(ui.interact(plus, ui.scope_id().with("new-playlist"), Sense::click()), tr!("ui-new-playlist")).on_hover_text(tr!("ui-new-playlist")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let color = if resp.hovered() { theme::text() } else { theme::text_faint() };
+                let stroke = egui::Stroke::new(1.6, theme::with_alpha(color, a));
+                ui.painter().line_segment([plus.center() - vec2(6.0, 0.0), plus.center() + vec2(6.0, 0.0)], stroke);
+                ui.painter().line_segment([plus.center() - vec2(0.0, 6.0), plus.center() + vec2(0.0, 6.0)], stroke);
+                if resp.clicked() {
+                    app.actions.push(Action::NewPlaylist(Vec::new()));
+                }
+            }
         }
         // No taller than the room left, however low the window.
         egui::ScrollArea::vertical().id_salt("sidebar-pl").auto_shrink(false).min_scrolled_height(0.0).scroll_bar_visibility(bars).show(ui, |ui| {
