@@ -642,15 +642,36 @@ pub fn set_hwnd(hwnd: *mut std::ffi::c_void, gl_vendor: Option<&str>) {
 /// where a captioned window's drawable area would start, a caption's height lower than
 /// the window's, while the pointer lands where it should. Full screen, which drops the
 /// style, and the system title bar, whose drawable area does start below a caption,
-/// show it in place. Dropping the style costs only those animations, so it's for
-/// Intel's OpenGL alone. `YTM_DROP_CAPTION=1` drops it anywhere, `=0` keeps it.
+/// show it in place. Dropping the style costs only those animations, so it's for the
+/// older chips' Intel drivers alone. `YTM_DROP_CAPTION=1` drops it anywhere, `=0` keeps it.
+///
+/// Only the older chips have that offset: an Iris, Xe or Arc driver draws in place, and
+/// dropping the caption there costs the animations for nothing (#701, where an Iris Xe
+/// machine lost them after an update). `older_intel` is which side of that line a driver
+/// string falls on, so the reported renderer has to travel with the vendor.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn drop_caption(gl_vendor: Option<&str>, forced: Option<&str>) -> bool {
     match forced {
         Some("1") => true,
         Some("0") => false,
-        _ => gl_vendor.is_some_and(|v| v.to_ascii_lowercase().contains("intel")),
+        _ => gl_vendor.is_some_and(older_intel),
     }
+}
+
+/// Whether an OpenGL driver string is an Intel one from the chips whose drawable area sits
+/// a caption too low without the caption style (#196), rather than from the ones that draw
+/// in place, where dropping the caption only costs the window's animations (#701).
+///
+/// The offset was reported on an HD 5500, a Gen8 chip. Iris (Gen11 and Gen12) and Xe and
+/// Arc are not reported, and an Iris Xe machine has the animations until this workaround
+/// takes them (#701), so those keep the caption. A string that names neither the old parts
+/// nor the new ones is left as it was before: it drops the caption, since a drawing bug is
+/// worse than a missing animation, and `YTM_DROP_CAPTION=0` is still there for it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn older_intel(gl: &str) -> bool {
+    let gl = gl.to_ascii_lowercase();
+    let newer = ["iris", "xe", "arc"].iter().any(|chip| gl.contains(chip));
+    gl.contains("intel") && !newer
 }
 
 /// macOS: the main window's view, from `main`.
@@ -1103,6 +1124,20 @@ mod tests {
         assert!(drop_caption(None, Some("1")));
         assert!(!drop_caption(Some("Intel"), Some("0")));
         assert!(!drop_caption(Some("ATI Technologies Inc."), Some("")));
+    }
+
+    /// The chips that draw in place keep the caption, so they keep their animations (#701).
+    #[test]
+    fn the_newer_intel_chips_keep_the_caption_style() {
+        let drops = |gl: &str| drop_caption(Some(gl), None);
+        assert!(drops("Intel(R) HD Graphics 5500 (4.4.0 - Build 20.19.15.4835, Intel)"));
+        assert!(drops("Intel(R) UHD Graphics 630 (4.6.0, Intel)"));
+        assert!(!drops("Intel(R) Iris(R) Xe Graphics (3.3.0 - Build 32.0.101.7092, Intel)"));
+        assert!(!drops("Intel(R) Arc(TM) A770 Graphics (4.6.0, Intel)"));
+        assert!(!drops("Intel(R) Iris(R) Plus Graphics 640 (4.6.0, Intel)"));
+        // A name that says neither is left on the old side, and only the vendor matters there.
+        assert!(drops("Intel(R) Graphics (4.6.0, Intel)"));
+        assert!(!drops("AMD Radeon RX 6800 XT (4.6.0, ATI Technologies Inc.)"));
     }
 
     #[test]
