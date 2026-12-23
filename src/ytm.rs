@@ -3692,7 +3692,7 @@ mod tests {
                     ]}}],
                     "continuations": [{"nextContinuationData": {"continuation": "SECTIONS"}}],
                 }},
-            }})
+            }}})
         };
         let head = json!({"musicResponsiveHeaderRenderer": {"title": {"runs": [{"text": "Mine"}]}}});
         let (own, next, _) = parse_playlist(&page(json!({"musicEditablePlaylistDetailHeaderRenderer": {"header": head.clone()}})), "PLx").unwrap();
