@@ -2187,10 +2187,10 @@ const BITPERFECT_SIDE: f32 = 11.0;
 /// still carries its blur.
 const BADGE_GAP: f32 = 4.0;
 
-/// Whether the mark draws at all, the way the phone's badge filters (LosslessOrStats):
+/// Whether the mark draws a glyph, the way the phone's badge filters (LosslessOrStats):
 /// only a measured Lossless, Hi-Res Lossless or Dolby Atmos tier gets one. A lossy
 /// stream, its codec names (AAC, MP3, a plain E-AC-3 bed) and its bitrate tiers are
-/// not qualities the badge announces, so they draw nothing.
+/// not qualities the badge announces — the fork keeps their word, without the glyph.
 fn has_quality_glyph(info: &crate::hires::Info) -> bool {
     info.atmos || info.lossless()
 }
@@ -2690,8 +2690,10 @@ fn paint_shine_word(ui: &Ui, at: Pos2, g: &std::sync::Arc<egui::Galley>, now: f6
 
 /// The badge's word — the confirmed word in its shine, and when the tier changed,
 /// the word melting in (their `morph`): 0.74 with its blur clearing behind the
-/// crisp letters, on the panel's ease-out.
-fn badge_word(app: &mut App, ui: &mut Ui, at: Pos2, g: &std::sync::Arc<egui::Galley>, morph: f32, now: f64) {
+/// crisp letters, on the panel's ease-out. The unconfirmed word (a lossy stream's
+/// name, the Shared fallback) takes the same mount in its own flat register —
+/// `text-white/45`, no band crossing it.
+fn badge_word(app: &mut App, ui: &mut Ui, at: Pos2, g: &std::sync::Arc<egui::Galley>, morph: f32, now: f64, confirmed: bool) {
     let morphing = morph < 0.9995 && theme::speed() > 0.0;
     let prev = ui.opacity();
     if morphing {
@@ -2703,7 +2705,12 @@ fn badge_word(app: &mut App, ui: &mut Ui, at: Pos2, g: &std::sync::Arc<egui::Gal
     }
     let layer = ui.layer_id();
     let start = ui.painter().add(egui::Shape::Noop);
-    paint_shine_word(ui, at, g, now);
+    if confirmed {
+        paint_shine_word(ui, at, g, now);
+    } else {
+        // the unconfirmed register: the phone's `text-white/45`, flat
+        ui.painter().galley_with_override_text_color(at, g.clone(), Color32::from_white_alpha(115));
+    }
     if morphing {
         let s = 0.74 + 0.26 * morph;
         let o = at + g.size() / 2.0;
@@ -2875,22 +2882,44 @@ fn bit_perfect(active: &crate::audio::ActiveOutput) -> bool {
 /// What the quality area shows: a verified upgrade in progress wins over an
 /// already-shown mark, lossy or not, because that mark is about to change; Bit-Perfect
 /// over the measured tiers; and of those only Lossless, Hi-Res Lossless and Dolby
-/// Atmos stand — a lossy stream draws nothing at all.
+/// Atmos wear a glyph. A lossy stream keeps the fork's own word — the phone's
+/// filter drops it, the fork keeps its name — and the Shared fallback its own,
+/// when no quality word takes the line.
 enum QualityBadge<'a> {
     None,
     Upgrading,
     BitPerfect,
     Info(&'a crate::hires::Info),
+    /// A lossy stream's own word (its codec's name or its bitrate tier), drawn
+    /// without a glyph: the fork's own info, kept in the badge's new language.
+    Lossy(&'a crate::hires::Info),
+    /// The output's standalone Shared fallback word, with no quality word taking
+    /// the line.
+    Output(&'static str),
 }
 
-fn quality_badge(audio_info: Option<&crate::hires::Info>, upgrading: bool, bit_perfect: bool) -> QualityBadge<'_> {
+fn quality_badge(audio_info: Option<&crate::hires::Info>, upgrading: bool, bit_perfect: bool, output: Option<&'static str>) -> QualityBadge<'_> {
     if upgrading {
         QualityBadge::Upgrading
     } else if bit_perfect {
         QualityBadge::BitPerfect
+    } else if let Some(info) = audio_info {
+        if has_quality_glyph(info) {
+            QualityBadge::Info(info)
+        } else {
+            QualityBadge::Lossy(info)
+        }
     } else {
-        audio_info.filter(|i| has_quality_glyph(i)).map_or(QualityBadge::None, QualityBadge::Info)
+        output.map_or(QualityBadge::None, QualityBadge::Output)
     }
+}
+
+/// The output's standalone word, the fork's own label: the exclusive ask fell back
+/// to the shared mixer, and with no quality word taking the line the fallback is
+/// worth its say. A plain Shared mix never asked for exclusivity, so it keeps its
+/// silence — and the exclusive ask is Bit-Perfect's to answer, not a label's.
+fn output_only_label(active: &crate::audio::ActiveOutput) -> Option<&'static str> {
+    (!active.remote && active.fallback_reason.is_some()).then_some("Shared")
 }
 
 /// How wide the quality mark is, so a line can leave room for it.
@@ -2899,7 +2928,8 @@ pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
     let frame = mix_frame(ui.ctx(), app.mixing(), now);
     let word = |ui: &Ui, text: &str| widgets::galley(ui, text, badge_font(small), Color32::WHITE, 200.0).size().x;
     let bitperfect = bit_perfect(&app.audio.active_output());
-    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect) {
+    let output = output_only_label(&app.audio.active_output());
+    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect, output) {
         QualityBadge::Upgrading => {
             let drawn = true;
             let text = word(ui, tr!("player-quality-upgrading"));
@@ -2929,6 +2959,22 @@ pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
             let _ = badge_fx(ui, "np", !frame.active, Some(info.badge()), now);
             glyph + text + mixing
         }
+        QualityBadge::Lossy(info) => {
+            // The word's own width is all the room it asks: no glyph dresses a
+            // lossy stream, and a blend still takes its share of the line.
+            let text = word(ui, info.badge()) * frame.quality_fade;
+            let mixing = word(ui, tr!("player-quality-mixing")) * frame.mix_fade;
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            let _ = badge_fx(ui, "np", !frame.active, Some(info.badge()), now);
+            text + mixing
+        }
+        QualityBadge::Output(out) => {
+            let text = word(ui, out) * frame.quality_fade;
+            let mixing = word(ui, tr!("player-quality-mixing")) * frame.mix_fade;
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            let _ = badge_fx(ui, "np", !frame.active, Some(out), now);
+            text + mixing
+        }
         QualityBadge::None => {
             let mixing = word(ui, tr!("player-quality-mixing")) * frame.mix_fade;
             let _ = bitperfect_anim(ui.ctx(), None, false, now);
@@ -2944,7 +2990,7 @@ pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
 /// click opens its details. Returns how much room it took.
 pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: bool) -> f32 {
     let now = ui.input(|i| i.time);
-    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bit_perfect(&app.audio.active_output())) {
+    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bit_perfect(&app.audio.active_output()), output_only_label(&app.audio.active_output())) {
         QualityBadge::Upgrading => {
             // A verified upgrade at work: the wave's arches march while the copy is
             // prepared, and the label breathes with them.
@@ -3000,7 +3046,7 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
             let word_opacity = ui.opacity();
             ui.multiply_opacity(qf);
             if qf > 0.005 {
-                badge_word(app, ui, pos2(x, at.y + (h - g.size().y) / 2.0), &g, morph, now);
+                badge_word(app, ui, pos2(x, at.y + (h - g.size().y) / 2.0), &g, morph, now, true);
             }
             ui.set_opacity(word_opacity);
             // While the two songs blend, the name ripples centre-outward over the mark.
@@ -3054,7 +3100,7 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
             let word_opacity = ui.opacity();
             ui.multiply_opacity(qf);
             if qf > 0.005 {
-                badge_word(app, ui, pos2(x, at.y + (h - g.size().y) / 2.0), &g, morph, now);
+                badge_word(app, ui, pos2(x, at.y + (h - g.size().y) / 2.0), &g, morph, now, true);
             }
             ui.set_opacity(word_opacity);
             // While the two songs blend, the name ripples centre-outward over the mark.
@@ -3064,6 +3110,86 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
             }
             ui.set_opacity(prev);
             glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
+            w
+        }
+        QualityBadge::Lossy(info) => {
+            // The fork keeps a lossy stream's name where the phone's filter drops
+            // it: the word alone in the badge's unconfirmed register — no glyph to
+            // dress a lossy stream in, no shine to confirm it — its stream's
+            // details the same click away the measured tiers' are.
+            let info = info.clone();
+            let font = badge_font(small);
+            let frame = mix_frame(ui.ctx(), app.mixing(), now);
+            let g = widgets::galley(ui, info.badge(), font.clone(), Color32::WHITE, 200.0);
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
+            let w = audio_badge_width(ui, app, small);
+            let (enter, morph) = badge_fx(ui, "np", !frame.active, Some(info.badge()), now);
+            let h = g.size().y;
+            let rect = Rect::from_min_size(at, vec2(w, h));
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            // `hover:opacity-80`: the mark dips, never tints
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
+            let prev = ui.opacity();
+            ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
+            let qf = frame.quality_fade;
+            // The word fades with the mark: full-width and opaque it would outstay
+            // the width the line still reserves for it, mid-handoff.
+            let word_opacity = ui.opacity();
+            ui.multiply_opacity(qf);
+            if qf > 0.005 {
+                badge_word(app, ui, at, &g, morph, now, false);
+            }
+            ui.set_opacity(word_opacity);
+            // While the two songs blend, the name ripples centre-outward over the mark.
+            if frame.mix_fade > 0.001 {
+                let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
+                mixing_label(app, ui, pos2(at.x, at.y + (h - gm.size().y) / 2.0), ink, frame, small);
+            }
+            ui.set_opacity(prev);
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
+            w
+        }
+        QualityBadge::Output(out) => {
+            // The Shared fallback's own word, the last word on the line when no
+            // quality word takes it — the output's details a click away, the same
+            // mount and register the stream's words ride.
+            let active = app.audio.active_output();
+            let font = badge_font(small);
+            let frame = mix_frame(ui.ctx(), app.mixing(), now);
+            let g = widgets::galley(ui, out, font.clone(), Color32::WHITE, 200.0);
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
+            let w = audio_badge_width(ui, app, small);
+            let (enter, morph) = badge_fx(ui, "np", !frame.active, Some(out), now);
+            let h = g.size().y;
+            let rect = Rect::from_min_size(at, vec2(w, h));
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
+            let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            // `hover:opacity-80`: the mark dips, never tints
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
+            let prev = ui.opacity();
+            ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
+            let qf = frame.quality_fade;
+            // The word fades with the mark: full-width and opaque it would outstay
+            // the width the line still reserves for it, mid-handoff.
+            let word_opacity = ui.opacity();
+            ui.multiply_opacity(qf);
+            if qf > 0.005 {
+                badge_word(app, ui, at, &g, morph, now, false);
+            }
+            ui.set_opacity(word_opacity);
+            // While the two songs blend, the name ripples centre-outward over the mark.
+            if frame.mix_fade > 0.001 {
+                let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
+                mixing_label(app, ui, pos2(at.x, at.y + (h - gm.size().y) / 2.0), ink, frame, small);
+            }
+            ui.set_opacity(prev);
+            let dsp_bypassed = app.audio.status.bit_perfect();
+            // Stats carry their song's generation: one skipped past must not show for the next.
+            let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+            super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
             w
         }
         QualityBadge::None => {
@@ -3089,7 +3215,8 @@ pub(super) fn audio_badge_icon_width(ui: &Ui, app: &App, small: bool) -> f32 {
     let frame = mix_frame(ui.ctx(), app.mixing(), now);
     let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x;
     let bitperfect = bit_perfect(&app.audio.active_output());
-    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect) {
+    let output = output_only_label(&app.audio.active_output());
+    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect, output) {
         QualityBadge::Upgrading => {
             let _ = badge_fx(ui, "mini", true, None, now);
             let _ = bitperfect_anim(ui.ctx(), None, false, now);
@@ -3107,6 +3234,13 @@ pub(super) fn audio_badge_icon_width(ui: &Ui, app: &App, small: bool) -> f32 {
             let glyph = if info.atmos { DOLBY_SIDE * DOLBY_ASPECT } else { WAVE_SIDE * WAVE_ASPECT };
             glyph * frame.quality_fade + mixing * frame.mix_fade
         }
+        // A word without a glyph has no compact mark: the mini player keeps its
+        // plain line, a blend's rippling name its only extra.
+        QualityBadge::Lossy(_) | QualityBadge::Output(_) => {
+            let _ = badge_fx(ui, "mini", false, None, now);
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            mixing * frame.mix_fade
+        }
         QualityBadge::None => {
             let _ = badge_fx(ui, "mini", false, None, now);
             let _ = bitperfect_anim(ui.ctx(), None, false, now);
@@ -3119,11 +3253,11 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
     let now = ui.input(|i| i.time);
     let frame = mix_frame(ui.ctx(), app.mixing(), now);
     let bitperfect = bit_perfect(&app.audio.active_output());
-    let what = quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect);
+    let what = quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect, output_only_label(&app.audio.active_output()));
     let (enter, _) = match &what {
         QualityBadge::Upgrading => badge_fx(ui, "mini", true, None, now),
         QualityBadge::BitPerfect | QualityBadge::Info(_) => badge_fx(ui, "mini", !frame.active, None, now),
-        QualityBadge::None => badge_fx(ui, "mini", false, None, now),
+        QualityBadge::Lossy(_) | QualityBadge::Output(_) | QualityBadge::None => badge_fx(ui, "mini", false, None, now),
     };
     match what {
         QualityBadge::Upgrading => {
@@ -3192,7 +3326,9 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             ui.set_opacity(prev);
             glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
         }
-        QualityBadge::None => {
+        // A word without a glyph has no compact mark either: a blend's rippling
+        // name is the mini player's only word then.
+        QualityBadge::Lossy(_) | QualityBadge::Output(_) | QualityBadge::None => {
             if frame.mix_fade > 0.001 {
                 // No mark of its own while a blend runs: the compact name ripples in its place.
                 compact_mixing(app, ui, center, frame, small);
@@ -3626,7 +3762,9 @@ mod tests {
     use super::{QualityBadge, bit_perfect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
 
     /// A verified upgrade wins over every mark, and Bit-Perfect over the tiers; of
-    /// those only the lossless ones and Atmos stand — a lossy stream draws nothing.
+    /// those only the lossless ones and Atmos wear a glyph — a lossy stream keeps the
+    /// fork's own word without one, and the Shared fallback its own when no quality
+    /// word takes the line.
     #[test]
     fn the_badge_filters_the_way_bit_chord_pc_does() {
         let info = |codec: &str, atmos: bool| crate::hires::Info {
@@ -3646,17 +3784,20 @@ mod tests {
         let dolby_bed = info("E-AC-3", false);
         let flac = info("FLAC", false);
         let atmos = info("E-AC-3", true);
-        assert!(matches!(quality_badge(Some(&lossy), true, false), QualityBadge::Upgrading));
-        assert!(matches!(quality_badge(None, true, false), QualityBadge::Upgrading));
-        // lossy streams, their codec names and bitrate tiers draw nothing
-        assert!(matches!(quality_badge(Some(&lossy), false, false), QualityBadge::None));
-        assert!(matches!(quality_badge(Some(&dolby_bed), false, false), QualityBadge::None));
-        assert!(matches!(quality_badge(None, false, false), QualityBadge::None));
-        // the measured tiers, and Bit-Perfect above them
-        assert!(matches!(quality_badge(Some(&flac), false, false), QualityBadge::Info(_)));
-        assert!(matches!(quality_badge(Some(&atmos), false, false), QualityBadge::Info(_)));
-        assert!(matches!(quality_badge(Some(&flac), false, true), QualityBadge::BitPerfect));
-        assert!(matches!(quality_badge(None, false, true), QualityBadge::BitPerfect));
+        assert!(matches!(quality_badge(Some(&lossy), true, false, None), QualityBadge::Upgrading));
+        assert!(matches!(quality_badge(None, true, false, None), QualityBadge::Upgrading));
+        // lossy streams keep their word — the fork's own, no glyph for it — but a
+        // quality word wins the line over the output's
+        assert!(matches!(quality_badge(Some(&lossy), false, false, Some("Shared")), QualityBadge::Lossy(_)));
+        assert!(matches!(quality_badge(Some(&dolby_bed), false, false, None), QualityBadge::Lossy(_)));
+        assert!(matches!(quality_badge(None, false, false, Some("Shared")), QualityBadge::Output(_)));
+        assert!(matches!(quality_badge(None, false, false, None), QualityBadge::None));
+        // the measured tiers, and Bit-Perfect above them — and the fallback is not
+        // the badge's to say while the bits are the output's own
+        assert!(matches!(quality_badge(Some(&flac), false, false, Some("Shared")), QualityBadge::Info(_)));
+        assert!(matches!(quality_badge(Some(&atmos), false, false, None), QualityBadge::Info(_)));
+        assert!(matches!(quality_badge(Some(&flac), false, true, Some("Shared")), QualityBadge::BitPerfect));
+        assert!(matches!(quality_badge(None, false, true, Some("Shared")), QualityBadge::BitPerfect));
     }
 
     /// Bit-Perfect is the exclusive output running — not a remote destination, not
