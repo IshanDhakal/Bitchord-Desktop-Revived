@@ -1297,7 +1297,7 @@ impl App {
         self.home_gen = self.home_gen.wrapping_add(1);
         // Until the account menu answers (Req::Account).
         if self.account_avatar.is_none() {
-            self.account_avatar = page.shelves.iter().find(|s| s.title == "Listen again").and_then(|s| s.strap_thumb.clone());
+            self.account_avatar = page.shelves.iter().find(|s| s.own).and_then(|s| s.strap_thumb.clone());
         }
         let mut chips = page.chips;
         // The feed marks the active mood itself; keep the bar when it doesn't send chips.
@@ -1845,9 +1845,9 @@ mod drop_banned_shelves_tests {
 
     #[test]
     fn banned_songs_leave_the_feed_and_emptied_shelves_leave_the_page() {
-        // `speed_dial` came to `Shelf` after this test was written (ytm-rs b7d406c3's
-        // port): a plain shelf here has always meant it off.
-        let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, speed_dial: false, kind };
+        // `speed_dial` and `own` came to `Shelf` after this test was written (ytm-rs
+        // b7d406c3's port, and #1049's): a plain shelf here has always meant both off.
+        let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, own: false, speed_dial: false, kind };
         let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![], album: None };
         let shelves = vec![
             shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2, episodes: false }),

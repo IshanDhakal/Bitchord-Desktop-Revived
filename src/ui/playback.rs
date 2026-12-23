@@ -1414,20 +1414,7 @@ impl App {
         if !self.home_videos
             && let Some(h) = &mut self.home
         {
-            for s in &mut h.shelves {
-                match &mut s.kind {
-                    crate::model::ShelfKind::Cards(cards) => {
-                        cards.retain(|c| !matches!(&c.target, crate::model::Target::Song(t) if t.has_video()));
-                    }
-                    crate::model::ShelfKind::Songs { tracks, .. } => {
-                        tracks.retain(|t| !t.has_video());
-                    }
-                }
-            }
-            h.shelves.retain(|s| match &s.kind {
-                crate::model::ShelfKind::Cards(cards) => !cards.is_empty(),
-                crate::model::ShelfKind::Songs { tracks, .. } => !tracks.is_empty(),
-            });
+            strip_home_videos(&mut h.shelves);
         }
         super::HomeCache::store(self.backend.data_dir(), None);
         self.home_mood = false;
@@ -1754,6 +1741,31 @@ impl App {
     }
 }
 
+/// Drops music videos from the loaded Home feed when "Show music videos on Home" is
+/// turned off, keeping Listen again's videos only when nothing else is left (matching
+/// `ytm::shelf_with`).
+fn strip_home_videos(shelves: &mut Vec<crate::model::Shelf>) {
+    for s in shelves.iter_mut() {
+        let keep_if_empty = s.speed_dial || s.own;
+        match &mut s.kind {
+            crate::model::ShelfKind::Cards(cards) => {
+                if !keep_if_empty || cards.iter().any(|c| !matches!(&c.target, crate::model::Target::Song(t) if t.has_video())) {
+                    cards.retain(|c| !matches!(&c.target, crate::model::Target::Song(t) if t.has_video()));
+                }
+            }
+            crate::model::ShelfKind::Songs { tracks, .. } => {
+                if !keep_if_empty || tracks.iter().any(|t| !t.has_video()) {
+                    tracks.retain(|t| !t.has_video());
+                }
+            }
+        }
+    }
+    shelves.retain(|s| match &s.kind {
+        crate::model::ShelfKind::Cards(cards) => !cards.is_empty(),
+        crate::model::ShelfKind::Songs { tracks, .. } => !tracks.is_empty(),
+    });
+}
+
 /// A position moved by `ms` milliseconds, which can be negative.
 pub(super) fn shifted(pos: Duration, ms: i64) -> Duration {
     if ms >= 0 {
@@ -1767,8 +1779,8 @@ pub(super) fn shifted(pos: Duration, ms: i64) -> Duration {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, needs_extras, plan_extras, segments_for, shows_video_switch, video_on, wait_left};
-    use crate::model::Track;
+    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, needs_extras, plan_extras, segments_for, shows_video_switch, strip_home_videos, video_on, wait_left};
+    use crate::model::{Card, Shelf, ShelfKind, Target, Track};
 
     fn segment_track(id: &str, music_video: bool, video: bool) -> Track {
         Track { id: id.to_owned(), music_video, video, ..Track::default() }
@@ -1963,4 +1975,38 @@ mod tests {
         assert!(!needs_extras(&lyrics, "en", true, false));
     }
 
+    #[test]
+    fn turning_off_home_videos_keeps_listen_again_videos() {
+        let card = |id: &str, video: bool| Card {
+            title: id.to_owned(),
+            subtitle: "Artist".into(),
+            thumbs: vec![],
+            target: Target::Song(segment_track(id, false, video)),
+            round: false,
+            links: vec![],
+            album: None,
+        };
+        let shelf = |title: &str, own: bool, speed_dial: bool, cards: Vec<Card>| Shelf {
+            title: title.into(),
+            strapline: None,
+            strap_thumb: None,
+            own,
+            speed_dial,
+            kind: ShelfKind::Cards(cards),
+        };
+        let mut shelves = vec![
+            shelf("Listen again", true, true, vec![card("v1", true), card("v2", true)]),
+            shelf("Listen again (mixed)", true, true, vec![card("s0", false), card("v0", true)]),
+            shelf("Music videos for you", false, false, vec![card("v3", true)]),
+            shelf("Mixed", false, false, vec![card("s1", false), card("v4", true)]),
+        ];
+        strip_home_videos(&mut shelves);
+        assert_eq!(shelves.len(), 3);
+        assert_eq!(shelves[0].title, "Listen again");
+        assert!(matches!(&shelves[0].kind, ShelfKind::Cards(c) if c.len() == 2));
+        assert_eq!(shelves[1].title, "Listen again (mixed)");
+        assert!(matches!(&shelves[1].kind, ShelfKind::Cards(c) if c.len() == 1 && c[0].title == "s0"));
+        assert_eq!(shelves[2].title, "Mixed");
+        assert!(matches!(&shelves[2].kind, ShelfKind::Cards(c) if c.len() == 1 && c[0].title == "s1"));
+    }
 }
