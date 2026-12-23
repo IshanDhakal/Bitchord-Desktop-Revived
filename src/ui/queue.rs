@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::model::Track;
+use crate::model::{Link, Track};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Repeat {
@@ -258,6 +258,17 @@ impl Queue {
 
     pub fn current(&self) -> Option<&Track> {
         self.index.and_then(|i| self.tracks.get(i))
+    }
+
+    /// `album` for every copy of song `id` that has none (a song played from a card, whose
+    /// text doesn't name its album). Whether any took it.
+    pub fn name_album(&mut self, id: &str, album: &Link) -> bool {
+        let mut named = false;
+        for t in self.tracks.iter_mut().filter(|t| t.id == id && t.album.is_none()) {
+            t.album = Some(album.clone());
+            named = true;
+        }
+        named
     }
 
     /// The song playing is the last one.
@@ -941,6 +952,21 @@ mod tests {
 
     fn track(id: &str) -> Track {
         Track { id: id.into(), title: id.into(), artists: vec![], album: None, duration: None, thumbs: vec![], track_nr: None, plays: None, ..Default::default() }
+    }
+
+    #[test]
+    fn a_song_without_an_album_takes_the_one_looked_up() {
+        let album = |name: &str| crate::model::Link { name: name.into(), id: Some(format!("MPREb_{name}")) };
+        let mut q = queue(&["a", "b", "a"], 0, Repeat::Off);
+        q.tracks[1].album = Some(album("Own"));
+        assert!(q.name_album("a", &album("Found")));
+        let albums: Vec<_> = q.tracks.iter().map(|t| t.album.as_ref().map(|a| a.name.as_str())).collect();
+        assert_eq!(albums, [Some("Found"), Some("Own"), Some("Found")]);
+        // The album a song came with stays, and so does one already found.
+        assert!(!q.name_album("b", &album("Found")));
+        assert!(!q.name_album("a", &album("Other")));
+        assert!(!q.name_album("gone", &album("Found")));
+        assert_eq!(q.current().and_then(|t| t.album.as_ref()).map(|a| a.name.as_str()), Some("Found"));
     }
 
     fn queue(songs: &[&str], index: usize, repeat: Repeat) -> Queue {

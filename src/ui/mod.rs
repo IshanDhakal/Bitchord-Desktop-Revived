@@ -915,6 +915,8 @@ pub struct App {
     canvas_missed: std::collections::HashMap<String, std::time::Instant>,
     /// Spotify canvas lookups already in flight.
     canvas_waiting: std::collections::HashSet<String>,
+    /// The song whose album was last asked for (`ask_album`): once a play.
+    album_asked: Option<String>,
 
     /// Decoders for the animated covers on screen.
     motion_views: std::collections::HashMap<String, MotionView>,
@@ -1734,6 +1736,7 @@ impl App {
             canvas_apple_waiting: Default::default(),
             canvas_missed: Default::default(),
             canvas_waiting: Default::default(),
+            album_asked: None,
             motion_views: Default::default(),
             signature_api: get("signature_api").unwrap_or_default(),
             signature_tex: Default::default(),

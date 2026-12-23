@@ -199,6 +199,7 @@ impl App {
         if let Some(track) = self.playing_track().cloned() {
             self.show_in_media(&track);
             self.request_art();
+            self.ask_album();
             self.refresh_lyrics(track);
         }
     }
@@ -355,6 +356,19 @@ impl App {
         if let Some(w) = self.watched.take() {
             self.listening.note_left(w.track, w.started.unwrap_or_else(crate::unix_secs), w.played);
         }
+    }
+
+    /// Ask for the album of the song starting when its listing named none: a card's text
+    /// doesn't (Home's Listen again), and the media controls, Discord, scrobbles and the
+    /// animated cover all go by it. Once a play; not a video, which has no album.
+    pub(super) fn ask_album(&mut self) {
+        let Some(t) = self.current().filter(|t| t.album.is_none() && !t.has_video()) else { return };
+        if self.album_asked.as_deref() == Some(t.id.as_str()) {
+            return;
+        }
+        let id = t.id.clone();
+        self.album_asked = Some(id.clone());
+        self.backend.request(Req::SongAlbum(id));
     }
 
     /// Fetch the current song's art for the background and accent. A local song's
@@ -800,6 +814,7 @@ impl App {
             self.show_in_media(&shown);
             // Background art follows the track; lyrics and segments, what plays.
             self.request_art();
+            self.ask_album();
             self.refresh_lyrics(shown);
         }
         if let Some(m) = &mut self.media {
@@ -1204,6 +1219,7 @@ impl App {
             m.start(Duration::ZERO);
         }
         self.request_art();
+        self.ask_album();
         self.refresh_lyrics(shown);
         self.top_up();
         self.prefetch_next();

@@ -727,6 +727,20 @@ impl App {
                     }
                 }
             }
+            Resp::SongAlbum { video_id, album } => {
+                if self.queue.name_album(&video_id, &album) && self.current_id() == Some(video_id.as_str()) {
+                    // What shows the song follows: the media controls here, Discord at its
+                    // next sync, and the animated cover, which isn't looked for without an
+                    // album.
+                    if let Some(shown) = self.playing_track().cloned() {
+                        self.show_in_media(&shown);
+                    }
+                    // Apple's canvas lookup went without the album: it can run again now.
+                    if !self.canvas_covers.contains_key(&video_id) {
+                        self.canvas_apple_done.remove(&video_id);
+                    }
+                }
+            }
             Resp::Radio { seed, tracks, autoplay } => {
                 self.radio_pending = false;
                 // Autoplay's, and it was turned off meanwhile: its songs don't line up
