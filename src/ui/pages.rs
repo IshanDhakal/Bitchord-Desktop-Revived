@@ -1973,8 +1973,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // The listener's signature service stands in for the name where it has one.
     let signature = app.signature_texture(ui.ctx(), &name);
     let Some(a) = &app.artist else { return };
-    let top: Vec<Track> = a.top.iter().filter(|t| rows.shows(t)).cloned().collect();
-    let top = &top;
+    let top: Vec<&Track> = a.top.iter().filter(|t| rows.shows(t)).collect();
     // Videos stand in for Top songs on a channel with none shown (a user channel, a cover
     // artist), whose page would be empty without them; an artist's page has its songs.
     let videos: Vec<Card> = if top.is_empty() {
@@ -1982,14 +1981,12 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     } else {
         Vec::new()
     };
-    let header_tracks: Vec<Track> = if !top.is_empty() {
-        top.clone()
-    } else {
-        videos.iter().filter_map(|c| match &c.target {
-            Target::Song(t) => Some(t.clone()),
-            _ => None,
-        }).collect()
-    };
+    // Only a click needs an owned queue. Radio just needs the first playable song.
+    let songs = || top.iter().copied().chain(videos.iter().filter_map(|c| match &c.target {
+        Target::Song(t) => Some(t),
+        _ => None,
+    }));
+    let queue = || songs().cloned().collect::<Vec<_>>();
     // The hero, full-bleed at the header aspect the artist pages use (about 1.93:1),
     // fading into the page at the bottom. YouTube's banner draws it — out to the
     // window's own edges: no gutter against the sidebar, none above or right.
@@ -2047,6 +2044,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let ink = if theme::light() { theme::text() } else { Color32::WHITE };
     let active = widgets::active_state(ui, &Target::Artist(id.to_owned()));
     let (play_glyph, play_name) = if active == Some(true) { (icon::PAUSE, "Pause") } else { (icon::PLAY, "Play") };
+    let first = songs().next();
     let prect = Rect::from_center_size(pos2(cx, cy), Vec2::splat(play_r * 2.0));
     let presp = ui.interact(prect, egui::Id::unique(("artist-play", id)), Sense::click());
     let presp = widgets::named(presp, play_name).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2057,9 +2055,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if presp.clicked() {
         if active.is_some() {
             acts.push(Action::TogglePlay);
-        } else if !header_tracks.is_empty() {
+        } else if first.is_some() {
             // All of it from the top.
-            acts.push(Action::Play(header_tracks.clone(), 0));
+            acts.push(Action::Play(queue(), 0));
         }
     }
     let srect = Rect::from_center_size(pos2(cx - gap, cy), Vec2::splat(side_r * 2.0));
@@ -2071,8 +2069,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         ui.painter().circle_filled(sr.center(), sr.width() / 2.0 + 1.5 * sh, theme::glass(0.1 * sh));
     }
     widgets::icon_at(ui, sr.center(), icon::SHUFFLE, 17.0, ink);
-    if sresp.clicked() && !header_tracks.is_empty() {
-        let mut t = header_tracks.clone();
+    if sresp.clicked() && first.is_some() {
+        let mut t = queue();
         super::shuffle(&mut t);
         acts.push(Action::Play(t, 0));
     }
@@ -2134,7 +2132,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // The radio, pinned to the image's bottom-right edge where the website keeps its
     // corner button. The About card stacks above it, ending short of it.
     let mut radio_top = None;
-    if let Some(first) = header_tracks.first() {
+    if let Some(first) = first {
         let text = ui.painter().layout_no_wrap(tr!("ui-radio").to_owned(), theme::semibold(14.0), Color32::PLACEHOLDER);
         let rw = text.size().x + 24.0 + 36.0;
         let rect = Rect::from_min_size(pos2(bleed.right() - PAGE_INSET as f32 - rw, bleed.bottom() - 24.0 - 38.0), vec2(rw, 38.0));
@@ -2219,7 +2217,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 let o = rows.opts(&app.liked, t, None, true);
                 let resp = track_row(ui, t, &o, acts);
                 if widgets::row_activated(ui, &resp, rows.transfer_pick) {
-                    acts.push(rows.play(Action::Play(top.clone(), i)));
+                    acts.push(rows.play(Action::Play(queue(), i)));
                 }
             });
         }
