@@ -22,6 +22,7 @@ mod karaoke;
 mod keybinds;
 mod lists;
 pub(crate) mod lyric_prefs;
+mod lyrics_ask;
 mod mini;
 mod notes;
 mod nowplaying;
@@ -1136,6 +1137,8 @@ pub struct App {
     decorations_key: Option<(u64, u64)>,
     /// The extras last asked for, so each is requested once.
     extras_asked: Option<(String, String, String)>,
+    /// When the playing song's lyrics are asked for (`ask_lyrics`).
+    lyrics_ask: lyrics_ask::LyricsAsk,
     show_roman: bool,
     show_trans: bool,
     /// Synced lyrics animate at the screen's refresh rate rather than 60 fps.
@@ -1812,6 +1815,7 @@ impl App {
             lyrics_extras: None,
             decorations_key: None,
             extras_asked: None,
+            lyrics_ask: Default::default(),
             show_roman: get("show_roman").is_none_or(|v| v == "1"),
             show_trans: get("show_trans").is_none_or(|v| v == "1"),
             lyrics_full_rate: get("lyrics_full_rate").is_some_and(|v| v == "1"),
@@ -3053,6 +3057,7 @@ impl eframe::App for App {
         self.sync_macos_menu(ctx);
         self.window_hidden = self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         self.trim_hidden(ctx);
+        self.ask_lyrics(ctx);
         if let Some((slot, result)) = self.discord_artwork.take_import() {
             match result {
                 Ok(file) => self.discord_prefs.images[slot].file = Some(file),

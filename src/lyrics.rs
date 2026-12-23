@@ -398,6 +398,9 @@ impl Client {
     }
 
     async fn fetch_all(&self, q: &Query<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
+        // A source failed to answer: the set is looked up again on the next play, like
+        // an empty answer, instead of kept for replays missing what it missed.
+        let mut incomplete = false;
         let (stream, unison, lrcred, paxsenix, lyricsplus, genius) = tokio::join!(
             self.fetch_stream(q),
             self.fetch_unison(q),
@@ -409,15 +412,24 @@ impl Client {
         let mut sources = Vec::new();
         match stream {
             Ok(s) => sources.extend(s),
-            Err(e) => log::warn!("better lyrics failed: {e:#}"),
+            Err(e) => {
+                incomplete = true;
+                log::warn!("better lyrics failed: {e:#}");
+            }
         }
         match unison {
             Ok(s) => sources.extend(s),
-            Err(e) => log::info!("unison: {e:#}"),
+            Err(e) => {
+                incomplete = true;
+                log::info!("unison: {e:#}");
+            }
         }
         match lrcred {
             Ok(s) => sources.extend(s),
-            Err(e) => log::info!("lrc.red: {e:#}"),
+            Err(e) => {
+                incomplete = true;
+                log::info!("lrc.red: {e:#}");
+            }
         }
         sources.extend(paxsenix);
         sources.extend(lyricsplus);
@@ -427,13 +439,19 @@ impl Client {
         if !sources.iter().any(|l| matches!(l.provider, Provider::LrclibSynced | Provider::LrclibPlain)) {
             match self.fetch_lrclib(q).await {
                 Ok(s) => sources.extend(s),
-                Err(e) => log::info!("lrclib: {e:#}"),
+                Err(e) => {
+                    incomplete = true;
+                    log::info!("lrclib: {e:#}");
+                }
             }
         }
         if let Some((title, edit, duration)) = original_lookup(q, &sources) {
             match self.search_lrclib(&title, q.main_artist).await {
                 Ok(hits) => sources.extend(from_lrclib_original(&hits, &title, q.main_artist, edit, duration)),
-                Err(e) => log::info!("lrclib original: {e:#}"),
+                Err(e) => {
+                    incomplete = true;
+                    log::info!("lrclib original: {e:#}");
+                }
             }
         }
         if sources.is_empty() {
@@ -441,11 +459,13 @@ impl Client {
         }
         sources.sort_by_key(|l| Provider::ALL.iter().position(|p| *p == l.provider));
         let set = std::sync::Arc::new(LyricsSet { sources });
-        let mut recent = self.recent.lock().unwrap();
-        if recent.len() == RECENT {
-            recent.pop_front();
+        if !incomplete {
+            let mut recent = self.recent.lock().unwrap();
+            if recent.len() == RECENT {
+                recent.pop_front();
+            }
+            recent.push_back((q.video_id.to_owned(), set.clone()));
         }
-        recent.push_back((q.video_id.to_owned(), set.clone()));
         Ok(set)
     }
 

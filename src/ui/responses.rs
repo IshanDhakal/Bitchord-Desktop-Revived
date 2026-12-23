@@ -597,6 +597,7 @@ impl App {
                 });
             }
             Resp::Lyrics { video_id, lyrics } => {
+                self.lyrics_ask.got(&video_id);
                 if self.shown().is_some_and(|t| t.id == video_id) {
                     let available = self.lyric_prefs.available(&lyrics);
                     let shown = self.lyric_prefs.choose(&video_id, &lyrics);
