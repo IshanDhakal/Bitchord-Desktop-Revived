@@ -4741,10 +4741,7 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
 
         // Spotify's canvas behind the lyrics panel — BitChord-PC's CanvasToggle,
         // offered only once signed in to Spotify.
-        let account = app.transfer.account.lock().unwrap().clone();
-        let signed_in = matches!(account, crate::transfer::Account::SignedIn { .. } | crate::transfer::Account::Unknown | crate::transfer::Account::Loading);
-        drop(account);
-        if signed_in {
+        if app.transfer.spotify_signed_in() {
             divider(ui);
             setting_row(ui, "Spotify Canvas", Some("Spotify's looping clip behind the lyrics. Not shown with reduced motion."), |ui| {
                 if toggle(ui, &mut app.spotify_canvas, "Spotify Canvas").changed() {

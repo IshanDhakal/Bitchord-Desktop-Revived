@@ -191,7 +191,12 @@ pub enum Account {
     SignedOut,
     Loading,
     SignedIn { name: String, library: Vec<spotify::Entry> },
+    /// The library couldn't be read — a transient failure. The credential itself
+    /// still stands, so asks that need only the sign-in keep going.
     Failed(String),
+    /// The credential was rejected: it is deleted from the vault, and only a fresh
+    /// sign-in brings it back.
+    Rejected(String),
 }
 
 /// A transfer that stopped part way, from an earlier run.
@@ -314,10 +319,12 @@ impl Transfer {
     }
 
     /// Whether the Spotify sign-in is there to ask things of — the in-memory mirror
-    /// of the vault cookie, the same read Settings offers the Canvas switch on.
+    /// of the vault credential, the same read Settings offers the Canvas switch on.
     /// `Unknown` and `Loading` count: a cookie exists, its account just isn't read.
+    /// A failed library read keeps its cookie — a transient outage must not close
+    /// the backdrop — while a rejected credential is as good as signed out.
     pub fn spotify_signed_in(&self) -> bool {
-        matches!(*self.account.lock().unwrap(), Account::SignedIn { .. } | Account::Unknown | Account::Loading)
+        matches!(*self.account.lock().unwrap(), Account::SignedIn { .. } | Account::Unknown | Account::Loading | Account::Failed(_))
     }
 
     fn cookie(&self) -> Option<String> {
@@ -347,7 +354,7 @@ impl Transfer {
                 Ok(a) => Account::SignedIn { name: a.name, library: a.library },
                 Err(e) if e.is::<spotify::SignedOut>() => {
                     crate::vault::delete(VAULT, &this.data_dir);
-                    Account::Failed(e.to_string())
+                    Account::Rejected(e.to_string())
                 }
                 Err(e) => {
                     log::warn!("spotify account: {e:#}");
