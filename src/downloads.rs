@@ -518,7 +518,24 @@ pub(crate) fn safe_name(name: &str, max: usize) -> String {
         })
     };
     match matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT") {
-        true => format!("{base}_{}", &clean[base.len()..]),
+        // The limits hold for the finished name, and the escape's underscore grows it:
+        // a title already at the limit would come out one over (and past 200 bytes the
+        // same way), so both are taken on the escaped form — whose cut-off end may be a
+        // dot or space, trimmed again here.
+        true => {
+            let escaped = format!("{base}_{}", &clean[base.len()..]);
+            let mut bytes = 0;
+            escaped
+                .chars()
+                .take(max)
+                .take_while(|c| {
+                    bytes += c.len_utf8();
+                    bytes <= 200
+                })
+                .collect::<String>()
+                .trim_end_matches(['.', ' '])
+                .to_owned()
+        }
         false => clean.to_owned(),
     }
 }
@@ -588,6 +605,18 @@ mod tests {
         let t = track("What? / Why: \"Now\"...", vec![Link { name: "AC/DC".into(), id: None }]);
         assert_eq!(file_stem(&t), "AC_DC - What_ _ Why_ _Now_");
         assert_eq!(file_stem(&track("...", Vec::new())), "abc");
+    }
+
+    #[test]
+    fn a_device_name_at_the_limit_stays_within_it() {
+        // The escape's underscore goes in the budget: a title already at the character
+        // limit (and the byte one the same way) must not come out one over.
+        let long = format!("CON.{}", "x".repeat(96));
+        let out = safe_name(&long, 100);
+        assert_eq!(out.chars().count(), 100);
+        assert_eq!(out.len(), 100);
+        assert!(out.starts_with("CON_."), "still the device name's file");
+        assert_eq!(safe_name("CON", 100), "CON_");
     }
 
     #[test]
