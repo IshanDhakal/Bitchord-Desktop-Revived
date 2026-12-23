@@ -84,6 +84,11 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     let out = area.show(ui, |ui| {
         ui.set_max_width((ui.available_width() - 20.0).max(0.0));
         ui.add_space(18.0 * (1.0 - t));
+        // Choosing a match for a transferred song follows onto every page but the
+        // transfer's own, so hunting the right version never looks like it lost the pick.
+        if page != Page::Transfer {
+            super::transfer::pick_banner(app, ui);
+        }
         match &page {
             Page::Home => home(app, ui, now),
             Page::New => new(app, ui, now),
@@ -131,6 +136,8 @@ pub(super) struct Rows {
     now: f64,
     hide_explicit: bool,
     replays: bool,
+    /// A match for a transferred song is being chosen: a song row picks its song.
+    transfer_pick: bool,
 }
 
 impl Rows {
@@ -142,7 +149,23 @@ impl Rows {
             now,
             hide_explicit: app.hide_explicit,
             replays: app.click_replays(),
+            transfer_pick: app.xfer.picking.is_some(),
         }
+    }
+
+    /// What a song row's click does: plays, or picks its song while a transfer match is
+    /// being chosen (that follows onto every page, its banner above).
+    fn play(&self, a: Action) -> Action {
+        match super::actions::picked_track(&a) {
+            Some(t) if self.transfer_pick => Action::TransferPick(t),
+            _ => a,
+        }
+    }
+
+    /// What a click on a song grid's row (Home, Explore) does: starts its radio,
+    /// or picks its song while a transfer match is being chosen, as a list's row does.
+    pub(super) fn open_song(&self, t: Track) -> Action {
+        if self.transfer_pick { Action::TransferPick(t) } else { Action::Radio(t) }
     }
 
     /// Rows a click doesn't play from as a list (the queue's own): the song playing keeps its bars.
@@ -342,7 +365,7 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         }
     });
     if let Some(i) = picked {
-        acts.push(Action::Radio(Track::clone(tracks[i])));
+        acts.push(rows_ctx.open_song(Track::clone(tracks[i])));
     }
     reached_end
 }
@@ -399,9 +422,9 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
                 } else if let Some(o) = order {
                     // What's on show plays, in its order.
                     let plays: Vec<Track> = o.iter().map(|&r| tracks[r].clone()).collect();
-                    acts.push(Action::Play(plays, k));
+                    acts.push(rows.play(Action::Play(plays, k)));
                 } else {
-                    acts.push(Action::Play(tracks.to_vec(), i));
+                    acts.push(rows.play(Action::Play(tracks.to_vec(), i)));
                 }
             }
         });
@@ -755,7 +778,7 @@ fn ranked_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut
         }
     });
     if let Some(i) = picked {
-        acts.push(Action::Radio(Track::clone(tracks[i])));
+        acts.push(rows_ctx.open_song(Track::clone(tracks[i])));
     }
 }
 
@@ -835,7 +858,7 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         }
     });
     if let Some(i) = picked {
-        acts.push(Action::Radio(Track::clone(tracks[i])));
+        acts.push(rows_ctx.open_song(Track::clone(tracks[i])));
     }
 }
 
@@ -954,7 +977,8 @@ pub(super) fn page_title(ui: &mut Ui, title: &str) {
 // ------------------------------------------------------------------ search
 
 fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
-    let pick = super::transfer::pick_banner(app, ui);
+    // The pick banner draws above the page, in `page`; this page's rows pick for the match.
+    let pick = app.xfer.picking.is_some();
     if let Some(section) = app.search_all_shown() {
         search_all(app, ui, q, section, pick, now);
         return;
@@ -2077,7 +2101,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 row_drag::grip(ui, drag, list, i, t);
                 let o = rows.opts(&app.liked, t, None, true);
                 if track_row(ui, t, &o, acts).clicked() {
-                    acts.push(Action::Play(top.clone(), i));
+                    acts.push(rows.play(Action::Play(top.clone(), i)));
                 }
             });
         }
@@ -6089,6 +6113,7 @@ mod song_grid_tests {
             now: 0.0,
             hide_explicit,
             replays: false,
+            transfer_pick: false,
         }
     }
 
@@ -6144,6 +6169,44 @@ mod song_grid_tests {
         // Podcast episode shelves and shelves with every track hidden don't show Play all.
         assert!(play_all_center(&ctx, &rows_ctx, &tracks, false).is_none());
         assert!(play_all_center(&ctx, &rows_ctx, &[track("b", true)], true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod transfer_pick_tests {
+    use egui::Color32;
+
+    use super::{Rows, Action};
+    use crate::model::Target;
+    use crate::model::Track;
+
+    fn rows(transfer_pick: bool) -> Rows {
+        Rows { current: Default::default(), playing: false, accent: Color32::RED, now: 0.0, hide_explicit: false, replays: false, transfer_pick }
+    }
+
+    /// While a transfer match is chosen, a song row picks its song; the header's Play,
+    /// Resume and Radio pills don't go through rows, so they still play.
+    #[test]
+    fn only_a_song_row_picks_a_transfer_match() {
+        let track = |id: &str| Track { id: id.into(), ..Track::default() };
+        let list = vec![track("a"), track("b")];
+        match rows(true).play(Action::Play(list.clone(), 1)) {
+            Action::TransferPick(t) => assert_eq!(t.id, "b"),
+            _ => panic!("a row picks"),
+        }
+        assert!(matches!(rows(false).play(Action::Play(list.clone(), 1)), Action::Play(_, 1)));
+        assert!(matches!(rows(true).play(Action::Play(vec![], 0)), Action::Play(..)));
+        // Not a row: an album's Play and a radio still play.
+        assert!(matches!(rows(true).play(Action::PlayCollection(Target::Album("MPRE1".into()), false)), Action::PlayCollection(..)));
+        assert!(matches!(rows(true).play(Action::Radio(track("a"))), Action::Radio(_)));
+    }
+
+    /// A Home or Explore song grid's row picks too, and otherwise starts the song's radio.
+    #[test]
+    fn a_song_grid_row_picks_a_transfer_match() {
+        let t = Track { id: "c".into(), ..Track::default() };
+        assert!(matches!(rows(true).open_song(t.clone()), Action::TransferPick(p) if p.id == "c"));
+        assert!(matches!(rows(false).open_song(t), Action::Radio(p) if p.id == "c"));
     }
 }
 
