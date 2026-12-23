@@ -39,7 +39,7 @@ const HEAD_BLOCKS: usize = 2;
 /// one video) aren't kept whole. Each reader keeps a window around where it reads,
 /// `AHEAD` blocks forward (about 5 minutes at 256 kbps) and `BEHIND` back; the rest is dropped and
 /// fetched again if a seek goes back to it.
-const WINDOWED_FROM: u64 = 40 * 1024 * 1024;
+pub(crate) const WINDOWED_FROM: u64 = 40 * 1024 * 1024;
 const AHEAD: usize = 40;
 const BEHIND: usize = 8;
 const DASH_AHEAD: usize = 6;
@@ -455,6 +455,11 @@ impl Shared {
         inner.cancelled || inner.error.is_some()
     }
 
+    /// Stopped with `cancel`: skipped, or a prefetch that was superseded.
+    pub fn cancelled(&self) -> bool {
+        self.inner.lock().unwrap().cancelled
+    }
+
     fn claim(&self) -> Claim {
         let mut inner = self.inner.lock().unwrap();
         if inner.cancelled || inner.error.is_some() {
@@ -514,6 +519,12 @@ impl Shared {
         inner.refused = refused;
         drop(inner);
         self.ready.notify_all();
+    }
+
+    /// A failure handed in by a test, which never ran a download to fail.
+    #[cfg(test)]
+    pub(crate) fn fail_for_test(&self, err: &str, refused: bool) {
+        self.fail(err.into(), refused);
     }
 
     fn range(&self, idx: usize) -> (u64, u64) {

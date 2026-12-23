@@ -7,7 +7,7 @@ use egui::{Color32, Sense, Ui, pos2, vec2};
 use crate::cache::{self, Drive, Usage};
 use crate::theme;
 
-use super::{App, Dialog, Page, pages, widgets};
+use super::{App, Dialog, Page, glass, pages, widgets};
 
 // Mochy's storage palette, with light counterparts for the app's second mode: the
 // cards sit on the page's own background, so their fill is a card's rather than the
@@ -50,7 +50,7 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
     if let Some((songs, bytes)) = app.storage.take_removed() {
         app.toast(format!("Removed {songs} songs, {} freed", cache::format_size(bytes)));
     }
-    if !pages::filter_show(ui, "Storage cache disk space covers lyrics downloads remove clear junk folder") {
+    if !pages::filter_show(ui, "Storage cache disk space covers lyrics downloads remove clear junk folder keep played songs") {
         return;
     }
     let now = ui.input(|i| i.time);
@@ -111,6 +111,41 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
     if let Some(d) = ask {
         app.dialog = Some(d);
     }
+
+    // Songs kept on disk as they played (upstream #1061): the fork's standard settings
+    // rows, under the Mochy cards the rest of the page is.
+    pages::settings_card(ui, |ui| {
+        pages::setting_row(ui, "Keep played songs on disk", Some("Songs you play are kept in the cache, so playing one again doesn't download it again. Downloads still come first. Turned off, the songs kept stay until you clear the cache."), |ui| {
+            if pages::toggle(ui, &mut app.audio_cache, "Keep played songs on disk").changed() {
+                app.apply_audio_cache();
+            }
+        });
+        pages::divider(ui);
+        let gb = |g: u32| format!("{g} GB");
+        let used = match usage.as_ref() {
+            _ if busy => "Clearing…".to_owned(),
+            Some(u) => format!("{} of {} used", cache::format_size(u.kept), gb(app.audio_cache_gb)),
+            None => "Working out how much is kept…".to_owned(),
+        };
+        ui.add_enabled_ui(app.audio_cache, |ui| {
+            pages::setting_row(ui, "Space for played songs", Some(&used), |ui| {
+                let btn = pages::dropdown_button(ui, &gb(app.audio_cache_gb), 120.0, "Space for played songs");
+                glass::popup(egui::Popup::menu(&btn), |ui| {
+                    ui.set_width(120.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(4.0);
+                    for g in crate::audio_cache::CAPS_GB {
+                        if pages::option_row(ui, &gb(g), g == app.audio_cache_gb).clicked() {
+                            app.audio_cache_gb = g;
+                            app.apply_audio_cache();
+                            ui.close();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+        });
+    });
 
     ui.add_space(26.0);
     section_text(ui, "Or");

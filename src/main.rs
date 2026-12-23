@@ -18,6 +18,7 @@ mod recognize;
 mod airplay;
 mod art;
 mod audio;
+mod audio_cache;
 mod backend;
 mod bidi;
 mod cache;

@@ -22,6 +22,8 @@ const DIRS: &[&str] = &[
     "updates",
     // Error reports from versions up to 0.2.11.
     "rustypipe_reports",
+    // Songs kept on disk as they played (Settings › Storage › Keep played songs on disk).
+    crate::audio_cache::DIR,
 ];
 
 /// The folder of downloaded updates, left alone while one downloads or waits to install.
@@ -35,6 +37,8 @@ pub fn size(data_dir: &Path) -> u64 {
 /// Delete the cache, keeping downloaded updates when `keep_updates`. Files in use (the
 /// lyrics check's window, if it's open) are skipped. Returns the bytes freed.
 pub fn clear(data_dir: &Path, keep_updates: bool) -> u64 {
+    // Songs finishing now aren't written back after it.
+    crate::audio_cache::bump_epoch(data_dir);
     DIRS.iter().filter(|d| !(keep_updates && **d == UPDATES)).map(|d| clear_dir(&data_dir.join(d))).sum()
 }
 
@@ -47,6 +51,11 @@ fn dir_size(dir: &Path) -> u64 {
             _ => 0,
         })
         .sum()
+}
+
+/// The songs kept on disk (Settings › Storage › Keep played songs on disk), of the cache.
+pub fn kept_size(data_dir: &Path) -> u64 {
+    dir_size(&crate::audio_cache::dir(data_dir))
 }
 
 /// Everything in `dir`, but `dir` itself stays: what's running writes into it.
@@ -176,6 +185,8 @@ pub struct Usage {
     pub downloads: u64,
     /// Everything else in the data folder: sign-in, settings, logs, the solver.
     pub app_data: u64,
+    /// The songs kept on disk as they played (Settings › Storage), of `cache`.
+    pub kept: u64,
     /// The downloads folder this was measured with, so a new one is noticed.
     pub folder: PathBuf,
 }
@@ -231,7 +242,7 @@ fn read_usage(data_dir: &Path, downloads: &Path) -> Usage {
     } else {
         vec![Drive { label: String::new(), total, free, app: cache + app_data + songs }]
     };
-    Usage { drives, cache, downloads: songs, app_data, folder: downloads.to_owned() }
+    Usage { drives, cache, downloads: songs, app_data, kept: dir_size(&crate::audio_cache::dir(data_dir)), folder: downloads.to_owned() }
 }
 
 /// `bytes` the way Android's own storage screen writes them: powers of 1000, one
@@ -356,6 +367,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         for (path, len) in [
             ("thumbs/a", 100),
+            ("audio_cache/song.cache", 40),
             ("webview-lyrics/EBWebView/Default/Cookies", 50),
             ("updates/bitchord-setup.exe", 1000),
             ("lyrics/song.lrc", 7),
@@ -367,8 +379,8 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, vec![0u8; len]).unwrap();
         }
-        assert_eq!(size(&dir), 1150);
-        assert_eq!(clear(&dir, true), 150);
+        assert_eq!(size(&dir), 1190);
+        assert_eq!(clear(&dir, true), 190);
         assert!(dir.join("updates/bitchord-setup.exe").exists());
         assert!(dir.join("thumbs").is_dir() && !dir.join("thumbs/a").exists());
         assert!(!dir.join("webview-lyrics/EBWebView").exists());
