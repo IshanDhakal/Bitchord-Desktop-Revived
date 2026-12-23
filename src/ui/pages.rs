@@ -138,6 +138,9 @@ pub(super) struct Rows {
     replays: bool,
     /// A match for a transferred song is being chosen: a song row picks its song.
     pub(super) transfer_pick: bool,
+    /// Settings › Appearance › Artist column in song lists: on a wide list, the artists in a
+    /// column of their own.
+    pub(super) artist_column: bool,
 }
 
 impl Rows {
@@ -150,6 +153,7 @@ impl Rows {
             hide_explicit: app.hide_explicit,
             replays: app.click_replays(),
             transfer_pick: app.xfer.picking.is_some(),
+            artist_column: app.artist_column,
         }
     }
 
@@ -198,6 +202,7 @@ impl Rows {
             album_artists: false,
             hidden: false,
             replays: self.replays && self.current.is(&t.id),
+            artist_col: false,
         }
     }
 }
@@ -392,6 +397,14 @@ fn by_album_artists(song: &[Link], album: &[Link]) -> bool {
     !album.is_empty() && song.len() == album.len() && song.iter().all(|a| album.iter().any(|b| same(a, b)))
 }
 
+/// A row's artists: whether they're just the album's own (`album_artists`), and whether
+/// they get a column of their own (`artist_col`). The column is for lists of many artists'
+/// songs; an album's rows all keep them on the line under the title, features and
+/// compilations too, the same on every row.
+fn row_artists(song: &[Link], album: &[Link], column: bool) -> (bool, bool) {
+    (by_album_artists(song, album), column && album.is_empty())
+}
+
 /// A long song list; only the rows on screen are built. Clicking one plays `tracks` from it,
 /// or picks it while selecting: Ctrl-click picks one song, Shift-click a run of them.
 #[allow(clippy::too_many_arguments)]
@@ -409,10 +422,12 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
         ui.push_id(&t.id, |ui| {
             // Any song can be dragged onto a playlist in the sidebar.
             row_drag::grip(ui, drag, drag_list, i, t);
+            let (album_artists, artist_col) = row_artists(&t.artists, album_artists, rows.artist_column);
             let o = RowOpts {
                 selected: selecting.then(|| sel.rows.contains(&i)),
                 remove: own.then_some(widgets::PlaylistRemove::PageRow(i)),
-                album_artists: by_album_artists(&t.artists, album_artists),
+                album_artists,
+                artist_col,
                 ..rows.opts(liked, t, number(i, t), show_album)
             };
             let resp = arrive::item(ui, g, k, 10.0, |ui| track_row(ui, t, &o, acts));
@@ -4663,6 +4678,10 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, tr!("settings-artist-column"), Some(tr!("settings-artist-column-desc")), |ui| {
+            toggle(ui, &mut app.artist_column, tr!("settings-artist-column"));
+        });
+        divider(ui);
         setting_row(ui, tr!("settings-animated-background"), Some("The album art slowly drifts behind everything."), |ui| {
             if toggle(ui, &mut app.anim_bg, tr!("settings-animated-background")).changed() {
                 app.visual = theme::VisualPreset::Custom;
@@ -6252,7 +6271,7 @@ mod speed_dial_tests {
 
 #[cfg(test)]
 mod album_artist_tests {
-    use super::by_album_artists;
+    use super::{by_album_artists, row_artists};
     use crate::model::Link;
 
     fn names(n: &[&str]) -> Vec<Link> {
@@ -6274,6 +6293,19 @@ mod album_artist_tests {
         let linked = |id: &str| vec![Link { name: "Nova".to_owned(), id: Some(id.to_owned()) }];
         assert!(by_album_artists(&linked("UC_a"), &linked("UC_a")));
         assert!(!by_album_artists(&linked("UC_b"), &linked("UC_a")));
+    }
+
+    /// With the artist column on, an album's rows still have none, a feature's and a
+    /// compilation's too; other lists get it. (The fork's list hands the album's own
+    /// artists, or none when it isn't an album, so no-album is the empty slice.)
+    #[test]
+    fn an_albums_rows_have_no_artist_column_even_when_it_is_on() {
+        let album = names(&["Lead"]);
+        assert_eq!(row_artists(&names(&["Lead"]), &album, true), (true, false));
+        assert_eq!(row_artists(&names(&["Lead", "Guest"]), &album, true), (false, false));
+        assert_eq!(row_artists(&names(&["Someone"]), &names(&["Various Artists"]), true), (false, false));
+        assert_eq!(row_artists(&names(&["Lead", "Guest"]), &[], true), (false, true));
+        assert_eq!(row_artists(&names(&["Lead", "Guest"]), &[], false), (false, false));
     }
 }
 
@@ -6297,6 +6329,7 @@ mod song_grid_tests {
             hide_explicit,
             replays: false,
             transfer_pick: false,
+            artist_column: false,
         }
     }
 
@@ -6364,7 +6397,7 @@ mod transfer_pick_tests {
     use crate::model::Track;
 
     fn rows(transfer_pick: bool) -> Rows {
-        Rows { current: Default::default(), playing: false, accent: Color32::RED, now: 0.0, hide_explicit: false, replays: false, transfer_pick }
+        Rows { current: Default::default(), playing: false, accent: Color32::RED, now: 0.0, hide_explicit: false, replays: false, transfer_pick, artist_column: false }
     }
 
     /// While a transfer match is chosen, a song row picks its song; the header's Play,

@@ -34,7 +34,7 @@ pub const KEYS: &[&str] = &[
     "ratings_unlike_hold_ms",
     // Look
     "appearance", "theme", "font", "accent_controls", "dynamic_colours", "dynamic_playing", "anim_bg",
-    "reactive_bg", "disable_blur", "sidebar_collapsed", "reduce_motion",
+    "reactive_bg", "disable_blur", "sidebar_collapsed", "artist_column", "reduce_motion",
     "rubber_band", "cover_fx", "np_art", "np_bg", "np_vol_dial", "np_visualizer", "visual_preset",
     // Lyrics
     "show_roman", "roman_only", "show_trans", "lyrics_full_rate", "lyric_providers", "lyric_lang", "lyric_offset",

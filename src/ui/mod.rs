@@ -1066,6 +1066,8 @@ pub struct App {
     accent_controls: bool,
     /// The time left in place of the song's length beside a running time (click the time).
     time_left: bool,
+    /// On a wide song list, the artists in a column of their own instead of under the title.
+    artist_column: bool,
     /// Skip the parts of music videos SponsorBlock marks as not music.
     sponsorblock: bool,
     /// How songs run into each other, and how pausing, playing and skipping fade
@@ -1835,6 +1837,7 @@ impl App {
             reactive_bg: get("reactive_bg").is_none_or(|v| v == "1"),
             disable_blur: get("disable_blur").is_some_and(|v| v == "1"),
             time_left: get("time_left").is_some_and(|v| v == "1"),
+            artist_column: artist_column(get("artist_column").as_deref()),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
             transition: crate::transition::Settings::load(&get),
             handoff: None,
@@ -3862,6 +3865,7 @@ impl App {
         storage.set_string("source_priority", self.source_order.iter().map(|k| k.key()).collect::<Vec<_>>().join("\n"));
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("time_left", b(self.time_left));
+        storage.set_string("artist_column", b(self.artist_column));
         self.transition.save(storage);
         storage.set_string("eq", b(self.eq_on));
         storage.set_string("eq_gains", self.eq_gains.map(|g| g.to_string()).join(","));
@@ -4269,6 +4273,34 @@ fn without_urls(mut msg: String) -> String {
         msg.replace_range(start..end, "");
     }
     msg
+}
+
+/// Settings › Appearance › Artist column in song lists, from its saved key: off unless turned on.
+fn artist_column(saved: Option<&str>) -> bool {
+    saved == Some("1")
+}
+
+#[cfg(test)]
+mod artist_column_tests {
+    #[test]
+    fn the_artist_column_is_off_unless_turned_on() {
+        // Never set (a new install, or one from before the setting), and turned off.
+        assert!(!super::artist_column(None));
+        assert!(!super::artist_column(Some("0")));
+        assert!(!super::artist_column(Some("")));
+        assert!(super::artist_column(Some("1")));
+    }
+
+    #[test]
+    fn the_artist_column_is_saved_and_goes_in_a_settings_file() {
+        let src = include_str!("mod.rs");
+        assert!(src.contains(concat!("storage.set_string(\"artist_column\"", ", b(self.artist_column));")));
+        assert!(super::settings_file::KEYS.contains(&"artist_column"));
+        let text = super::settings_file::export(|k| (k == "artist_column").then(|| "1".to_owned()));
+        let back = super::settings_file::parse(&text).unwrap();
+        assert_eq!(back.get("artist_column").map(String::as_str), Some("1"));
+        assert!(super::artist_column(back.get("artist_column").map(String::as_str)));
+    }
 }
 
 #[cfg(test)]
