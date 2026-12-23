@@ -2598,7 +2598,10 @@ impl App {
         view.last_used = std::time::Instant::now();
         view.set_playing(playing);
         let (tex, colours) = view.texture(ctx, known)?;
-        if let Some(art) = colours {
+        // The backdrop's clip is a film behind frosted glass: no accent reads its
+        // colours, and the palettes keep for the sleeve's covers alone — a
+        // backdrop-only cache would only grow, one 64 × 64 art a song.
+        if let Some(art) = colours.filter(|_| !id.starts_with("lyrics:")) {
             self.clip_art.insert(id.to_owned(), art);
         }
         Some(widgets::MotionSprite { id: tex.id(), size: tex.size_vec2() })
