@@ -2,7 +2,7 @@
 //! source order (some switched off) with a per-song pick, translation language, and
 //! timing offsets. Also the smoothed clock the lyrics follow.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::lyrics::{Line, Lyrics, LyricsSet, Provider, SyncKind};
 
@@ -10,6 +10,7 @@ use crate::lyrics::{Line, Lyrics, LyricsSet, Provider, SyncKind};
 pub struct Prefs {
     pub order: Vec<(Provider, bool)>,
     pub target: String,
+    pub skip_translation: BTreeSet<&'static str>,
     pub global_offset: f32,
     pub word_trim: f32,
     pub line_trim: f32,
@@ -94,9 +95,12 @@ impl Prefs {
             order.insert(at, (*p, true));
         }
         let num = |k: &str| get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        let skipped = get("lyric_skip_languages").unwrap_or_default();
+        let skipped: BTreeSet<_> = skipped.split(',').collect();
         Self {
             order,
             target: get("lyric_lang").filter(|l| !l.is_empty()).unwrap_or_else(|| "en".into()),
+            skip_translation: source_languages().map(|(base, _)| base).filter(|base| skipped.contains(base)).collect(),
             global_offset: num("lyric_offset"),
             word_trim: num("lyric_trim_word"),
             line_trim: num("lyric_trim_line"),
@@ -119,6 +123,7 @@ impl Prefs {
         let order: Vec<String> = self.order.iter().map(|(p, on)| if *on { p.key().to_owned() } else { format!("d_{}", p.key()) }).collect();
         storage.set_string("lyric_providers", order.join(","));
         storage.set_string("lyric_lang", self.target.clone());
+        storage.set_string("lyric_skip_languages", self.skip_translation.iter().copied().collect::<Vec<_>>().join(","));
         storage.set_string("lyric_offset", format!("{:.1}", self.global_offset));
         storage.set_string("lyric_trim_word", format!("{:.1}", self.word_trim));
         storage.set_string("lyric_trim_line", format!("{:.1}", self.line_trim));
@@ -131,6 +136,14 @@ impl Prefs {
         storage.set_string("lyric_song_offsets", serde_json::to_string(&offsets).unwrap_or_default());
         let pins: BTreeMap<&String, &str> = self.pins.iter().map(|(k, p)| (k, p.key())).collect();
         storage.set_string("lyric_pins", serde_json::to_string(&pins).unwrap_or_default());
+    }
+
+    /// Only skip a language identified by the selected lyrics source.
+    pub fn skips_translation(&self, language: Option<&str>) -> bool {
+        language.is_some_and(|tag| {
+            let base = base_language(tag);
+            self.skip_translation.iter().any(|code| code.eq_ignore_ascii_case(base))
+        })
     }
 
     /// Sources that have lyrics for this song, in the listener's order (switched-off ones
@@ -183,13 +196,29 @@ pub fn usable(l: &Lyrics) -> bool {
     l.lines.iter().any(|x| !x.instrumental && !x.text.trim().is_empty())
 }
 
+fn base_language(tag: &str) -> &str {
+    let base = tag.trim().split(['-', '_']).next().unwrap_or_default();
+    // YouTube uses the older code for Hebrew.
+    if base.eq_ignore_ascii_case("iw") { "he" } else { base }
+}
+
+/// One choice per language, with a catalog code for its localized name. The fork's
+/// translation targets are the codes `content_language_name` knows; upstream takes these
+/// from the interface locales list, which this fork folds into the same set.
+pub fn source_languages() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let mut seen = BTreeSet::new();
+    LANGUAGES.iter().filter_map(move |&(code, _)| {
+        let base = base_language(code);
+        seen.insert(base).then_some((base, code))
+    })
+}
+
 /// `findBestLanguageMatch`: a translation shipped with the lyrics in the listener's language.
 pub fn shipped_translation<'a>(l: &'a Line, target: &str) -> Option<&'a str> {
-    let base = |s: &str| s.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
     l.translations
         .iter()
         .find(|(lang, _)| lang.eq_ignore_ascii_case(target))
-        .or_else(|| l.translations.iter().find(|(lang, _)| base(lang) == base(target)))
+        .or_else(|| l.translations.iter().find(|(lang, _)| base_language(lang).eq_ignore_ascii_case(base_language(target))))
         .map(|(_, t)| t.as_str())
 }
 
@@ -243,6 +272,25 @@ mod tests {
             self.0.remove(key);
         }
         fn flush(&self) {}
+    }
+
+    #[test]
+    fn translation_exceptions_follow_the_source_language_and_survive_a_restart() {
+        let mut p = Prefs::load(&|_| None);
+        assert!(!p.skips_translation(Some("de")));
+        // The fork's choices are its translation targets; Hebrew (and the `iw` code that
+        // maps to it) isn't among them, so it isn't a choice to keep here either.
+        p.skip_translation.extend(["pl", "de", "zh", "ja"]);
+        let mut storage = Strings::default();
+        p.save(&mut storage);
+        let back = Prefs::load(&|k| storage.0.get(k).cloned());
+        assert_eq!(back.skip_translation, p.skip_translation);
+        for lang in ["pl", "pl_MD", "DE-AT", "ja-JP", "zh-Hant-TW"] {
+            assert!(back.skips_translation(Some(lang)), "{lang}");
+        }
+        for lang in [None, Some(""), Some("und"), Some("fr"), Some("rom")] {
+            assert!(!back.skips_translation(lang));
+        }
     }
 
     /// The same picks and offsets save as the same text, however they were put in, and
