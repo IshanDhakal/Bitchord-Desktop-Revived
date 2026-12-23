@@ -89,7 +89,14 @@ impl<'a> GlassNumberField<'a> {
     ///
     /// Applied after the widget's own defaults, so a speed set here is kept.
     pub fn configure(mut self, f: impl FnOnce(DragValue<'a>) -> DragValue<'a> + 'a) -> Self {
-        self.configure = Some(Box::new(f));
+        let previous = self.configure.take();
+        self.configure = Some(Box::new(move |drag| {
+            let drag = match previous {
+                Some(previous) => previous(drag),
+                None => drag,
+            };
+            f(drag)
+        }));
         self
     }
 }
