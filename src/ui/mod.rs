@@ -2788,6 +2788,11 @@ impl eframe::App for App {
         // behind a backdrop that's gone.
         if !self.spotify_canvas || crate::theme::motion() <= 0.0 || !self.transfer.spotify_signed_in() {
             self.motion_views.retain(|k, _| !k.starts_with("lyrics:"));
+        } else {
+            // Eligible but unused — the panel closed on it, and with Animated
+            // covers off nothing calls the sweep in `motion_sprite` — a lyrics
+            // clip expires here the same six seconds after its last ask.
+            self.motion_views.retain(|k, v| !k.starts_with("lyrics:") || v.last_used.elapsed() < Duration::from_secs(6));
         }
         let wayland = integrations::is_wayland(frame);
         self.wayland = wayland;
