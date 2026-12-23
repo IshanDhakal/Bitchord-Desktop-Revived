@@ -2989,9 +2989,14 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
             let bp_w = BITPERFECT_SIDE * BITPERFECT_ASPECT;
             draw_bitperfect(ui, pos2(at.x + bp_w / 2.0, at.y + h / 2.0), BITPERFECT_SIDE, anim, now, glyph_ink);
             let mut x = at.x + (bp_w + BADGE_GAP) * qf;
+            // The word fades with the mark: full-width and opaque it would outstay
+            // the width the line still reserves for it, mid-handoff.
+            let word_opacity = ui.opacity();
+            ui.multiply_opacity(qf);
             if qf > 0.005 {
                 badge_word(app, ui, pos2(x, at.y + (h - g.size().y) / 2.0), &g, morph, now);
             }
+            ui.set_opacity(word_opacity);
             // While the two songs blend, the name ripples centre-outward over the mark.
             if frame.mix_fade > 0.001 {
                 let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
@@ -3038,9 +3043,14 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
                 draw_lossless_wave(ui, pos2(x + glyph_w / 2.0, at.y + h / 2.0), side, WaveAnim::Idle, now, glyph_ink);
             }
             x += (glyph_w + BADGE_GAP) * qf;
+            // The word fades with the mark: full-width and opaque it would outstay
+            // the width the line still reserves for it, mid-handoff.
+            let word_opacity = ui.opacity();
+            ui.multiply_opacity(qf);
             if qf > 0.005 {
                 badge_word(app, ui, pos2(x, at.y + (h - g.size().y) / 2.0), &g, morph, now);
             }
+            ui.set_opacity(word_opacity);
             // While the two songs blend, the name ripples centre-outward over the mark.
             if frame.mix_fade > 0.001 {
                 let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
