@@ -676,13 +676,18 @@ impl App {
                     // the lyrics panel's own ask: routed to its own map, so the
                     // sleeve's Apple-first order never hears of it
                     self.canvas_lyrics_waiting.remove(&key);
-                    match url {
-                        Some(url) => {
-                            self.canvas_lyrics_missed.remove(&key);
-                            self.canvas_lyrics.insert(key, url);
-                        }
-                        None => {
-                            self.canvas_lyrics_missed.insert(key, std::time::Instant::now());
+                    // A reply from work started before a sign-out carries no
+                    // session of its own: the backdrop ends with the sign-in, and
+                    // the map must not refill behind its back.
+                    if self.transfer.spotify_signed_in() {
+                        match url {
+                            Some(url) => {
+                                self.canvas_lyrics_missed.remove(&key);
+                                self.canvas_lyrics.insert(key, url);
+                            }
+                            None => {
+                                self.canvas_lyrics_missed.insert(key, std::time::Instant::now());
+                            }
                         }
                     }
                 } else {

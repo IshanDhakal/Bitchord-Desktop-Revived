@@ -313,6 +313,13 @@ impl Transfer {
         self.data_dir.join("webview-spotify")
     }
 
+    /// Whether the Spotify sign-in is there to ask things of — the in-memory mirror
+    /// of the vault cookie, the same read Settings offers the Canvas switch on.
+    /// `Unknown` and `Loading` count: a cookie exists, its account just isn't read.
+    pub fn spotify_signed_in(&self) -> bool {
+        matches!(*self.account.lock().unwrap(), Account::SignedIn { .. } | Account::Unknown | Account::Loading)
+    }
+
     fn cookie(&self) -> Option<String> {
         crate::vault::get(VAULT, &self.data_dir).and_then(|b| String::from_utf8(b).ok())
     }

@@ -2254,6 +2254,13 @@ impl App {
         if !self.spotify_canvas || crate::theme::motion() <= 0.0 || track.id.is_empty() {
             return None;
         }
+        // The backdrop is a signed-in ask, start to showing: a sign-out in
+        // Settings › Connections ends it at once — a cached clip is not reused, a
+        // lookup is not sent — the same session lifetime the switch's own offer
+        // lives inside.
+        if !self.transfer.spotify_signed_in() {
+            return None;
+        }
         if let Some(url) = self.canvas_lyrics.get(&track.id) {
             return Some(url.clone());
         }
