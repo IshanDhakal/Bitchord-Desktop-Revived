@@ -2397,6 +2397,8 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
     let mut age = (now - shown) as f32;
     let hold = app.toast_hold();
     let undo = app.undo.is_some();
+    // An export's toast carries the folder it saved to, as its Open folder button.
+    let folder = app.shown_folder().cloned();
     // Pointed at, it stays (and comes back if it was fading), to be read or undone.
     let over = ctx.pointer_hover_pos().zip(ctx.memory(|m| m.area_rect(egui::Id::unique("toast")))).is_some_and(|(p, r)| r.contains(p));
     if over && age > 0.25 {
@@ -2407,7 +2409,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
     }
     let t = theme::ease_out(age / 0.25) * (1.0 - ((age - hold) / 0.4).clamp(0.0, 1.0));
     let screen = ctx.content_rect();
-    let mut clicked = false;
+    let (mut clicked, mut open) = (false, false);
     egui::Area::new(egui::Id::unique("toast"))
         .order(egui::Order::Tooltip)
         .pivot(Align2::CENTER_BOTTOM)
@@ -2430,12 +2432,25 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
                             }
                             ui.painter().galley(r.min, text, color);
                             clicked = resp.clicked();
+                        } else if folder.is_some() {
+                            ui.add_space(10.0);
+                            let text = ui.painter().layout_no_wrap(tr!("nav-open-folder").to_owned(), theme::semibold(14.0), color);
+                            let (r, resp) = ui.allocate_exact_size(text.size(), Sense::click());
+                            let resp = named(resp, tr!("nav-open-folder")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.hovered() {
+                                ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, color));
+                            }
+                            ui.painter().galley(r.min, text, color);
+                            open = resp.clicked();
                         }
                     });
                 });
         });
     if clicked {
         app.actions.push(Action::Undo);
+    }
+    if open && let Some(dir) = folder {
+        crate::downloads::open_dir(&dir);
     }
     // Frames only while it fades in or out; in between it just waits.
     if (0.25..hold).contains(&age) {

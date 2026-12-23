@@ -104,6 +104,8 @@ pub enum Req {
     /// skipped. More than `LARGE_DOWNLOAD` to go asks first (`Resp::ConfirmDownload`)
     /// unless `confirmed`.
     DownloadMany { target: Option<Target>, title: String, tracks: Option<Vec<Track>>, confirmed: bool },
+    /// Save a playlist's track list to a file, in the order it's in there.
+    ExportPlaylist { id: String, title: String, format: crate::playlist_export::Format },
     /// Take one song's file out of the downloads folder, with its index entry.
     Delete { track: Track },
     Lyrics(Track),
@@ -224,6 +226,7 @@ impl Req {
             Req::SongRating { .. } => tr!("backend-rating"),
             Req::Upload(_) => "Upload",
             Req::Download { .. } | Req::DownloadMany { .. } => tr!("settings-download"),
+            Req::ExportPlaylist { .. } => tr!("dialog-export-playlist"),
             Req::Delete { .. } => tr!("widget-delete-download"),
             Req::Lyrics(_) => tr!("settings-lyrics"),
             Req::Segments { .. } => "SponsorBlock",
@@ -527,6 +530,8 @@ pub enum Resp {
     /// Upload finished: how many files went up, and which failed.
     Uploaded { done: usize, failed: Vec<String> },
     Downloaded { title: String, path: PathBuf },
+    /// A playlist saved to a file (`Req::ExportPlaylist`), at `path`.
+    PlaylistExported { title: String, path: PathBuf },
     /// A song taken out of the downloads folder, with the path it had (`None`: it was already gone).
     Deleted { id: String, title: String, path: Option<PathBuf> },
     /// Every album, playlist or selection being downloaded, after one of them moved on.
@@ -2037,6 +2042,37 @@ impl Backend {
                     Some(r) => r,
                     None => return Ok(None),
                 },
+                Req::ExportPlaylist { id, title, format } => {
+                    let name = title.clone();
+                    let picked = tokio::task::spawn_blocking(move || format.pick_path(&name)).await?;
+                    if api.epoch() != epoch {
+                        return Ok(None);
+                    }
+                    let Some(path) = picked? else {
+                        return Ok(None);
+                    };
+                    // Fetch the whole list even when the page is still filling or hiding rows.
+                    // Signed in as someone else meanwhile: neither this account's list nor
+                    // its error, nor the toast once saved, belongs to the other one. The
+                    // account rides `handle`, taken when the request was sent.
+                    let playlist = crate::playlist_export::fetch(api, &id, account.as_deref(), me, epoch).await;
+                    if api.epoch() != epoch {
+                        return Ok(None);
+                    }
+                    let mut playlist = playlist?;
+                    if playlist.title.is_empty() {
+                        playlist.title = title;
+                    }
+                    let saved = tokio::task::spawn_blocking(move || {
+                        format.save(&path, &playlist)?;
+                        Ok::<_, anyhow::Error>((playlist.title, path))
+                    }).await?;
+                    if api.epoch() != epoch {
+                        return Ok(None);
+                    }
+                    let (title, path) = saved?;
+                    Resp::PlaylistExported { title, path }
+                }
                 Req::Play { video_id, generation, at, report, song_of, song, track } => match self.start_playback(&video_id, song_of.as_ref(), song, track.as_ref(), generation, at, report).await {
                     Ok(()) => return Ok(None),
                     Err(e) => {

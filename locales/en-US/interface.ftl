@@ -66,6 +66,7 @@ ui-subscribed = Subscribed
 ui-loading = Loading…
 ui-downloaded = Downloaded
 ui-cancel-download = Cancel download
+ui-export-playlist = Export
 ui-back-normal = Back to normal
 ui-sort = Sort
 ui-sorting = Sorting…

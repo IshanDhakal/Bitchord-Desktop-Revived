@@ -404,6 +404,7 @@ impl App {
             Action::DownloadMany(target, title, tracks) => {
                 self.backend.request(Req::DownloadMany { target, title, tracks, confirmed: false });
             }
+            Action::ExportPlaylist { id, title, format } => self.backend.request(Req::ExportPlaylist { id, title, format }),
             Action::DeleteDownload(t) => self.backend.request(Req::Delete { track: t }),
             Action::CancelDownload(key) => self.backend.cancel_downloads(&key),
             Action::AddToPlaylist(tracks) => {

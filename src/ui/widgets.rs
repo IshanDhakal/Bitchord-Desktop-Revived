@@ -1258,6 +1258,37 @@ pub fn menu_choice(ui: &mut Ui, label: &str, on: bool) -> bool {
     })
 }
 
+/// A menu row with only its label: no icon, and no arrow in its place.
+pub fn menu_plain(ui: &mut Ui, label: &str) -> bool {
+    menu_row(ui, label, |_, _, _| {})
+}
+
+/// A menu row that opens `contents` beside the menu; an arrow at its end says so. Looks
+/// like [`menu_action`]'s rows, and what it opens like the menu it's in (glass.rs).
+pub fn menu_submenu(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui)) {
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::regular(14.0), theme::text());
+    // The label with room for the chevron at its end: what the menu must be wide enough for.
+    let need = text.size().x + 70.0;
+    let (id, pass) = (widest_id(ui), ui.ctx().cumulative_pass_nr());
+    ui.ctx().data_mut(|d| {
+        let widest = d.get_temp_mut_or_default::<(u64, f32)>(id);
+        *widest = (pass, if widest.0 == pass { widest.1.max(need) } else { need });
+    });
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(need), 34.0), Sense::click());
+    let response = named(response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    // A row that opens a flyout stays lit while it's open, and isn't picked itself.
+    let flyout = egui::containers::menu::SubMenu::id_from_widget_id(response.id);
+    let open = egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(flyout));
+    let lit = response.hovered() || open;
+    if lit {
+        ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.12));
+    }
+    let color = if lit { theme::text() } else { theme::text_dim() };
+    icon_at(ui, pos2(rect.right() - 18.0, rect.center().y), icon::CHEVRON_RIGHT, 14.0, color);
+    ui.painter().galley(pos2(rect.left() + 12.0, rect.center().y - text.size().y / 2.0), text, theme::text());
+    super::glass::sub_menu(ui, &response, contents);
+}
+
 /// A thin line between groups of menu rows.
 pub fn menu_divider(ui: &mut Ui) {
     ui.add_space(5.0);

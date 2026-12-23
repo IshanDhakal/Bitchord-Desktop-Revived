@@ -1516,6 +1516,17 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     if app.logged_in && !auto && !owned && save_id.is_none() {
                         ui.separator();
                     }
+                    if !is_album && !c.is_show() {
+                        widgets::menu_submenu(ui, tr!("ui-export-playlist"), |ui| {
+                            widgets::menu_body(ui, 170.0);
+                            use crate::playlist_export::Format;
+                            for (format, label) in [(Format::Csv, tr!("dialog-export-csv")), (Format::Json, tr!("dialog-export-json"))] {
+                                if widgets::menu_plain(ui, label) {
+                                    acts.push(Action::ExportPlaylist { id: id.to_owned(), title: c.title.clone(), format });
+                                }
+                            }
+                        });
+                    }
                     if widgets::menu_action(ui, Some(icon::LINK), tr!("ui-share")) {
                         acts.push(Action::Share(target.clone()));
                     }

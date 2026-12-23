@@ -33,3 +33,8 @@ dialog-add-duplicates-title = Already in the playlist
 dialog-add-anyway = Add anyway
 dialog-skip-duplicates = Skip duplicates
 lyrics-source-local-file = Local file
+
+dialog-export-playlist = Export playlist
+dialog-export-csv = Save as CSV…
+dialog-export-json = Save as JSON…
+dialog-export-extension = Use the .{ $extension } file extension for this format.

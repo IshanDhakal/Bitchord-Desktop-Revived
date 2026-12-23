@@ -497,6 +497,46 @@ fn file_stem(t: &Track) -> String {
     if clean.is_empty() { t.id.clone() } else { clean }
 }
 
+/// `name` safe as a Windows file or folder name, of at most `max` characters (and 200
+/// bytes, for Linux's 255 with room for " (2).webm.part"): none that Windows refuses, no dot or space at the end, and not a name it keeps for devices
+/// (`CON`, `NUL`, `COM1`, …). Empty when nothing's left.
+pub(crate) fn safe_name(name: &str, max: usize) -> String {
+    let clean: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
+    let mut bytes = 0;
+    let clean: String = clean.trim().chars().take(max).take_while(|c| {
+        bytes += c.len_utf8();
+        bytes <= 200
+    }).collect();
+    let clean = clean.trim_end_matches(['.', ' ']);
+    // Windows goes by the part before the first dot ("nul.m4a" is NUL too).
+    let base = clean.split('.').next().unwrap_or_default();
+    let device = base.trim_end().to_ascii_uppercase();
+    let numbered = |p: &str| {
+        device.strip_prefix(p).is_some_and(|n| {
+            let mut c = n.chars();
+            matches!((c.next(), c.next()), (Some('1'..='9' | '¹' | '²' | '³'), None))
+        })
+    };
+    match matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT") {
+        true => format!("{base}_{}", &clean[base.len()..]),
+        false => clean.to_owned(),
+    }
+}
+
+/// Open a folder, quoted so a comma in it isn't read as the end of it (explorer).
+pub fn open_dir(dir: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let dir: PathBuf = dir.components().collect();
+        let _ = std::process::Command::new("explorer").raw_arg(format!("\"{}\"", dir.display())).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = crate::open::url(dir);
+}
+
 fn tag(path: &Path, t: &Track, cover: Option<Vec<u8>>) -> anyhow::Result<()> {
     let mut tag = mp4ameta::Tag::read_from_path(path)?;
     tag.set_title(&t.title);

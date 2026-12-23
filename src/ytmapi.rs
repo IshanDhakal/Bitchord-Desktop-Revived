@@ -331,11 +331,16 @@ impl Api {
 
     /// POST `body` to `/youtubei/v1/<endpoint>`. `auth`: as the signed-in account, when
     /// there is one; otherwise anonymously as the visitor.
-    pub async fn call(&self, endpoint: &str, mut body: Value, auth: bool) -> anyhow::Result<Value> {
+    pub async fn call(&self, endpoint: &str, body: Value, auth: bool) -> anyhow::Result<Value> {
         let account = if auth { self.account() } else { None };
-        match self.call_once(endpoint, &mut body, account.as_deref(), false).await {
+        self.call_with(endpoint, body, account.as_deref()).await
+    }
+
+    /// Like `call`, as `account` (`None`: anonymously) whoever is signed in by now.
+    pub async fn call_with(&self, endpoint: &str, mut body: Value, account: Option<&Session>) -> anyhow::Result<Value> {
+        match self.call_once(endpoint, &mut body, account, false).await {
             Err(e) if account.is_none() && is_retryable(&e) => self.retry_anonymous(endpoint, &mut body, e).await,
-            Err(e) if account.is_some() && is_signed_in_retryable(&e) => self.retry_signed_in(endpoint, &mut body, account.as_deref(), e, true).await,
+            Err(e) if account.is_some() && is_signed_in_retryable(&e) => self.retry_signed_in(endpoint, &mut body, account, e, true).await,
             r => r,
         }
     }
