@@ -1019,7 +1019,14 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
     let h = if active.is_some() { 1.0 } else { h };
     let mut play_hit = false;
     if h > 0.01 {
-        let center = img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h));
+        // A round card's button sits on the circle's diagonal, far enough in that the
+        // whole button stays inside it; a square one's rises into its corner.
+        let center = if c.round {
+            let d = (img.width().min(img.height()) / 2.0 - 22.0 - 6.0).max(0.0);
+            img.center() + Vec2::splat(d * std::f32::consts::FRAC_1_SQRT_2) + vec2(0.0, 8.0 * (1.0 - h))
+        } else {
+            img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h))
+        };
         let prect = Rect::from_center_size(center, Vec2::splat(44.0));
         let p = ui.interact(prect, resp.id.with("play"), Sense::click());
         let playing = active == Some(true);
