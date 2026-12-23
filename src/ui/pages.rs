@@ -356,7 +356,8 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
                 ui.vertical(|ui| {
                     for (i, t) in col.iter().enumerate() {
                         let o = rows_ctx.opts(liked, t, None, false);
-                        if arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                        let resp = arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts));
+                        if widgets::row_activated(ui, &resp, rows_ctx.transfer_pick) {
                             picked = Some(c * rows + i);
                         }
                     }
@@ -397,7 +398,6 @@ fn by_album_artists(song: &[Link], album: &[Link]) -> bool {
 fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], order: Option<&[usize]>, show_album: bool, number: impl Fn(usize, &Track) -> Option<usize>, cx: ListCtx, drag: &mut Option<row_drag::RowDrag>, drag_list: egui::Id, acts: &mut Vec<Action>) {
     let ListCtx { sel, page, own, album_artists } = cx;
     let selecting = sel.on(page);
-    let mods = ui.input(|i| i.modifiers);
     let count = order.map_or(tracks.len(), |o| o.len());
     let height = count as f32 * widgets::ROW_H + count.saturating_sub(1) as f32 * ui.spacing().item_spacing.y;
     let g = arrive::group_in(ui, ("list", page), height);
@@ -415,11 +415,11 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
                 album_artists: by_album_artists(&t.artists, album_artists),
                 ..rows.opts(liked, t, number(i, t), show_album)
             };
-            if arrive::item(ui, g, k, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
-                if selecting || mods.command || mods.shift {
-                    // A run of picks is of the rows on show, in their order on screen.
-                    sel.pick(page, i, mods.shift, order);
-                } else if let Some(o) = order {
+            let resp = arrive::item(ui, g, k, 10.0, |ui| track_row(ui, t, &o, acts));
+            // A run of picks is of the rows on show, in their order on screen.
+            let click = widgets::row_click(ui, &resp, rows.transfer_pick, selecting, sel.active);
+            if sel.click(page, i, order, click) {
+                if let Some(o) = order {
                     // What's on show plays, in its order.
                     let plays: Vec<Track> = o.iter().map(|&r| tracks[r].clone()).collect();
                     acts.push(rows.play(Action::Play(plays, k)));
@@ -854,7 +854,8 @@ fn ranked_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut
                         // the rank, not a track number: 1 to 20 in front of each song
                         let o = rows_ctx.opts(liked, t, Some(c * 3 + i + 1), false);
                         let o = RowOpts { rank: true, ..o };
-                        if arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                        let resp = arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts));
+                        if widgets::row_activated(ui, &resp, rows_ctx.transfer_pick) {
                             picked = Some(c * 3 + i);
                         }
                     }
@@ -929,7 +930,8 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
                             crate::recommend::Mixed::Song(song) => {
                                 let t = tracks[*song];
                                 let o = rows_ctx.opts(liked, t, None, false);
-                                if arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                                let resp = arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts));
+                                if widgets::row_activated(ui, &resp, rows_ctx.transfer_pick) {
                                     picked = Some(*song);
                                 }
                             }
@@ -1199,7 +1201,8 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                     row_drag::grip(ui, drag, ids("songs"), i, t);
                     // The album beside the artist, as every other song row shows it.
                     let o = RowOpts { pick, ..rows.opts(liked, t, None, true) };
-                    if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                    let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+                    if widgets::row_activated(ui, &resp, pick) {
                         acts.push(play(t));
                     }
                 });
@@ -1224,7 +1227,8 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             ui.push_id(("videos", i), |ui| {
                 row_drag::grip(ui, drag, ids("videos"), i, t);
                 let o = RowOpts { pick, ..rows.opts(liked, t, None, false) };
-                if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+                if widgets::row_activated(ui, &resp, pick) {
                     acts.push(play(t));
                 }
             });
@@ -1242,7 +1246,8 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             ui.push_id(("more", i), |ui| {
                 row_drag::grip(ui, drag, ids("more"), i, t);
                 let o = RowOpts { pick, ..rows.opts(liked, t, None, true) };
-                if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+                if widgets::row_activated(ui, &resp, pick) {
                     acts.push(play(t));
                 }
             });
@@ -1263,7 +1268,8 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             ui.push_id(("episodes", i), |ui| {
                 row_drag::grip(ui, drag, ids("episodes"), i, t);
                 let o = RowOpts { pick, ..rows.opts(liked, t, None, false) };
-                if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+                if widgets::row_activated(ui, &resp, pick) {
                     // An episode plays alone: a radio from it would queue songs after it.
                     acts.push(match play(t) {
                         Action::Radio(t) => Action::Play(vec![t], 0),
@@ -1401,7 +1407,8 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
         ui.push_id(i, |ui| {
             row_drag::grip(ui, drag, list, i, t);
             let o = RowOpts { pick, ..rows.opts(liked, t, None, section == SearchSection::Songs) };
-            if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+            let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+            if widgets::row_activated(ui, &resp, pick) {
                 acts.push(search_play(t, pick, &current));
             }
         });
@@ -2185,7 +2192,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             ui.push_id(i, |ui| {
                 row_drag::grip(ui, drag, list, i, t);
                 let o = rows.opts(&app.liked, t, None, true);
-                if track_row(ui, t, &o, acts).clicked() {
+                let resp = track_row(ui, t, &o, acts);
+                if widgets::row_activated(ui, &resp, rows.transfer_pick) {
                     acts.push(rows.play(Action::Play(top.clone(), i)));
                 }
             });
@@ -3310,6 +3318,10 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         divider(ui);
         setting_row(ui, tr!("settings-resume-on-open"), Some(tr!("settings-resume-on-open-desc")), |ui| {
             toggle(ui, &mut app.resume_on_open, tr!("settings-resume-on-open"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-double-click-play"), Some(tr!("settings-double-click-play-desc")), |ui| {
+            toggle(ui, &mut app.double_click_to_play, tr!("settings-double-click-play"));
         });
         divider(ui);
         let bp = app.bit_perfect_active();

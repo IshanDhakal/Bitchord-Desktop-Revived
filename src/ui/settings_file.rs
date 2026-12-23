@@ -18,7 +18,7 @@ pub const MAX_BYTES: u64 = 1 << 20;
 /// The preferences a settings file holds, by their key in the app's saved settings.
 pub const KEYS: &[&str] = &[
     // Playback
-    "autoplay", "resume_on_open", "normalize", "log_volume", "volume_step", "skip_silence",
+    "autoplay", "double_click_to_play", "resume_on_open", "normalize", "log_volume", "volume_step", "skip_silence",
     "high_quality", "backup_stream", "local_network", "play_songs", "show_video", "video_quality",
     "video_fill", "ambient_light", "animated_covers", "sponsorblock", "time_left", "lock_volume",
     "disable_direct_stream", "show_nerd_stats", "eq", "eq_gains", "eq_no_clip", "tempo", "keep_pitch",

@@ -2263,7 +2263,6 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
     // Picking songs out of the queue: checkboxes lead the rows, clicks pick (Shift-click a
     // run of them), and a bar below takes what the picks are for.
     let picking = app.queue.sel.on;
-    let mods = ui.input(|i| i.modifiers);
     let start = app.queue.index.unwrap_or(0);
     // Above the list, so they stay in sight however far up it's scrolled.
     playing_from(app, ui);
@@ -2293,7 +2292,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
             let lists = &app.lists;
             let known: Vec<Option<std::sync::Arc<super::queue::Row>>> = (0..app.queue.tracks.len()).map(|i| app.queue.row(i)).collect();
             let own = |i: usize| known.get(i).cloned().flatten().filter(|r| editing && super::collections::own_row_in(lists, deleting.as_deref(), r).is_some());
-            let (queue, liked, acts, has_current, drag, picks, picked_click) = (&app.queue.tracks, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag, &app.queue.sel.rows, &mut picked_click);
+            let (queue, liked, acts, has_current, drag, sel, picked_click) = (&app.queue.tracks, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag, &app.queue.sel, &mut picked_click);
             // Songs can be dragged into another order, those played too, as in YouTube
             // Music's queue, and songs dragged in from other lists land where they're let
             // go; in a room only the host drives, that's the relay's to say. Not while
@@ -2309,17 +2308,18 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                 }
                 let remove = own(i).map(widgets::PlaylistRemove::Queued);
                 let queue_remove = (!current && drag.is_none() && !picking).then_some(i);
-                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, queue_remove, selected: picking.then(|| picks.contains(&i)), hidden: app.hidden_tracks.contains(&t.id), ..rows.opts(liked, t, None, false) };
+                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, queue_remove, selected: picking.then(|| sel.rows.contains(&i)), hidden: app.hidden_tracks.contains(&t.id), ..rows.opts(liked, t, None, false) };
                 let resp = widgets::track_row(ui, t, &o, acts);
-                if resp.clicked() {
-                    if picking || mods.command || mods.shift {
-                        // Ctrl-click picks one, Shift-click a run of them, a plain one while
-                        // picking toggles: the playing row picks like the rest.
-                        *picked_click = Some((i, mods.shift));
-                    } else {
-                        // The playing row pauses/resumes instead of doing nothing.
-                        acts.push(if current { Action::TogglePlay } else { Action::QueueJump(i) });
-                    }
+                // Ctrl-click picks one, Shift-click a run of them, a plain one while picking
+                // toggles, and with Double-click to play picks it alone: the playing row picks
+                // like the rest.
+                let click = widgets::row_click(ui, &resp, false, picking, sel.mode);
+                if let Some(pick) = click.pick {
+                    *picked_click = Some((i, pick));
+                }
+                if click.play {
+                    // The playing row pauses/resumes instead of doing nothing.
+                    acts.push(if current { Action::TogglePlay } else { Action::QueueJump(i) });
                 }
                 if !current && drag.is_none() && !picking && ui.rect_contains_pointer(Rect::from_min_max(resp.rect.min, pos2(resp.rect.right() + 42.0, resp.rect.bottom()))) {
                     // The remove ✗, in the length's place — the length makes way for it
@@ -2346,8 +2346,8 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
             }
         });
     });
-    if let Some((i, range)) = picked_click {
-        app.queue.sel.pick(i, range);
+    if let Some((i, pick)) = picked_click {
+        app.queue.sel.click(i, pick);
     }
     if picking {
         pick_bar(app, ui.ctx(), ui.max_rect(), salt);
