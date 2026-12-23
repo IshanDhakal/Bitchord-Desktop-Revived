@@ -2434,7 +2434,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
             let known: Vec<Option<std::sync::Arc<super::queue::Row>>> = (0..app.queue.tracks.len()).map(|i| app.queue.row(i)).collect();
             let own = |i: usize| known.get(i).cloned().flatten().filter(|r| editing && super::collections::own_row_in(lists, deleting.as_deref(), r).is_some());
             let (queue, liked, acts, has_current, drag, sel, picked_click) = (&app.queue.tracks, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag, &app.queue.sel, &mut picked_click);
-            let dur_col = widgets::list_dur_col(queue.iter());
+            let dur_w = widgets::list_dur_w(queue.iter());
             // Songs can be dragged into another order, those played too, as in YouTube
             // Music's queue, and songs dragged in from other lists land where they're let
             // go; in a room only the host drives, that's the relay's to say. Not while
@@ -2450,7 +2450,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                 }
                 let remove = own(i).map(widgets::PlaylistRemove::Queued);
                 let queue_remove = (!current && drag.is_none() && !picking).then_some(i);
-                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, queue_remove, dur_col, selected: picking.then(|| sel.rows.contains(&i)), hidden: app.hidden_tracks.contains(&t.id), ..rows.opts(liked, t, None, false) };
+                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, queue_remove, dur_w, selected: picking.then(|| sel.rows.contains(&i)), hidden: app.hidden_tracks.contains(&t.id), ..rows.opts(liked, t, None, false) };
                 let resp = widgets::track_row(ui, t, &o, acts);
                 // Ctrl-click picks one, Shift-click a run of them, a plain one while picking
                 // toggles, and with Double-click to play picks it alone: the playing row picks
