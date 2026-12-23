@@ -2257,9 +2257,6 @@ impl App {
     /// [`Self::motion_sprite`].
     pub(super) fn lyrics_canvas(&mut self, track: &crate::model::Track) -> Option<String> {
         if !self.spotify_canvas || crate::theme::motion() <= 0.0 || track.id.is_empty() {
-            // the clip a showing backdrop would have asked for goes with the ask:
-            // the sweep below only runs while something wants a decoder
-            self.motion_views.retain(|k, _| !k.starts_with("lyrics:"));
             return None;
         }
         // The backdrop is a signed-in ask, start to showing: a sign-out in
@@ -2267,8 +2264,6 @@ impl App {
         // lookup is not sent — the same session lifetime the switch's own offer
         // lives inside.
         if !self.transfer.spotify_signed_in() {
-            // the decoder goes with the backdrop it was showing for
-            self.motion_views.retain(|k, _| !k.starts_with("lyrics:"));
             return None;
         }
         if let Some(url) = self.canvas_lyrics.get(&track.id) {
@@ -2786,6 +2781,14 @@ impl eframe::App for App {
             });
         }
         transfer::poll(self, ctx, now);
+        // A lyrics clip a backdrop can no longer take retires here, not in the
+        // draw path: the panel that showed it may already be closed, and the
+        // sweep inside `motion_sprite` only runs while something else wants a
+        // decoder — Animated covers off with it, the decoder would loop on
+        // behind a backdrop that's gone.
+        if !self.spotify_canvas || crate::theme::motion() <= 0.0 || !self.transfer.spotify_signed_in() {
+            self.motion_views.retain(|k, _| !k.starts_with("lyrics:"));
+        }
         let wayland = integrations::is_wayland(frame);
         self.wayland = wayland;
         if crate::deeplink::take_show() {

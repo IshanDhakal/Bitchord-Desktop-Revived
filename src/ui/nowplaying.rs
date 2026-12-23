@@ -2712,6 +2712,11 @@ fn paint_shine_word(ui: &Ui, at: Pos2, g: &std::sync::Arc<egui::Galley>, now: f6
     // the resting word, then the band's strips over it
     ui.painter().galley_with_override_text_color(at, g.clone(), Color32::from_white_alpha(140));
     if peak + ramp <= 0.0 || peak - ramp >= w {
+        // the band is out of the word: with the resting glyphs asking for no frames
+        // of their own, the next frame it owes is its return, and this is what
+        // brings it back on time
+        let wait = (if peak + ramp <= 0.0 { 0.15 - u } else { 1.15 - u }) * 3.0;
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(f64::from(wait.max(0.0))));
         return;
     }
     const STRIPS: usize = 12;
