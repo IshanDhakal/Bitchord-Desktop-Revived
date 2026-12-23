@@ -2245,7 +2245,7 @@ impl App {
         None
     }
 
-    /// The playing song's Spotify canvas for the lyrics panel's backdrop
+    /// The lyrics panel's own song's Spotify canvas backdrop
     /// (BitChord-PC's `useCanvas`): looked up only where it can be shown — the
     /// Spotify setting on, no reduced motion — whatever Apple found for the sleeve,
     /// and once per song with a miss remembered for ten minutes. The clip's URL

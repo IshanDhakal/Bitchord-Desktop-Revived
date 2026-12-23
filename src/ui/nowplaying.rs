@@ -1569,7 +1569,9 @@ fn playing(app: &App) -> bool {
 /// in. The clip's clock follows the music (see `motion_sprite`), and its ask is
 /// gated by the setting and Reduce motion ([`App::lyrics_canvas`]).
 fn canvas_backdrop(app: &mut App, ui: &mut Ui, rect: Rect) {
-    let Some(track) = app.current().cloned() else { return };
+    // The song the lyrics belong to: a handoff's first half still shows the
+    // outgoing song, and the incoming clip must not paint behind its words.
+    let Some(track) = app.shown().cloned() else { return };
     let Some(url) = app.lyrics_canvas(&track) else { return };
     // the quarter-size decode, its blur 3 px wide in the frame's own pixels: about
     // 12 px once scaled up four-fold
