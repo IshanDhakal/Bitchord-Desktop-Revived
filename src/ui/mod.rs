@@ -965,6 +965,17 @@ pub struct App {
     canvas_missed: std::collections::HashMap<String, std::time::Instant>,
     /// Spotify canvas lookups already in flight.
     canvas_waiting: std::collections::HashSet<String>,
+    /// Spotify's canvas for the song, asked for the lyrics panel's backdrop alone —
+    /// looked up whatever Apple's sleeve found, the way BitChord-PC's LyricsPanel
+    /// reads it, and remembered separately from the sleeve's own map.
+    canvas_lyrics: std::collections::HashMap<String, String>,
+    /// Lyrics canvas lookups already in flight.
+    canvas_lyrics_waiting: std::collections::HashSet<String>,
+    /// Songs the lyrics canvas had nothing for, and when: asked again after a while.
+    canvas_lyrics_missed: std::collections::HashMap<String, std::time::Instant>,
+    /// Lyrics canvas asks that broke, and when: a brief backoff, not an absence —
+    /// the song might have a canvas the moment the breakage heals.
+    canvas_lyrics_failed: std::collections::HashMap<String, std::time::Instant>,
     /// The song whose album was last asked for (`ask_album`): once a play.
     album_asked: Option<String>,
 
@@ -1159,6 +1170,9 @@ pub struct App {
     /// Settings › Appearance: the covers Apple Music moves (where it has a clip for the
     /// song or its album) move here too, in Now playing and on artist pages.
     animated_covers: bool,
+    /// Settings › Connections: Spotify's canvas behind the lyrics panel, once signed
+    /// in to Spotify (BitChord-PC's CanvasToggle).
+    spotify_canvas: bool,
     /// Settings › Appearance › Visual preset: which bundle set the visual settings, so
     /// the dropdown can say so until one of them is changed by hand.
     visual: theme::VisualPreset,
@@ -1839,6 +1853,10 @@ impl App {
             canvas_apple_waiting: Default::default(),
             canvas_missed: Default::default(),
             canvas_waiting: Default::default(),
+            canvas_lyrics: Default::default(),
+            canvas_lyrics_waiting: Default::default(),
+            canvas_lyrics_missed: Default::default(),
+            canvas_lyrics_failed: Default::default(),
             album_asked: None,
             motion_views: Default::default(),
             signature_api: get("signature_api").unwrap_or_default(),
@@ -1916,6 +1934,7 @@ impl App {
             np_visualizer: visualizer::Style::from_key(&get("np_visualizer").unwrap_or_default()),
             visualizer: Default::default(),
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
+            spotify_canvas: get("spotify_canvas").is_none_or(|v| v == "1"),
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
             rubber_band: get("rubber_band").is_none_or(|v| v == "1"),
@@ -2414,7 +2433,7 @@ impl App {
         // owning on the one frame a lookup is started.
         let id = track.id.as_str();
         if let Some(url) = self.canvas_covers.get(id).cloned() {
-            let sprite = self.motion_sprite(ctx, id, &url, max_width)?;
+            let sprite = self.motion_sprite(ctx, id, &url, max_width, 0)?;
             if self.current_id() == Some(id) {
                 self.clip_shown = true;
                 if self.clip_leads.as_deref() != Some(id) && self.clip_art.contains_key(id) {
@@ -2441,7 +2460,42 @@ impl App {
         if !self.canvas_waiting.contains(id) {
             self.canvas_waiting.insert(id.to_owned());
             let artist = track.artists.first().map(|a| a.name.clone()).unwrap_or_else(|| track.artist_line());
-            self.backend.request(Req::SpotifyCanvas { key: track.id.clone(), title: track.title.clone(), artist, duration_ms: track.duration.map(|d| d as u64 * 1000) });
+            self.backend.request(Req::SpotifyCanvas { key: track.id.clone(), title: track.title.clone(), artist, duration_ms: track.duration.map(|d| d as u64 * 1000), lyrics: false });
+        }
+        None
+    }
+
+    /// The lyrics panel's own song's Spotify canvas backdrop
+    /// (BitChord-PC's `useCanvas`): looked up only where it can be shown — the
+    /// Spotify setting on, no reduced motion — whatever Apple found for the sleeve,
+    /// and once per song, with a miss remembered for ten minutes and a broken ask
+    /// for one. The clip's URL once one is known; the panel hands it to
+    /// [`Self::motion_sprite`].
+    pub(super) fn lyrics_canvas(&mut self, track: &crate::model::Track) -> Option<String> {
+        if !self.spotify_canvas || crate::theme::motion() <= 0.0 || track.id.is_empty() {
+            return None;
+        }
+        // The backdrop is a signed-in ask, start to showing: a sign-out in
+        // Settings › Connections ends it at once — a cached clip is not reused, a
+        // lookup is not sent — the same session lifetime the switch's own offer
+        // lives inside.
+        if !self.transfer.spotify_session() {
+            return None;
+        }
+        if let Some(url) = self.canvas_lyrics.get(&track.id) {
+            return Some(url.clone());
+        }
+        if self.canvas_lyrics_missed.get(&track.id).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(600)) {
+            return None;
+        }
+        // a failed ask waits a minute, not ten: whatever broke may heal
+        if self.canvas_lyrics_failed.get(&track.id).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60)) {
+            return None;
+        }
+        if !self.canvas_lyrics_waiting.contains(&track.id) {
+            self.canvas_lyrics_waiting.insert(track.id.clone());
+            let artist = track.artists.first().map(|a| a.name.clone()).unwrap_or_else(|| track.artist_line());
+            self.backend.request(Req::SpotifyCanvas { key: track.id.clone(), title: track.title.clone(), artist, duration_ms: track.duration.map(|d| d as u64 * 1000), lyrics: true });
         }
         None
     }
@@ -2512,7 +2566,7 @@ impl App {
 
     /// The newest frame of a motion clip, started the first time it's seen. The decoders
     /// on screen are capped so old pages don't leave threads behind.
-    fn motion_sprite(&mut self, ctx: &egui::Context, id: &str, url: &str, max_width: u32) -> Option<widgets::MotionSprite> {
+    fn motion_sprite(&mut self, ctx: &egui::Context, id: &str, url: &str, max_width: u32, blur: usize) -> Option<widgets::MotionSprite> {
         // Never decode wider than the player's sleeve needs; frames and textures are
         // sized by this, so it bounds the whole feature's memory.
         let max_width = max_width.clamp(64, 640);
@@ -2532,7 +2586,7 @@ impl App {
             // Apple's clips arrive as an HLS master playlist; Spotify's canvases are
             // one plain mp4, which decodes through its own download path.
             let is_mp4 = url.split(['?', '#']).next().is_some_and(|p| p.to_ascii_lowercase().ends_with(".mp4"));
-            let motion = if is_mp4 { crate::motion::play_mp4(ctx, url, max_width) } else { crate::motion::play(ctx, url, max_width) };
+            let motion = if is_mp4 { crate::motion::play_mp4(ctx, url, max_width, blur) } else { crate::motion::play(ctx, url, max_width) };
             self.motion_views.insert(id.to_owned(), MotionView::new(motion, max_width));
         }
         // The clip's clock follows the music: paused, the cover holds still.
@@ -2544,7 +2598,10 @@ impl App {
         view.last_used = std::time::Instant::now();
         view.set_playing(playing);
         let (tex, colours) = view.texture(ctx, known)?;
-        if let Some(art) = colours {
+        // The backdrop's clip is a film behind frosted glass: no accent reads its
+        // colours, and the palettes keep for the sleeve's covers alone — a
+        // backdrop-only cache would only grow, one 64 × 64 art a song.
+        if let Some(art) = colours.filter(|_| !id.starts_with("lyrics:")) {
             self.clip_art.insert(id.to_owned(), art);
         }
         Some(widgets::MotionSprite { id: tex.id(), size: tex.size_vec2() })
@@ -3178,6 +3235,19 @@ impl eframe::App for App {
         }
         self.settings_file_picked(ctx, frame);
         transfer::poll(self, ctx, now);
+        // A lyrics clip a backdrop can no longer take retires here, not in the
+        // draw path: the panel that showed it may already be closed, and the
+        // sweep inside `motion_sprite` only runs while something else wants a
+        // decoder — Animated covers off with it, the decoder would loop on
+        // behind a backdrop that's gone.
+        if !self.spotify_canvas || crate::theme::motion() <= 0.0 || !self.transfer.spotify_session() {
+            self.motion_views.retain(|k, _| !k.starts_with("lyrics:"));
+        } else {
+            // Eligible but unused — the panel closed on it, and with Animated
+            // covers off nothing calls the sweep in `motion_sprite` — a lyrics
+            // clip expires here the same six seconds after its last ask.
+            self.motion_views.retain(|k, v| !k.starts_with("lyrics:") || v.last_used.elapsed() < Duration::from_secs(6));
+        }
         let wayland = integrations::is_wayland(frame);
         self.wayland = wayland;
         if crate::deeplink::take_show() {
@@ -3948,6 +4018,7 @@ impl App {
             storage.set_string("disable_blur", b(self.disable_blur));
         }
         storage.set_string("animated_covers", b(self.animated_covers));
+        storage.set_string("spotify_canvas", b(self.spotify_canvas));
         storage.set_string("signature_api", self.signature_api.clone());
         let hires_source = dedupe_hires(self.hires_sources.iter().map(String::as_str)).join("\n");
         let hires_disabled: Vec<&str> = self.hires_sources.iter().enumerate().filter(|(i, _)| !self.hires_enabled.get(*i).copied().unwrap_or(true)).map(|(_, s)| s.trim()).filter(|s| !s.is_empty()).collect();

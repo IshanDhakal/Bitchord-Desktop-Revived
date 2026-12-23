@@ -333,7 +333,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
                             dim(ui, tr!("transfer-loading-library"));
                         });
                     }
-                    Account::SignedOut | Account::Failed(_) => {
+                    Account::SignedOut | Account::Failed(_) | Account::Rejected(_) => {
                         dim(ui, "Sign in to Spotify to pick from your playlists and Liked Songs. Public playlists work without signing in: paste a link below.");
                     }
                 }
@@ -789,7 +789,7 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
         Account::Unknown | Account::Loading => (tr!("transfer-spotify-account").to_owned(), tr!("transfer-checking-sign-in").to_owned()),
         Account::SignedOut if compact => (tr!("settings-not-signed-in").to_owned(), tr!("transfer-private-sign-in").to_owned()),
         Account::SignedOut => (tr!("transfer-spotify-account").to_owned(), "Not signed in. Needed for Liked Songs and private playlists; public playlists work without it.".to_owned()),
-        Account::Failed(e) => (tr!("transfer-spotify-account").to_owned(), e.clone()),
+        Account::Failed(e) | Account::Rejected(e) => (tr!("transfer-spotify-account").to_owned(), e.clone()),
     };
     let signed_in = matches!(account, Account::SignedIn { .. } | Account::Unknown | Account::Loading);
     setting_row(ui, &title, Some(&desc), |ui| {

@@ -78,6 +78,17 @@ impl App {
             self.clip_art.retain(|id, _| self.motion_views.contains_key(id));
             self.canvas_apple_done.clear();
         }
+        if self.canvas_lyrics_missed.len() > 512 {
+            self.canvas_lyrics_missed
+                .retain(|_, t| t.elapsed() < std::time::Duration::from_secs(600));
+        }
+        if self.canvas_lyrics_failed.len() > 512 {
+            self.canvas_lyrics_failed
+                .retain(|_, t| t.elapsed() < std::time::Duration::from_secs(60));
+        }
+        if self.canvas_lyrics.len() > 512 {
+            self.canvas_lyrics.clear();
+        }
         // Sorted playlists load again when it's time, for their new order. One whose load
         // ended without its first page (it failed) stops waiting, so Sort comes back.
         let mut due = Vec::new();
@@ -740,15 +751,43 @@ impl App {
                     }
                 }
             }
-            Resp::SpotifyCanvas { key, url } => {
-                self.canvas_waiting.remove(&key);
-                match url {
-                    Some(url) => {
-                        self.canvas_missed.remove(&key);
-                        self.canvas_covers.insert(key, url);
+            Resp::SpotifyCanvas { key, url, lyrics, failed } => {
+                if lyrics {
+                    // the lyrics panel's own ask: routed to its own map, so the
+                    // sleeve's Apple-first order never hears of it
+                    self.canvas_lyrics_waiting.remove(&key);
+                    // A reply from work started before a sign-out carries no
+                    // session of its own: the backdrop ends with the sign-in, and
+                    // the map must not refill behind its back.
+                    if self.transfer.spotify_session() {
+                        match (url, failed) {
+                            (Some(url), _) => {
+                                self.canvas_lyrics_missed.remove(&key);
+                                self.canvas_lyrics_failed.remove(&key);
+                                self.canvas_lyrics.insert(key, url);
+                            }
+                            // the song has no canvas — an answer, held for ten minutes
+                            (None, false) => {
+                                self.canvas_lyrics_failed.remove(&key);
+                                self.canvas_lyrics_missed.insert(key, std::time::Instant::now());
+                            }
+                            // the ask itself broke — a backoff, not an absence
+                            (None, true) => {
+                                self.canvas_lyrics_missed.remove(&key);
+                                self.canvas_lyrics_failed.insert(key, std::time::Instant::now());
+                            }
+                        }
                     }
-                    None => {
-                        self.canvas_missed.insert(key, std::time::Instant::now());
+                } else {
+                    self.canvas_waiting.remove(&key);
+                    match url {
+                        Some(url) => {
+                            self.canvas_missed.remove(&key);
+                            self.canvas_covers.insert(key, url);
+                        }
+                        None => {
+                            self.canvas_missed.insert(key, std::time::Instant::now());
+                        }
                     }
                 }
             }

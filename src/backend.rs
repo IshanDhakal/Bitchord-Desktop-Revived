@@ -137,7 +137,9 @@ pub enum Req {
     /// its release, with the lookup and its answer cached on disk.
     Canvas { track: Track },
     /// Spotify's canvas for the playing song; `key` is what the UI asked for.
-    SpotifyCanvas { key: String, title: String, artist: String, duration_ms: Option<u64> },
+    /// `lyrics` asks for the panel behind the lyrics rather than the sleeve's
+    /// fallback — the answer is routed to its own map.
+    SpotifyCanvas { key: String, title: String, artist: String, duration_ms: Option<u64>, lyrics: bool },
     /// A handwritten signature for `name` from the service at `endpoint`; `key` is
     /// what the UI asked for.
     ArtistSignature { key: String, endpoint: String, name: String },
@@ -628,7 +630,7 @@ pub enum Resp {
     /// song to Spotify's canvas then.
     CanvasUrl { id: String, url: Option<String> },
     /// Spotify's canvas for the playing song; `key` is what the UI asked it for.
-    SpotifyCanvas { key: String, url: Option<String> },
+    SpotifyCanvas { key: String, url: Option<String>, lyrics: bool, failed: bool },
     /// A signature for an artist, already whitened for the header.
     ArtistSignature { key: String, signature: Option<crate::artist_signature::Signature> },
     Radio { seed: String, tracks: Vec<Track>, autoplay: bool },
@@ -1516,21 +1518,32 @@ impl Backend {
 
     /// The playing song's canvas (Spotify's own looping cover video), the way the web
     /// player looks it up: search the song, take the best match, ask for its clip.
-    /// Answered once per song; asked again only after the cache is dropped.
-    pub(crate) async fn spotify_canvas(&self, key: &str, title: &str, artist: &str, duration_ms: Option<u64>) -> Option<String> {
+    /// Answered once per song; asked again only after the cache is dropped. A miss
+    /// is an answer the cache may hold; a failed attempt is not — the sleeve, the
+    /// lyrics backdrop and Discord share this cache, and one consumer's broken
+    /// sign-in or flaky search must not tell the others the song has no canvas.
+    /// The Err goes to the caller to tell apart from a miss.
+    pub(crate) async fn spotify_canvas(&self, key: &str, title: &str, artist: &str, duration_ms: Option<u64>) -> anyhow::Result<Option<String>> {
         // Player and Discord may ask about the same song on the same frame.
         let mut cache = self.canvas_cache.lock().await;
         if let Some(hit) = cache.get(key) {
-            return hit.clone();
+            return Ok(hit.clone());
         }
-        let hit = self.spotify_canvas_inner(title, artist, duration_ms).await;
-        cache.insert(key, hit.clone());
-        hit
+        match self.spotify_canvas_inner(title, artist, duration_ms).await {
+            Ok(hit) => {
+                cache.insert(key, hit.clone());
+                Ok(hit)
+            }
+            Err(e) => {
+                log::info!("canvas: {e:#}");
+                Err(e)
+            }
+        }
     }
 
-    async fn spotify_canvas_inner(&self, title: &str, artist: &str, duration_ms: Option<u64>) -> Option<String> {
-        let client = self.canvas_client().await.inspect_err(|e| log::info!("canvas: {e:#}")).ok()?;
-        let hits = client.search_tracks(&format!("{title} {artist}")).await.inspect_err(|e| log::info!("canvas: {e:#}")).ok()?;
+    async fn spotify_canvas_inner(&self, title: &str, artist: &str, duration_ms: Option<u64>) -> anyhow::Result<Option<String>> {
+        let client = self.canvas_client().await?;
+        let hits = client.search_tracks(&format!("{title} {artist}")).await?;
         let query = crate::providers::Query {
             title,
             artists: artist.split(',').map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned).collect(),
@@ -1546,8 +1559,11 @@ impl Backend {
                 duration_ms: h.track.duration.map(|s| s as u64 * 1000),
             })
             .collect();
-        let best = crate::providers::ranked(&query, candidates).into_iter().next()?;
-        client.canvas(&best.id).await.inspect_err(|e| log::info!("canvas: {e:#}")).ok()?
+        // No match at all is a miss — an answer — not a failure
+        let Some(best) = crate::providers::ranked(&query, candidates).into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(client.canvas(&best.id).await?)
     }
 
     pub fn api(&self) -> Arc<ytmapi::Api> {
@@ -2135,12 +2151,18 @@ impl Backend {
                     let url = crate::canvas::find(&self.http(), &self.data_dir, &track).await;
                     Resp::CanvasUrl { id: track.id, url }
                 }
-                Req::SpotifyCanvas { key, title, artist, duration_ms } => {
-                    let url = self.spotify_canvas(&key, &title, &artist, duration_ms).await;
-                    if url.is_none() {
+                Req::SpotifyCanvas { key, title, artist, duration_ms, lyrics } => {
+                    // A failure is not a miss: the reply carries which it was, so the
+                    // listener's side backs off briefly instead of holding the song
+                    // absent for ten minutes while whatever broke heals
+                    let (url, failed) = match self.spotify_canvas(&key, &title, &artist, duration_ms).await {
+                        Ok(url) => (url, false),
+                        Err(_) => (None, true),
+                    };
+                    if url.is_none() && !failed {
                         log::debug!("canvas: none for '{title}' by '{artist}'");
                     }
-                    Resp::SpotifyCanvas { key, url }
+                    Resp::SpotifyCanvas { key, url, lyrics, failed }
                 }
                 Req::ArtistSignature { key, endpoint, name } => {
                     let signature = crate::artist_signature::lookup(&self.http(), &endpoint, &name).await;

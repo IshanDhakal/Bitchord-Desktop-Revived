@@ -761,7 +761,7 @@ async fn render(backend: &Backend, job: &Job, track: Option<&Track>) -> anyhow::
             if *mode != Mode::Apple {
                 progress::update(progress::Stage::Find, 1.0);
                 progress::update(progress::Stage::Download, 0.0);
-                if let Some(url) = backend.spotify_canvas(id, &track.title, &track.artist_line(), track.duration.map(|d| u64::from(d) * 1000)).await
+                if let Some(url) = backend.spotify_canvas(id, &track.title, &track.artist_line(), track.duration.map(|d| u64::from(d) * 1000)).await.ok().flatten()
                     && let Ok(path) = crate::motion::cache_mp4(&http, backend.data_dir(), &url, MAX_CLIP).await
                     && let Ok(Ok(gif)) = tokio::task::spawn_blocking(move || canvas_gif(&read_file(&path, MAX_CLIP)?, fps, side)).await
                 {

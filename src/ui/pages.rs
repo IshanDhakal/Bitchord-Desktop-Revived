@@ -5309,6 +5309,21 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
                 }
             }
         }
+
+        // Spotify's canvas behind the lyrics panel — BitChord-PC's CanvasToggle,
+        // offered only once signed in to Spotify.
+        if app.transfer.spotify_session() {
+            divider(ui);
+            setting_row(ui, tr!("settings-canvas"), Some(tr!("settings-canvas-desc")), |ui| {
+                if toggle(ui, &mut app.spotify_canvas, tr!("settings-canvas")).changed() {
+                    // A song playing while the switch turns off stops asking and showing,
+                    // and its decoder stops with the view — the clip kept looping and
+                    // asking for frames otherwise, its backdrop long gone.
+                    app.canvas_lyrics.clear();
+                    app.motion_views.retain(|k, _| !k.starts_with("lyrics:"));
+                }
+            });
+        }
     });
 }
 

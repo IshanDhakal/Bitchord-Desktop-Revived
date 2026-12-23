@@ -201,7 +201,12 @@ pub enum Account {
     SignedOut,
     Loading,
     SignedIn { name: String, library: Vec<spotify::Entry> },
+    /// The library couldn't be read — a transient failure. The credential itself
+    /// still stands, so asks that need only the sign-in keep going.
     Failed(String),
+    /// No usable credential — rejected by Spotify, deleted from the vault, or never
+    /// saved at all — with the reason, and only a fresh sign-in brings it back.
+    Rejected(String),
 }
 
 /// A transfer that stopped part way, from an earlier run.
@@ -324,7 +329,9 @@ impl Transfer {
         match sp_dc {
             Some(c) => {
                 if let Err(e) = crate::vault::set(VAULT, &self.data_dir, c.as_bytes()) {
-                    *self.account.lock().unwrap() = Account::Failed(format!("Couldn't save the Spotify sign-in: {e}"));
+                    // nothing was saved, so there is no session to ask things of — the
+                    // reason is kept for the transfer page to say
+                    *self.account.lock().unwrap() = Account::Rejected(format!("Couldn't save the Spotify sign-in: {e}"));
                     return;
                 }
                 self.spotify_signed_in();
@@ -342,6 +349,15 @@ impl Transfer {
     /// Where the Spotify sign-in window keeps its browser profile.
     pub fn spotify_profile(&self) -> PathBuf {
         self.data_dir.join("webview-spotify")
+    }
+
+    /// Whether the Spotify sign-in is there to ask things of — the in-memory mirror
+    /// of the vault credential, the same read Settings offers the Canvas switch on.
+    /// `Unknown` and `Loading` count: a cookie exists, its account just isn't read.
+    /// A failed library read keeps its cookie — a transient outage must not close
+    /// the backdrop — while a rejected credential is as good as signed out.
+    pub fn spotify_session(&self) -> bool {
+        matches!(*self.account.lock().unwrap(), Account::SignedIn { .. } | Account::Unknown | Account::Loading | Account::Failed(_))
     }
 
     fn cookie(&self) -> Option<String> {
@@ -371,7 +387,7 @@ impl Transfer {
                 Ok(a) => Account::SignedIn { name: a.name, library: a.library },
                 Err(e) if e.is::<spotify::SignedOut>() => {
                     crate::vault::delete(VAULT, &this.data_dir);
-                    Account::Failed(e.to_string())
+                    Account::Rejected(e.to_string())
                 }
                 Err(e) => {
                     log::warn!("spotify account: {e:#}");
