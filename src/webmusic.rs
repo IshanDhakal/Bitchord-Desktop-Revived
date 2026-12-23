@@ -82,6 +82,12 @@ impl Session {
         self.page_id.as_deref()
     }
 
+    /// Which sign-in this is (see [`new_login`]); a synced playlist keeps the one it was
+    /// made with, and another sign-in never matches it.
+    pub fn login_id(&self) -> u64 {
+        self.login
+    }
+
     /// The same sign-in acting as another of its channels (`None`: the account's own).
     pub fn on_channel(&self, page_id: Option<String>) -> Self {
         Self { page_id, ..self.clone() }

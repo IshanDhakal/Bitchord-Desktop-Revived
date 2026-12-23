@@ -1172,7 +1172,7 @@ pub fn icon_turned(ui: &Ui, center: Pos2, glyph: char, size: f32, color: Color32
     ui.painter().add(egui::epaint::TextShape::new(pos, g, color).with_angle(angle));
 }
 
-fn more_button(ui: &mut Ui, rect: Rect, id: egui::Id, label: &str) -> Response {
+pub fn more_button(ui: &mut Ui, rect: Rect, id: egui::Id, label: &str) -> Response {
     let response = named(ui.interact(rect, id, Sense::click()), label)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response)) {
@@ -1256,6 +1256,14 @@ pub fn menu_choice(ui: &mut Ui, label: &str, on: bool) -> bool {
             icon_at(ui, at, icon::CHECK, 16.0, color);
         }
     })
+}
+
+/// A thin line between groups of menu rows.
+pub fn menu_divider(ui: &mut Ui) {
+    ui.add_space(5.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(r.shrink2(vec2(8.0, 0.0)), 0.0, theme::glass(0.08));
+    ui.add_space(5.0);
 }
 
 /// A menu row marked with the app's own star, filled once the song is liked.

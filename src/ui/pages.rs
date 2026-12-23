@@ -1332,6 +1332,8 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let sorting = app.sorting.contains_key(id);
     let busy = sorting || app.lists.loading(id);
     let (c, more) = (&o.c, more);
+    // Kept in sync with a Spotify playlist: said by its title.
+    let synced = if c.owned && !c.is_album { app.transfer.row_for_playlist(id, &app.backend.api()) } else { None };
     let acts = &mut app.actions;
     let tracks = &c.tracks;
     let play_order = super::sorts::list_id(&app.page).and_then(|l| app.sorts.sorted(&l, tracks));
@@ -1377,6 +1379,13 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             ui.set_max_width(ui.available_width().min(760.0));
             ui.add_space(24.0);
             ui.label(RichText::new(if is_album { "ALBUM" } else if c.is_show() { "PODCAST" } else { "PLAYLIST" }).font(theme::semibold(12.0)).color(theme::text_dim()));
+            match &synced {
+                Some(link) => {
+                    ui.add_space(4.0);
+                    super::transfer::synced_tag(&app.transfer, &app.backend, ui, link, acts);
+                }
+                None => {}
+            }
             ui.label(RichText::new(&c.title).font(theme::bold(40.0)).color(theme::text()));
             ui.add_space(2.0);
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
