@@ -2657,6 +2657,12 @@ fn badge_fx(ui: &Ui, site: &str, drawn: bool, word: Option<&str>, now: f64) -> (
 /// 20% of the word either side — sweeps it once every 3 s. The word's strips carry
 /// the band's ramp; outside it the word is the resting ink.
 fn paint_shine_word(ui: &Ui, at: Pos2, g: &std::sync::Arc<egui::Galley>, now: f64) {
+    // Reduce motion: the resting word alone — no band crossing it, no frames spent
+    // sweeping one.
+    if theme::speed() <= 0.0 {
+        ui.painter().galley_with_override_text_color(at, g.clone(), Color32::from_white_alpha(140));
+        return;
+    }
     let w = g.size().x;
     let h = g.size().y;
     // `background-position` 150% → −50%: the crest crosses left to right each lap
