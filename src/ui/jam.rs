@@ -831,7 +831,7 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
     }
     // A seek ends a crossfade: while ours is under way, only a room that went elsewhere
     // in the song is followed — the guest's old song still plays under the new one.
-    if app.jam.fading.is_some() && off.unsigned_abs() <= FADE_DRIFT.as_millis() as i64 {
+    if app.jam.fading.is_some() && off.unsigned_abs() <= FADE_DRIFT.as_millis() as u64 {
         return;
     }
     let cooling = app.jam.drift_cooldown.is_some_and(|t| t.elapsed() < DRIFT_COOLDOWN) || app.jam.quiet.is_some();
