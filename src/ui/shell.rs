@@ -411,12 +411,14 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         Some(crate::update::State::Available { version, .. }) => (Some(version), true),
         _ => (None, false),
     };
-    // Settings' 42 pt row, 8 pt of clearance above it, then the transfer card and the
-    // update's: the list ends above them rather than run under them. Each card is 6 pt
-    // and the gap egui leaves below its row, then the card: the transfer's 58, the
-    // update's 52.
+    // Settings' 42 pt row, 8 pt of clearance above it, the divider on top of that, then
+    // the transfer card and the update's: the list ends above them rather than run under
+    // them. Each card is 6 pt and the gap egui leaves below its row, then the card: the
+    // transfer's 58, the update's 52.
     let card_h = |h: f32| 6.0 + ui.spacing().item_spacing.y + h;
-    let bottom_h = 42.0 + 8.0 + if transferring { card_h(58.0) } else { 0.0 } + if ready.is_some() { card_h(52.0) } else { 0.0 };
+    // The divider's line and the 8 pt either side of it, with the gap egui leaves below it.
+    let divider_h = 1.0 + 16.0 + ui.spacing().item_spacing.y;
+    let bottom_h = 42.0 + 8.0 + divider_h + if transferring { card_h(58.0) } else { 0.0 } + if ready.is_some() { card_h(52.0) } else { 0.0 };
     let list_h = (ui.available_height() - bottom_h).max(0.0);
     let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
     ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
@@ -616,6 +618,13 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             app.playlist_order.insert(to.min(app.playlist_order.len()), id);
         }
     }
+    // The divider that separates the playlists from the Settings row at the bottom; its
+    // height is counted in `bottom_h` so the list above ends above it rather than run
+    // under it.
+    ui.add_space(8.0);
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(line, 0.0, theme::glass(0.08));
+    ui.add_space(8.0);
     let mut restart = false;
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         nav(ui, glyphs::SETTINGS, LUCIDE, tr!("settings-title"), Page::Settings, app.settings_open, &mut go_to);
