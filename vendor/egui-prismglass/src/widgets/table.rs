@@ -349,7 +349,11 @@ fn move_focus(
         None
     };
     if let Some(target) = target {
-        ui.memory_mut(|m| m.request_focus(id.with(target)));
+        ui.memory_mut(|m| {
+            m.request_focus(id.with(target));
+            // egui recorded the arrow before we consumed it; do not move focus a second time.
+            m.move_focus(egui::FocusDirection::None);
+        });
         ui.scroll_to_rect_animation(
             response.rect.translate(vec2(0.0, step * row_h)),
             None,

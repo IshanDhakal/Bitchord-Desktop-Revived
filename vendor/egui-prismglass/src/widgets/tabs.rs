@@ -114,7 +114,11 @@ impl Widget for GlassTabs<'_> {
                 }
             });
             if let Some(to) = to {
-                ctx.memory_mut(|m| m.request_focus(bar.id.with(to)));
+                ctx.memory_mut(|m| {
+                    m.request_focus(bar.id.with(to));
+                    // egui recorded the arrow before we consumed it; keep focus on `to`.
+                    m.move_focus(egui::FocusDirection::None);
+                });
                 if *self.selected != to {
                     *self.selected = to;
                     bar.mark_changed();

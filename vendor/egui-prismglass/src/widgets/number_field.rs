@@ -26,6 +26,7 @@ use crate::typography::{FontWeight, prism_font, prism_numeric_font};
 #[must_use = "Add the widget with `ui.add(...)`"]
 pub struct GlassNumberField<'a> {
     drag: DragValue<'a>,
+    configure: Option<Box<dyn FnOnce(DragValue<'a>) -> DragValue<'a> + 'a>>,
     label: Option<String>,
     width: f32,
     /// Change per point dragged, when it was set here.
@@ -38,6 +39,7 @@ impl<'a> GlassNumberField<'a> {
     pub fn new<N: Numeric>(value: &'a mut N) -> Self {
         Self {
             drag: DragValue::new(value),
+            configure: None,
             label: None,
             width: 104.0,
             speed: 0.0,
@@ -84,8 +86,10 @@ impl<'a> GlassNumberField<'a> {
     }
 
     /// Full access to the wrapped [`DragValue`] (custom formatting, parsing, …).
-    pub fn configure(mut self, f: impl FnOnce(DragValue<'a>) -> DragValue<'a>) -> Self {
-        self.drag = f(self.drag);
+    ///
+    /// Applied after the widget's own defaults, so a speed set here is kept.
+    pub fn configure(mut self, f: impl FnOnce(DragValue<'a>) -> DragValue<'a> + 'a) -> Self {
+        self.configure = Some(Box::new(f));
         self
     }
 }
@@ -136,12 +140,15 @@ impl Widget for GlassNumberField<'_> {
             visuals.expansion = 0.0;
         }
         style.visuals.extreme_bg_color = egui::Color32::TRANSPARENT;
-        style.visuals.selection.stroke = egui::Stroke::NONE;
+        style.visuals.selection.stroke.color = theme.palette.text_primary;
         let mut drag = self.drag.min_size(vec2(24.0, height));
         // `DragValue` steps integers by its drag speed too, 0.25 by default, which rounds back to
         // the same number: arrow keys would do nothing.
         if self.integral && !ui.ctx().is_being_dragged(child.next_auto_id()) {
             drag = drag.speed(self.speed.max(1.0));
+        }
+        if let Some(configure) = self.configure {
+            drag = configure(drag);
         }
         let mut response = child.add(drag);
         if let Some(name) = name {

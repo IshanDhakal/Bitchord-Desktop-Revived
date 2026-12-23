@@ -207,7 +207,7 @@ impl Widget for GlassSegmented<'_> {
                 theme.neutrals.control_on
             };
             // The raised segment glides between positions instead of teleporting.
-            if let Some(target) = seg_rects.get(*self.selected) {
+            if seg_rects.get(*self.selected).is_some() {
                 let duration = crate::anim::motion(&ctx).base;
                 let slide = |salt: &str, value: f32| {
                     // Relative to the control, so moving or resizing the panel never animates it.
@@ -223,11 +223,7 @@ impl Widget for GlassSegmented<'_> {
                 let last = seg_rects.len() - 1;
                 let from = seg_rects[(index.floor() as usize).min(last)];
                 let to = seg_rects[(index.ceil() as usize).min(last)];
-                let thumb = if index.fract() == 0.0 {
-                    *target
-                } else {
-                    from.lerp_towards(&to, index.fract())
-                };
+                let thumb = from.lerp_towards(&to, index.fract());
                 if theme.surface_style != SurfaceStyle::Spectrum {
                     drop_shadow(
                         painter,

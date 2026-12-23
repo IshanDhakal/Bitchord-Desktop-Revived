@@ -412,7 +412,7 @@ impl Widget for GlassFader<'_> {
             let (a, b) = (*self.range.start(), *self.range.end());
             (a.min(b), a.max(b))
         };
-        let span = (max - min).max(f32::EPSILON);
+        let span = max - min;
         let (rect, mut response) =
             ui.allocate_exact_size(vec2(28.0, self.height), Sense::click_and_drag());
         let top = rect.top() + CAP.y * 0.5 + 1.0;
@@ -428,12 +428,20 @@ impl Widget for GlassFader<'_> {
         } else if (response.dragged() || response.clicked())
             && let Some(pointer) = response.interact_pointer_pos()
         {
-            next = min + ((bottom - pointer.y) / (bottom - top)).clamp(0.0, 1.0) * span;
+            next = if span > 0.0 {
+                min + ((bottom - pointer.y) / (bottom - top)).clamp(0.0, 1.0) * span
+            } else {
+                min
+            };
         }
         crate::focus::capture_arrows(ui, &response, false, true);
         if response.has_focus() {
             next = ui.input_mut(|i| {
-                let step = span * if i.modifiers.shift { 0.1 } else { 0.01 };
+                let step = if span > 0.0 {
+                    span * if i.modifiers.shift { 0.1 } else { 0.01 }
+                } else {
+                    0.0
+                };
                 if i.consume_key(i.modifiers, egui::Key::ArrowUp) {
                     (next + step).min(max)
                 } else if i.consume_key(i.modifiers, egui::Key::ArrowDown) {
@@ -443,7 +451,8 @@ impl Widget for GlassFader<'_> {
                 }
             });
         }
-        if !self.value.is_finite() || (*self.value - next).abs() > f32::EPSILON {
+        let next = next.clamp(min, max);
+        if !self.value.is_finite() || *self.value != next {
             *self.value = next;
             response.mark_changed();
         }
@@ -462,7 +471,13 @@ impl Widget for GlassFader<'_> {
                 });
             }
             let painter = ui.painter();
-            let y_of = |v: f32| bottom - (bottom - top) * ((v - min) / span).clamp(0.0, 1.0);
+            let y_of = |v: f32| {
+                if span > 0.0 {
+                    bottom - (bottom - top) * ((v - min) / span).clamp(0.0, 1.0)
+                } else {
+                    bottom
+                }
+            };
             let cx = rect.center().x;
             painter.rect_filled(
                 Rect::from_min_max(pos2(cx - 1.0, rect.top()), pos2(cx + 1.0, rect.bottom())),

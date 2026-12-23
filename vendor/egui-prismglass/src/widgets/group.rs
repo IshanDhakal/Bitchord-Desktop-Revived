@@ -297,11 +297,13 @@ impl GroupRows<'_> {
             .data(|d| d.get_temp(size_id))
             .unwrap_or((min_height, min_height));
         let control_top = top_left.y + ((known.0 - known.1) * 0.5).max(0.0);
+        // Reserve the label column before measuring, or a fill-width control covers the label.
+        let control_left = (left + 60.0).min(right);
         let mut control_ui = self.ui.new_child(
             UiBuilder::new()
                 .id_salt(label)
                 .max_rect(Rect::from_min_max(
-                    pos2(left, control_top),
+                    pos2(control_left, control_top),
                     pos2(right, control_top + min_height),
                 ))
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),

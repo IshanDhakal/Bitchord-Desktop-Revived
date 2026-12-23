@@ -238,7 +238,10 @@ impl CommandPalette {
                 glass_layer(ui, Margin::ZERO, &tokens, |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    self.search_field(ui, &theme);
+                    if self.search_field(ui, &theme) {
+                        // Enter was resolved against the old query; drop it for a later press.
+                        run = None;
+                    }
                     hairline(ui, &theme);
                     egui::Frame::NONE
                         .inner_margin(Margin::same(6))
@@ -265,7 +268,9 @@ impl CommandPalette {
         run
     }
 
-    fn search_field(&mut self, ui: &mut Ui, theme: &PrismTheme) {
+    /// Draws the search field; returns `true` if the query changed this frame.
+    fn search_field(&mut self, ui: &mut Ui, theme: &PrismTheme) -> bool {
+        let mut changed = false;
         let font = prism_font(ui.ctx(), 15.0, FontWeight::Regular);
         ui.horizontal(|ui| {
             ui.set_min_height(52.0);
@@ -290,8 +295,10 @@ impl CommandPalette {
             field.request_focus();
             if field.changed() {
                 self.selected = 0;
+                changed = true;
             }
         });
+        changed
     }
 
     fn empty(&self, ui: &mut Ui, theme: &PrismTheme) {

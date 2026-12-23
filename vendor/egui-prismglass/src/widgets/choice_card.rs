@@ -79,8 +79,11 @@ impl Widget for GlassChoiceCard {
         let theme = PrismTheme::from_ctx(ui.ctx());
         let ctx = ui.ctx().clone();
         let enabled = ui.is_enabled();
-        let width = self.width.unwrap_or_else(|| ui.available_width()).max(80.0);
         let icon_w = if self.icon.is_some() { 26.0 } else { 0.0 };
+        let width = self
+            .width
+            .unwrap_or_else(|| ui.available_width())
+            .max(80.0 + icon_w);
         let text_w = (width - PAD * 2.0 - icon_w - RADIO - 10.0).max(24.0);
         let title = ui.painter().layout(
             self.title.clone(),

@@ -773,7 +773,12 @@ impl GlassButton {
         };
         let spectrum = theme.surface_style == SurfaceStyle::Spectrum;
         let dark = theme.mode == ThemeMode::Dark;
-        let painter = ui.painter();
+        let mut faded = ui.painter().clone();
+        // A disabled parent already fades its painter; `.enabled(false)` on an enabled one must too.
+        if !enabled && ui.is_enabled() {
+            faded.multiply_opacity(0.42);
+        }
+        let painter = &faded;
 
         let solid_fill = match (self.custom_tint, self.variant) {
             (Some(tint), _) => Some(tint),

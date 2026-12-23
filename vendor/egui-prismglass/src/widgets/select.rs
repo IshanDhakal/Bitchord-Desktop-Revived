@@ -173,27 +173,32 @@ impl Widget for GlassSelect<'_> {
         }
 
         let mut picked = None;
-        let _ = GlassMenu::new(&response)
-            .id(popup_id)
-            .min_width(width - 10.0)
-            .show(|ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(280.0)
-                    .show(ui, |ui| {
-                        for (i, option) in self.options.iter().enumerate() {
-                            let selected = i == *self.selected;
-                            let item = ui.add(MenuItem::new(option).checked(selected));
-                            if selected && !open {
-                                // First frame: bring the current value into view.
-                                item.scroll_to_me(Some(egui::Align::Center));
+        if enabled {
+            let _ = GlassMenu::new(&response)
+                .id(popup_id)
+                .min_width(width - 10.0)
+                .show(|ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            for (i, option) in self.options.iter().enumerate() {
+                                let selected = i == *self.selected;
+                                let item = ui.add(MenuItem::new(option).checked(selected));
+                                if selected && !open {
+                                    // First frame: bring the current value into view.
+                                    item.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if item.clicked() {
+                                    picked = Some(i);
+                                }
                             }
-                            if item.clicked() {
-                                picked = Some(i);
-                            }
-                        }
-                    });
-            });
-        if let Some(i) = picked
+                        });
+                });
+        } else {
+            egui::Popup::close_id(&ctx, popup_id);
+        }
+        if enabled
+            && let Some(i) = picked
             && i != *self.selected
         {
             *self.selected = i;

@@ -147,7 +147,7 @@ impl Widget for LivePill {
 /// The spectrum's red, deepened until white text on it reaches 4.5:1.
 fn live_red(theme: &PrismTheme) -> Color32 {
     let mut red = theme.spectrum.red;
-    for _ in 0..12 {
+    for _ in 0..40 {
         if crate::tokens::contrast_ratio(red, Color32::WHITE) >= 4.5 {
             break;
         }
