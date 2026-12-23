@@ -23,9 +23,6 @@ pub enum Site {
     Google,
     /// open.spotify.com, for the Spotify transfer.
     Spotify,
-    /// discord.com, for Rich Presence through the linked account (fresh-iframe
-    /// token capture, like ForkChord's agent shim).
-    Discord,
     /// listenbrainz.org, for scrobbling (reads `current_user.auth_token` once signed in).
     ListenBrainz,
 }
@@ -35,7 +32,6 @@ impl Site {
         match self {
             Site::Google => FLAG,
             Site::Spotify => SPOTIFY_FLAG,
-            Site::Discord => DISCORD_FLAG,
             Site::ListenBrainz => LISTENBRAINZ_FLAG,
         }
     }
@@ -44,7 +40,6 @@ impl Site {
         match self {
             Site::Google => tr!("login-youtube"),
             Site::Spotify => tr!("transfer-sign-in-spotify"),
-            Site::Discord => tr!("login-discord"),
             Site::ListenBrainz => tr!("login-listenbrainz"),
         }
     }
@@ -53,7 +48,6 @@ impl Site {
         match self {
             Site::Google => "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F",
             Site::Spotify => "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
-            Site::Discord => "https://discord.com/login",
             Site::ListenBrainz => "https://listenbrainz.org/login/musicbrainz/?next=/settings/",
         }
     }
@@ -63,7 +57,6 @@ impl Site {
         match self {
             Site::Google => "https://music.youtube.com/",
             Site::Spotify => "https://open.spotify.com/",
-            Site::Discord => "https://discord.com/",
             Site::ListenBrainz => "https://listenbrainz.org/",
         }
     }
@@ -73,7 +66,7 @@ impl Site {
         match self {
             Site::Google => "SAPISID",
             Site::Spotify => "sp_dc",
-            Site::Discord | Site::ListenBrainz => "",
+            Site::ListenBrainz => "",
         }
     }
 }
@@ -81,7 +74,7 @@ impl Site {
 pub enum Outcome {
     /// Google: the `Cookie` header value for youtube.com. Spotify: the `sp_dc` cookie's value.
     Cookie(String),
-    /// Discord: the account token read out of the page (fresh-iframe trick).
+    /// ListenBrainz: the account token read out of the page.
     Token(String),
     Cancelled,
     Failed(String),
@@ -94,7 +87,6 @@ const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWe
 /// Command-line flags that make the binary run only a sign-in window.
 pub const FLAG: &str = "--login";
 pub const SPOTIFY_FLAG: &str = "--login-spotify";
-pub const DISCORD_FLAG: &str = "--login-discord";
 pub const LISTENBRAINZ_FLAG: &str = "--login-listenbrainz";
 
 /// Show the sign-in window in a child process; `done` is called exactly once.
@@ -331,9 +323,6 @@ fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
 }
 
 fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
-    if matches!(site, Site::Discord) {
-        return run_token_window(site, profile_dir, DISCORD_TOKEN_SCRIPT);
-    }
     if matches!(site, Site::ListenBrainz) {
         return run_token_window(site, profile_dir, LISTENBRAINZ_TOKEN_SCRIPT);
     }
@@ -391,7 +380,7 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
                             Site::Spotify => c.value().to_owned(),
                             Site::Google => cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect::<Vec<_>>().join("; "),
                             // Never reached: token-capture windows branch before this path.
-                            Site::Discord | Site::ListenBrainz => String::new(),
+                            Site::ListenBrainz => String::new(),
                         });
                         *flow = ControlFlow::Exit;
                     } else {
@@ -414,7 +403,7 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
                                     Site::Spotify => c.value().to_owned(),
                                     Site::Google => cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect::<Vec<_>>().join("; "),
                                     // Never reached: token-capture windows branch before this path.
-                                    Site::Discord | Site::ListenBrainz => String::new(),
+                                    Site::ListenBrainz => String::new(),
                                 });
                                 *flow = ControlFlow::Exit;
                             } else if n < 30 {
@@ -440,18 +429,6 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     drop(webview);
     Ok(outcome)
 }
-
-/// The token grab, run in the page: Discord takes `localStorage` away from its own
-/// window, so a fresh same-origin iframe reads it every two seconds until it's there
-/// and posts it to the IPC handler (DiscordLoginScreen's TOKEN_SNIPPET, and the same
-/// trick ForkChord's agent shim plays).
-const DISCORD_TOKEN_SCRIPT: &str = concat!(
-    "(function(){var grab=function(){try{var f=document.createElement('iframe');",
-    "f.style.display='none';(document.body||document.documentElement).appendChild(f);",
-    "var t=f.contentWindow.localStorage.getItem('token');f.remove();",
-    "if(t&&t.length>20){window.ipc.postMessage(t);}}catch(e){}};",
-    "grab();window.addEventListener('load',grab);setInterval(grab,2000);})();"
-);
 
 /// Reads `current_user.auth_token` from ListenBrainz's `#global-react-props` JSON once
 /// signed in (with a fallback to the token input on `/settings/`).

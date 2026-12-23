@@ -22,3 +22,5 @@ status-explicit-skipped = Skipped an explicit song
 status-no-clean-tracks = Nothing to play that isn't explicit
 status-signed-in = Signed in
 status-signed-out = Signed out
+status-playlist-exported = Exported “{ $title }”
+status-export-repeated-page = YouTube Music sent the same page of this playlist twice, so it wasn't exported. Try again later.

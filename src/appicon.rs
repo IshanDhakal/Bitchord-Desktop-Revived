@@ -200,9 +200,10 @@ mod shortcuts {
         }
         for lnk in shortcut_files() {
             match update(&lnk, &exe, &icon) {
-                Ok(true) => changed.push(lnk),
-                Ok(false) => {}
+                Ok(Update::Changed) => changed.push(lnk),
+                Ok(Update::None) => {}
                 // All-users shortcuts need admin rights; the rest still change.
+                Ok(Update::Stuck(e)) => log::info!("app icon {}: couldn't change {} (an all-users shortcut needs admin rights): {e}", v.id, lnk.display()),
                 Err(e) => log::debug!("{}: {e}", lnk.display()),
             }
         }
@@ -226,7 +227,7 @@ mod shortcuts {
         let lnk = dir.join("BitChord.lnk");
         if lnk.exists() && !points_elsewhere(&lnk, exe) {
             // The link is ours: only the icon may need catching up with the theme.
-            return Ok(update(&lnk, exe, icon)?.then_some(lnk));
+            return Ok(matches!(update(&lnk, exe, icon)?, Update::Changed).then_some(lnk));
         }
         // SAFETY: COM calls on an object this function owns, with buffers it owns.
         unsafe {
@@ -260,8 +261,17 @@ mod shortcuts {
         }
     }
 
+    /// How the last look at a shortcut went, for the log that says which of them stuck.
+    enum Update {
+        /// Not a shortcut to this exe, or one that shows the icon already.
+        None,
+        Changed,
+        /// A shortcut to this exe that couldn't be written.
+        Stuck(windows::core::Error),
+    }
+
     /// Set `lnk`'s icon if it launches `exe` and doesn't show `icon` yet.
-    fn update(lnk: &Path, exe: &Path, icon: &Path) -> anyhow::Result<bool> {
+    fn update(lnk: &Path, exe: &Path, icon: &Path) -> anyhow::Result<Update> {
         // SAFETY: COM calls on an object this function owns, with buffers it owns.
         unsafe {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
@@ -270,7 +280,7 @@ mod shortcuts {
             let mut buf = [0u16; 1024];
             link.GetPath(&mut buf, std::ptr::null_mut(), 0)?;
             if !same_file(&from_wide(&buf), exe) {
-                return Ok(false);
+                return Ok(Update::None);
             }
             let mut index = 0;
             link.GetIconLocation(&mut buf, &mut index)?;
@@ -278,11 +288,10 @@ mod shortcuts {
             // No icon of its own means the exe's, which is the classic one.
             let showing = if current.as_os_str().is_empty() { exe.to_owned() } else { current };
             if same_file(&showing, icon) && index == 0 {
-                return Ok(false);
+                return Ok(Update::None);
             }
-            link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)?;
-            file.Save(PCWSTR::null(), true)?;
-            Ok(true)
+            let saved = link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0).and_then(|()| file.Save(PCWSTR::null(), true));
+            Ok(saved.map_or_else(Update::Stuck, |()| Update::Changed))
         }
     }
 

@@ -82,6 +82,12 @@ impl Session {
         self.page_id.as_deref()
     }
 
+    /// Which sign-in this is (see [`new_login`]); a synced playlist keeps the one it was
+    /// made with, and another sign-in never matches it.
+    pub fn login_id(&self) -> u64 {
+        self.login
+    }
+
     /// The same sign-in acting as another of its channels (`None`: the account's own).
     pub fn on_channel(&self, page_id: Option<String>) -> Self {
         Self { page_id, ..self.clone() }
@@ -144,6 +150,11 @@ impl Session {
 
     fn get(&self, name: &str) -> Option<&str> {
         self.cookie.split(';').find_map(|kv| kv.trim().strip_prefix(name)?.strip_prefix('='))
+    }
+
+    /// Whether the cookie header carries a first-party SAPISID cookie needed by music.youtube.com.
+    pub fn has_auth_cookie(&self) -> bool {
+        ["SAPISID", "__Secure-1PAPISID"].iter().any(|name| self.get(name).is_some_and(|v| !v.trim().is_empty()))
     }
 
     /// `SAPISIDHASH` authorization, as the web clients send it.
@@ -490,6 +501,16 @@ fn is_opus(format: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_needs_a_sapisid_with_a_value() {
+        let has = |cookie: &str| Session::new(cookie.into(), 0, None).has_auth_cookie();
+        assert!(has("SID=x; SAPISID=abc"));
+        assert!(has("__Secure-1PAPISID=abc"));
+        assert!(!has("SID=x; SAPISID="));
+        assert!(!has("SAPISID= ; __Secure-1PAPISID="));
+        assert!(!has("__Secure-3PAPISID=abc"));
+    }
 
     #[test]
     fn an_rss_episode_is_its_feeds_file() {

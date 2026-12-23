@@ -382,7 +382,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     // inside it.
     let cover_hidden = (narrow || cs.layout == Layout::LyricsOnly) && app.np_tab != NpTab::Art && !no_lyrics;
     let heard = heard_track(app, &track, hold.is_some());
-    let lyrics_menu = app.np_tab == NpTab::Lyrics && !no_lyrics;
+    let lyrics_menu = app.np_tab == NpTab::Lyrics && (!no_lyrics || app.lyrics.is_some());
     // With the app's own title bar these go in the notches: the close arrow in its own
     // at the top left, and the ⋯, when the cover column hides it, in the window
     // buttons'. While now playing closes the notch is the page's again (the account
@@ -940,7 +940,8 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let bar_h = 104.0;
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let on_controls = pointer.is_some_and(|p| p.y >= rect.bottom() - bar_h || p.y <= rect.top() + 88.0);
-    let moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO || !i.events.is_empty());
+    // A held button counts, and a wheel turned for the volume, as for the pointer.
+    let moved = super::pointer_hide::stirred(&ctx) || ui.input(|i| !i.events.is_empty());
     let since = ctx.data(|d| d.get_temp::<f64>(still_since_id()));
     let since = match since {
         Some(t) if !moved => t,
@@ -950,13 +951,16 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         }
     };
     let busy = on_controls || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx) || !playing(app);
-    let quiet = !busy && now - since > 2.5;
+    let quiet = !busy && now - since > super::pointer_hide::STILL_SECS;
     let shown = theme::anim_bool(&ctx, "video-full-controls", !quiet, 0.25);
-    if !quiet {
-        // To see the pointer has been still long enough.
+    if !quiet && !busy {
+        // To see the pointer has been still long enough. Busy (paused, say), it never counts
+        // as still, so there's nothing to wait for.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    } else if pointer.is_some() {
-        ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
+    // Full screen hides the pointer once it's still, but not on the controls kept up for it.
+    if on_controls {
+        super::pointer_hide::keep(&ctx);
     }
     if shown <= 0.02 {
         return;
@@ -998,7 +1002,7 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         if let Some(p) = seek.hover_pos() {
             let t = ((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0) * total;
             let g = widgets::time_galley(ui, &super::fmt_time(t as u32), theme::semibold(12.0), Color32::WHITE);
-            let tip = Rect::from_center_size(pos2(p.x, line_y - 22.0), g.size() + vec2(12.0, 6.0));
+            let tip = widgets::keep_in_window(ui, Rect::from_center_size(pos2(p.x, line_y - 22.0), g.size() + vec2(12.0, 6.0)));
             ui.painter().rect_filled(tip, theme::menu_radius(), theme::shade(0.75));
             ui.painter().galley(tip.min + vec2(6.0, 3.0), g, Color32::WHITE);
         }
@@ -1363,9 +1367,11 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if gesture.activate {
         app.actions.push(Action::Like(heard.clone(), !liked));
     }
-    // The song's options, beside the star.
+    // The song's options, beside the star. The lyrics settings keep their place in it
+    // even when the answer came back empty — the Search lyrics row inside them is the
+    // recovery for a song nobody has lyrics for (the panel itself is closed then).
     let options = Rect::from_center_size(pos2(art.right() - 15.0, info_y + 14.0), Vec2::splat(34.0));
-    options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && !no_lyrics, false);
+    options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && (!no_lyrics || app.lyrics.is_some()), false);
 
     // Seek: a 4 px line that grows under the pointer, its times below.
     let status = app.audio.status.clone();
@@ -1628,10 +1634,16 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         });
         return;
     };
-    if let Some(lyrics) = app.lyric_prefs.choose(&id, &set).and_then(|p| set.get(p)) {
+    let mut open_search = false;
+    let chosen = app
+        .lyric_prefs
+        .choose(&id, &set)
+        .and_then(|p| set.get(p))
+        .or_else(|| app.lyrics_custom.then(|| set.sources.first()).flatten());
+    if let Some(lyrics) = chosen {
         let panel = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 4.0));
         if lyrics.sync == Sync::None {
-            plain_lyrics(app, ui, panel, lyrics);
+            plain_lyrics(app, ui, panel, &id, lyrics);
         } else {
             synced(app, ui, panel, &id, lyrics, now, centered);
         }
@@ -1639,9 +1651,16 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         ui.add_space(rect.height() * 0.4);
         ui.vertical_centered(|ui| {
             ui.label(egui::RichText::new("No lyrics found for this song").font(theme::semibold(20.0)).color(theme::text_dim()));
+            ui.add_space(14.0);
+            if widgets::pill(ui, tr!("player-search-lyrics"), Some(icon::SEARCH), false).clicked() {
+                open_search = true;
+            }
         });
     }
     app.lyrics = Some((id, set));
+    if open_search {
+        app.open_manual_lyrics_dialog();
+    }
 }
 
 /// Romanization and translation for each line, the way the extension picks them: what
@@ -1654,24 +1673,13 @@ pub(super) fn decorations<'a>(
     id: &str,
     lyrics: &'a Lyrics,
 ) -> (Vec<Option<karaoke::Roman<'a>>>, Vec<Option<&'a str>>) {
-    let extras = extras.filter(|(v, s, t, _)| v == id && s == lyrics.provider.key() && t == target).map(|(_, _, _, e)| e);
+    let extras = matching_extras(extras, id, lyrics, target);
     let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
-    // A blank romanization would draw an empty pill box with nothing inside it.
-    let worth = |r: &str, l: &crate::lyrics::Line| !r.trim().is_empty() && !same(r, &l.text);
     let roman = lyrics
         .lines
         .iter()
         .enumerate()
-        .map(|(i, l)| {
-            if !show_roman || l.instrumental {
-                return None;
-            }
-            if let Some(r) = l.romanization.as_deref().filter(|r| worth(r, l)) {
-                return Some(if l.timed_roman.is_empty() { karaoke::Roman::Text(r) } else { karaoke::Roman::Timed(&l.timed_roman, r) });
-            }
-            let r = extras?.roman.get(i)?.as_deref()?;
-            worth(r, l).then_some(karaoke::Roman::Text(r))
-        })
+        .map(|(i, l)| if show_roman { roman_for(l, extras, i) } else { None })
         .collect();
     let trans = lyrics
         .lines
@@ -1686,6 +1694,39 @@ pub(super) fn decorations<'a>(
         })
         .collect();
     (roman, trans)
+}
+
+fn matching_extras<'a>(
+    extras: Option<&'a (String, String, String, crate::translate::Extras)>,
+    id: &str,
+    lyrics: &Lyrics,
+    target: &str,
+) -> Option<&'a crate::translate::Extras> {
+    extras.filter(|(v, s, t, _)| v == id && s == lyrics.provider.key() && t == target).map(|(_, _, _, e)| e)
+}
+
+fn roman_for<'a>(line: &'a crate::lyrics::Line, extras: Option<&'a crate::translate::Extras>, i: usize) -> Option<karaoke::Roman<'a>> {
+    if line.instrumental {
+        return None;
+    }
+    // A blank romanization would draw an empty pill box with nothing inside it.
+    let usable = |r: &&str| !r.trim().is_empty() && !r.trim().eq_ignore_ascii_case(line.text.trim());
+    if let Some(r) = line.romanization.as_deref().filter(usable) {
+        return Some(if line.timed_roman.is_empty() { karaoke::Roman::Text(r) } else { karaoke::Roman::Timed(&line.timed_roman, r) });
+    }
+    extras?.roman.get(i)?.as_deref().filter(usable).map(karaoke::Roman::Text)
+}
+
+/// Feeds the romanization into a lyrics view's key, so the view is laid out again when
+/// it arrives or is switched off.
+pub(super) fn hash_roman(roman: &[Option<karaoke::Roman<'_>>], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    for r in roman {
+        match r {
+            Some(karaoke::Roman::Timed(_, s)) | Some(karaoke::Roman::Text(s)) => s.hash(h),
+            None => 0u8.hash(h),
+        }
+    }
 }
 
 fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now: f64, narrow: bool) {
@@ -1733,9 +1774,10 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     };
     let pos = app.lyric_clock.tick(pos, playing, now, speed);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
+    let translate = app.show_trans && !app.lyric_prefs.skips_translation(lyrics.language.as_deref());
     let (roman, trans) = decorations(
         app.show_roman,
-        app.show_trans,
+        translate,
         &app.lyric_prefs.target,
         app.lyrics_extras.as_deref(),
         id,
@@ -1752,7 +1794,10 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         lyrics.provider.key().hash(&mut h);
         look.hash(&mut h);
         app.show_roman.hash(&mut h);
-        app.show_trans.hash(&mut h);
+        // The effective flag, not the setting: a language added to (or taken out of) the
+        // skip list changes what's decorated while the setting stands still.
+        translate.hash(&mut h);
+        app.roman_only.hash(&mut h);
         app.lyric_prefs.target.hash(&mut h);
         app.lyrics_extras
             .as_ref()
@@ -1770,12 +1815,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
                 lyrics.provider.key().hash(&mut h);
                 lyrics.unison.hash(&mut h);
                 look.hash(&mut h);
-                for r in &roman {
-                    match r {
-                        Some(karaoke::Roman::Timed(_, s)) | Some(karaoke::Roman::Text(s)) => s.hash(&mut h),
-                        None => 0u8.hash(&mut h),
-                    }
-                }
+                app.roman_only.hash(&mut h);
+                hash_roman(&roman, &mut h);
                 trans.hash(&mut h);
                 h.finish()
             };
@@ -1785,7 +1826,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     };
     let glow_boost = if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 };
     let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false };
-    let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false, copy_menu: true };
+    let frame = karaoke::Frame { lyrics, key, roman, trans, roman_only: app.roman_only, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false, copy_menu: true };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
     let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None } } else { view.show(ui, frame) };
@@ -1840,7 +1881,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     copied_toast(app, out.copied);
 }
 
-fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
+fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics) {
+    let extras = matching_extras(app.lyrics_extras.as_deref(), id, lyrics, &app.lyric_prefs.target);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     let mut copied = None;
     egui::ScrollArea::vertical().id_salt("plain-lyrics").auto_shrink(false).show(&mut child, |ui| {
@@ -1849,19 +1891,24 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
         let style = &app.look().lyrics;
         let size = (32.0 * style.size.clamp(0.6, 1.6)).min(rect.width() / 12.5).max(18.0);
         for (i, l) in lyrics.lines.iter().enumerate() {
-            let font = theme::lyric_font_for(&style.font, style.weight, size, &l.text);
+            let weight = style.weight;
+            let roman = if app.show_roman && app.roman_only { roman_for(l, extras, i) } else { None };
+            let (text, font) = match roman.map(karaoke::Roman::text) {
+                Some(t) => (t, theme::lyric_font_for(&style.font, weight, size, t)),
+                None => (l.text.as_str(), theme::lyric_line_font_for(&style.font, weight, size, &l.text)),
+            };
             let color = theme::with_alpha(Color32::WHITE, 0.85);
-            let resp = if crate::bidi::has_rtl(&l.text) {
+            let resp = if crate::bidi::has_rtl(text) {
                 // Wrapped in reading order, each row in display order; RTL lines start on the right.
                 let width = ui.available_width();
-                let g = super::widgets::galley_wrapped(ui, &l.text, font, color, width, usize::MAX);
+                let g = super::widgets::galley_wrapped(ui, text, font, color, width, usize::MAX);
                 // Right-click only: no Tab stop, as there's nothing for a key to do.
                 let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::CLICK);
-                let x = if crate::bidi::rtl_base(&l.text) { r.right() - g.size().x } else { r.left() };
+                let x = if crate::bidi::rtl_base(text) { r.right() - g.size().x } else { r.left() };
                 ui.painter().galley(pos2(x, r.top()), g, color);
                 resp
             } else {
-                ui.add(egui::Label::new(egui::RichText::new(&l.text).font(font).color(color)).sense(Sense::CLICK))
+                ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).sense(Sense::CLICK))
             };
             copied = karaoke::copy_menu(&resp, lyrics, i).or(copied);
             ui.add_space(size * 0.25);
@@ -1897,7 +1944,7 @@ fn copied_toast(app: &mut App, copied: Option<karaoke::Copied>) {
 }
 
 /// Sync-type colours from the extension's dock (syllable, word, line, unsynced).
-fn sync_color(k: SyncKind) -> Color32 {
+pub(super) fn sync_color(k: SyncKind) -> Color32 {
     match k {
         SyncKind::Syllable => Color32::from_rgb(196, 160, 255),
         SyncKind::Word => Color32::from_rgb(130, 200, 255),
@@ -1906,7 +1953,7 @@ fn sync_color(k: SyncKind) -> Color32 {
     }
 }
 
-fn sync_label(k: SyncKind) -> &'static str {
+pub(super) fn sync_label(k: SyncKind) -> &'static str {
     match k {
         SyncKind::Syllable => tr!("player-sync-syllable"),
         SyncKind::Word => tr!("player-sync-word"),
@@ -2097,49 +2144,72 @@ fn sleep_row(app: &mut App, ui: &mut Ui) {
 }
 
 fn lyric_options(app: &mut App, ui: &mut Ui) {
-    let Some((id, set)) = app.lyrics.as_ref() else { return };
-    let id = id.clone();
-    let available = app.lyric_prefs.available(set);
-    let Some(shown) = app.lyric_prefs.choose(&id, set) else { return };
-    let n = available.len();
-    let mut pick = None;
-    // One row, the source shown on it; the others open beside the menu.
-    let label = if n > 1 { "Lyrics source" } else { "Only lyrics source" };
-    submenu_row(ui, label, shown.name(), Some(sync_color(shown.sync())), n > 1, |ui| {
-        ui.set_width(300.0);
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.add_space(4.0);
-        for p in &available {
-            if source_row(ui, p.name(), p.sync(), *p == shown) {
-                pick = Some(*p);
-                ui.close();
+    if let Some((id, set)) = app.lyrics.as_ref() {
+        let id = id.clone();
+        let available = app.lyric_prefs.available(set);
+        let shown = app
+            .lyric_prefs
+            .choose(&id, set)
+            .or_else(|| app.lyrics_custom.then(|| set.sources.first().map(|l| l.provider)).flatten());
+        if let Some(shown) = shown {
+            let n = available.len();
+            let mut pick = None;
+            // One row, the source shown on it; the others open beside the menu.
+            let label = if n > 1 { "Lyrics source" } else { "Only lyrics source" };
+            submenu_row(ui, label, shown.name(), Some(sync_color(shown.sync())), n > 1, |ui| {
+                ui.set_width(300.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(4.0);
+                for p in &available {
+                    if source_row(ui, p.name(), p.sync(), *p == shown) {
+                        pick = Some(*p);
+                        ui.close();
+                    }
+                }
+                ui.add_space(4.0);
+            });
+            let tip = format!("Translation · {}", lang_name(&app.lyric_prefs.target));
+            switch_row(ui, &tip, &mut app.show_trans);
+            switch_row(ui, tr!("settings-romanization"), &mut app.show_roman);
+            // This song's timing for the shown source: ‹ +0.0s ›
+            let off = app.lyric_prefs.song_offset(&id, shown);
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+            ui.painter().text(pos2(row.left() + 12.0, row.center().y), egui::Align2::LEFT_CENTER, tr!("player-timing"), theme::regular(14.0), theme::text());
+            let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            sub.spacing_mut().item_spacing.x = 2.0;
+            if mini_icon(&mut sub, icon::CHEVRON_RIGHT, tr!("player-lyrics-later"), true).clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, off + 0.1);
+            }
+            let label = format!("{off:+.1}s").replace("+0.0", "0.0");
+            if mini_text(&mut sub, &label, false, tr!("player-timing-reset")).double_clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, 0.0);
+            }
+            if mini_icon(&mut sub, icon::CHEVRON_LEFT, tr!("player-lyrics-earlier"), true).clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, off - 0.1);
+            }
+            if let Some(p) = pick.filter(|p| *p != shown) {
+                app.lyric_prefs.pick(&id, set, p);
+                log::info!("lyrics: showing {} ({}/{}) by choice", p.key(), available.iter().position(|x| *x == p).map_or(0, |i| i + 1), n);
+                app.lyric_view.reset();
             }
         }
-        ui.add_space(4.0);
-    });
-    let tip = format!("Translation · {}", lang_name(&app.lyric_prefs.target));
-    switch_row(ui, &tip, &mut app.show_trans);
-    switch_row(ui, tr!("settings-romanization"), &mut app.show_roman);
-    // This song's timing for the shown source: ‹ +0.0s ›
-    let off = app.lyric_prefs.song_offset(&id, shown);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-    ui.painter().text(pos2(row.left() + 12.0, row.center().y), egui::Align2::LEFT_CENTER, tr!("player-timing"), theme::regular(14.0), theme::text());
-    let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    sub.spacing_mut().item_spacing.x = 2.0;
-    if mini_icon(&mut sub, icon::CHEVRON_RIGHT, tr!("player-lyrics-later"), true).clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, off + 0.1);
     }
-    let label = format!("{off:+.1}s").replace("+0.0", "0.0");
-    if mini_text(&mut sub, &label, false, tr!("player-timing-reset")).double_clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, 0.0);
+    if widgets::menu_action(ui, Some(icon::SEARCH), tr!("player-search-lyrics")) {
+        app.open_manual_lyrics_dialog();
     }
-    if mini_icon(&mut sub, icon::CHEVRON_LEFT, tr!("player-lyrics-earlier"), true).clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, off - 0.1);
-    }
-    if let Some(p) = pick.filter(|p| *p != shown) {
-        app.lyric_prefs.pick(&id, set, p);
-        log::info!("lyrics: showing {} ({}/{}) by choice", p.key(), available.iter().position(|x| *x == p).map_or(0, |i| i + 1), n);
+    if app.lyrics_custom && widgets::menu_action(ui, None, tr!("player-reset-lyrics"))
+        && let Some(track) = app.playing_track().cloned()
+    {
+        app.lyrics = None;
+        app.lyrics_custom = false;
+        app.lyrics_extras = None;
+        app.extras_asked = None;
+        app.lyrics_extras_gen += 1;
         app.lyric_view.reset();
+        // Its answer is the song's lyrics: not asked for again meanwhile.
+        app.lyrics_ask.asked_elsewhere(&track.id, std::time::Instant::now());
+        let edit = app.lyric_edits.begin(&track.id);
+        app.backend.request(crate::backend::Req::ClearCustomLyrics { track, edit });
     }
 }
 

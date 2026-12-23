@@ -88,6 +88,19 @@ pub fn set_allowed(on: bool) {
     }
 }
 
+/// Stops looking and forgets the speakers found, until `discover` again. The listener
+/// otherwise wakes for every mDNS packet on the network, all day.
+pub fn stop() {
+    let mut discovery = DISCOVERY.lock().unwrap();
+    // A stop invalidates whatever browse is under way (see `set_allowed`).
+    discovery.generation += 1;
+    if let Some(d) = discovery.daemon.take() {
+        let _ = d.shutdown();
+    }
+    SPEAKERS.lock().unwrap().clear();
+    discovery.browsing = false;
+}
+
 /// Starts looking for speakers, once: they come and go in `speakers()` from then on.
 /// Only once AirPlay's wanted (the output device list opened, or a speaker picked), and
 /// the local network scan's allowed.

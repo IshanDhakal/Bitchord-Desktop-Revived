@@ -1,6 +1,6 @@
 //! Discord, Last.fm, the system media controls, the app icon, updates and the tray.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,28 +19,66 @@ const TRAY_REREGISTER: Duration = Duration::from_secs(15);
 /// How many frames a show is re-asserted over, for shells that drop the first one.
 const SHOW_ASSERTS: u8 = 8;
 
-/// The Discord sign-in window's outcome, handed over from its thread: the token
-/// (and the account, when it answered), a window closed with no token, or why
-/// it failed. A closed window is its own outcome — left as "nothing", the
-/// Connect control stayed a spinner forever and no later attempt ran.
+/// Outcome of verifying a pasted Discord fallback token against `/users/@me`.
 pub(super) enum LinkOutcome {
     Connected(String, Option<crate::discord_link::User>),
-    Cancelled,
     Failed(String),
+}
+
+/// Which Discord Rich Presence transport should carry playback right now.
+///
+/// Local desktop IPC is always preferred when a local Discord client is
+/// answering; the linked account gateway only activates as a fallback when no
+/// local desktop client is available.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DiscordRoute {
+    #[default]
+    Off,
+    WaitingForIpc,
+    LocalIpc,
+    AccountGateway,
+}
+
+pub(super) fn choose_discord_route(
+    enabled: bool,
+    has_ipc_worker: bool,
+    ipc_probed: bool,
+    ipc_connected: bool,
+    has_token: bool,
+) -> DiscordRoute {
+    if !enabled {
+        return DiscordRoute::Off;
+    }
+    if has_ipc_worker && !ipc_probed {
+        return DiscordRoute::WaitingForIpc;
+    }
+    if ipc_connected {
+        return DiscordRoute::LocalIpc;
+    }
+    if has_token {
+        return DiscordRoute::AccountGateway;
+    }
+    if has_ipc_worker {
+        return DiscordRoute::LocalIpc;
+    }
+    DiscordRoute::Off
+}
+
+pub(super) fn spawn_discord_ipc(backend: &backend::Backend) -> Option<crate::discord::Discord> {
+    let wake = backend.clone();
+    crate::discord::Discord::spawn(Some(Arc::new(move || wake.wake())))
 }
 
 static LINK_RESULT: std::sync::Mutex<Option<LinkOutcome>> = std::sync::Mutex::new(None);
 
 /// What Connect does with the account lookup's answer: link the token — checked
 /// when the account answered, as the gateway reports a link made while the lookup
-/// couldn't run — or refuse it. A refusal is final: the page handed over a token
-/// Discord won't take (its saved copy, gone stale server-side), and only the
-/// fresh sign-in page `link_discord` clears the way for gets past that.
+/// couldn't run — or refuse it.
 fn connect_verdict(lookup: crate::discord_link::Lookup, token: String) -> LinkOutcome {
     match lookup {
         crate::discord_link::Lookup::Account(user) => LinkOutcome::Connected(token, Some(user)),
         crate::discord_link::Lookup::Unanswered => LinkOutcome::Connected(token, None),
-        crate::discord_link::Lookup::Refused => LinkOutcome::Failed("Discord refused the token. Connect the account again.".into()),
+        crate::discord_link::Lookup::Refused => LinkOutcome::Failed(crate::discord_link::TOKEN_REFUSED_MSG.into()),
     }
 }
 
@@ -94,8 +132,8 @@ mod update_notice_tests {
 
 #[cfg(test)]
 mod connect_verdict_tests {
-    use super::{connect_verdict, LinkOutcome};
-    use crate::discord_link::{Lookup, User};
+    use super::{DiscordRoute, LinkOutcome, choose_discord_route, connect_verdict};
+    use crate::discord_link::{Lookup, TOKEN_REFUSED_MSG, User};
 
     #[test]
     fn only_a_token_discord_takes_is_linked_and_a_refusal_never_is() {
@@ -112,8 +150,25 @@ mod connect_verdict_tests {
         // The token is refused: a failure in the same words as the gateway's.
         assert!(matches!(
             connect_verdict(Lookup::Refused, "token".into()),
-            LinkOutcome::Failed(e) if e == "Discord refused the token. Connect the account again."
+            LinkOutcome::Failed(e) if e == TOKEN_REFUSED_MSG
         ));
+    }
+
+    #[test]
+    fn discord_route_prefers_local_ipc_and_falls_back_to_token_when_ipc_is_absent() {
+        // Off disables both transports.
+        assert_eq!(choose_discord_route(false, true, true, true, true), DiscordRoute::Off);
+        // Wait for the quick initial local IPC probe before opening a token gateway.
+        assert_eq!(choose_discord_route(true, true, false, false, true), DiscordRoute::WaitingForIpc);
+        // Local IPC wins even when a fallback token is saved.
+        assert_eq!(choose_discord_route(true, true, true, true, true), DiscordRoute::LocalIpc);
+        // When local Discord desktop is closed, fall back to the saved account token.
+        assert_eq!(choose_discord_route(true, true, true, false, true), DiscordRoute::AccountGateway);
+        // Without a saved token, stay on the local IPC worker (will connect when Discord starts).
+        assert_eq!(choose_discord_route(true, true, true, false, false), DiscordRoute::LocalIpc);
+        // Builds without an IPC application id can still fall back to a saved token.
+        assert_eq!(choose_discord_route(true, false, false, false, true), DiscordRoute::AccountGateway);
+        assert_eq!(choose_discord_route(true, false, false, false, false), DiscordRoute::Off);
     }
 }
 
@@ -121,14 +176,11 @@ impl App {
     pub(super) fn set_discord_enabled(&mut self, enabled: bool) {
         self.discord_enabled = enabled;
         if enabled {
-            // A linked account publishes presence through the account's own gateway;
-            // without one, the plain IPC client (the app id's card) does it.
-            if self.discord_link_token.is_some() {
-                if self.discord_link.is_none() {
-                    self.discord_link = Some(Arc::new(crate::discord_link::Service::new(&self.backend)));
-                }
-            } else if self.discord.is_none() {
-                self.discord = crate::discord::Discord::spawn();
+            // Always bring up the local desktop IPC worker first; the account
+            // gateway is only started on demand by `sync_discord` if local IPC
+            // is unavailable and a fallback token is saved.
+            if self.discord.is_none() {
+                self.discord = spawn_discord_ipc(&self.backend);
             }
         } else {
             if let Some(discord) = self.discord.take() {
@@ -138,6 +190,8 @@ impl App {
                 link.shutdown();
             }
             self.discord_sent = None;
+            self.discord_updates = Default::default();
+            self.discord_route = DiscordRoute::Off;
         }
     }
 
@@ -259,19 +313,59 @@ impl App {
 
     /// Mirror playback into Discord. Cheap enough to run every frame: it only sends when
     /// the card would look different, as on a new song, play/pause, a seek or new settings.
-    /// A linked account gets the card through its own gateway; a listener who never
-    /// linked one gets the plain IPC card — both laid out by the same wording.
+    /// Local Discord desktop IPC is always preferred; a saved account token only opens its
+    /// gateway as a fallback while no local Discord desktop client is answering.
     pub(super) fn sync_discord(&mut self, ctx: &egui::Context) {
+        if self.discord_link.as_ref().is_some_and(|l| l.is_refused()) {
+            self.handle_discord_token_refused();
+        }
         if !self.discord_enabled {
             return;
         }
-        // A saved link comes back as a service on the first frame.
-        if self.discord_link.is_none() && self.discord_link_token.is_some() {
-            self.discord_link = Some(Arc::new(crate::discord_link::Service::new(&self.backend)));
+        if self.discord.is_none() {
+            self.discord = spawn_discord_ipc(&self.backend);
         }
-        let linked = self.discord_link.is_some() && self.discord_link_token.is_some();
-        if !linked && self.discord.is_none() {
-            return;
+        let has_ipc_worker = self.discord.is_some();
+        let ipc_probed = self.discord.as_ref().is_some_and(|d| d.has_probed());
+        let ipc_connected = self.discord.as_ref().is_some_and(|d| d.is_connected());
+        let route = choose_discord_route(
+            self.discord_enabled,
+            has_ipc_worker,
+            ipc_probed,
+            ipc_connected,
+            self.discord_link_token.is_some(),
+        );
+        match route {
+            DiscordRoute::Off => return,
+            DiscordRoute::WaitingForIpc => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            DiscordRoute::LocalIpc => {
+                // Local desktop Discord is preferred: close any fallback gateway so we
+                // never keep an unnecessary user-token socket open alongside local IPC.
+                if let Some(link) = self.discord_link.take() {
+                    link.shutdown();
+                }
+            }
+            DiscordRoute::AccountGateway => {
+                if self.discord_link.is_none() {
+                    self.discord_link = Some(Arc::new(crate::discord_link::Service::new(&self.backend)));
+                }
+            }
+        }
+        if self.discord_route != route {
+            // Clear any card retained by the local IPC worker when leaving LocalIpc so
+            // it cannot republish a stale song if playback stops before IPC reconnects.
+            if self.discord_route == DiscordRoute::LocalIpc
+                && route != DiscordRoute::LocalIpc
+                && let Some(d) = &self.discord
+            {
+                d.set(None);
+            }
+            self.discord_route = route;
+            self.discord_sent = None;
+            self.discord_updates = Default::default();
         }
         let now = std::time::Instant::now();
         let prefs = &self.discord_prefs;
@@ -315,98 +409,68 @@ impl App {
                 return;
             }
             self.discord_updates.record(now);
-            if linked {
-                let link = self.discord_link.as_ref().expect("checked above").clone();
-                let token = self.discord_link_token.clone().expect("checked above");
-                link.set_presence(token, want.clone());
-            } else if let Some(d) = &self.discord {
-                d.set(want.clone());
+            match route {
+                DiscordRoute::AccountGateway => {
+                    if let (Some(link), Some(token)) = (&self.discord_link, &self.discord_link_token) {
+                        link.set_presence(token.clone(), want.clone());
+                    }
+                }
+                DiscordRoute::LocalIpc => {
+                    if let Some(d) = &self.discord {
+                        d.set(want.clone());
+                    }
+                }
+                DiscordRoute::Off | DiscordRoute::WaitingForIpc => return,
             }
             self.discord_sent = want;
         }
     }
 
-    /// Connect Discord: the sign-in window opens discord.com; the token it hides
-    /// behind a fresh iframe is captured, and only a token Discord takes is filed
-    /// in the vault, with the account it belongs to (for the row's name and picture).
-    pub(super) fn link_discord(&mut self) {
+    /// Save a fallback Discord account token: validates it against `/users/@me`
+    /// and files it in the OS vault only when Discord accepts it.
+    pub(super) fn link_discord_token(&mut self, raw: String) {
         if self.discord_link_busy {
             return;
         }
+        let Some(token) = crate::discord_link::clean_token(&raw) else {
+            let msg = tr!("discord-token-invalid").to_owned();
+            self.discord_link_notice = Some(msg.clone());
+            self.toast(msg);
+            return;
+        };
+        self.discord_link_notice = None;
         self.discord_link_busy = true;
-        let profile = self.backend.discord_profile();
-        let backend = self.backend.clone();
-        let done = move |outcome| {
-            let b = backend.clone();
-            backend.spawn(async move {
-                let result = match outcome {
-                    crate::login::Outcome::Token(token) => {
-                        // The page's token is only believed once Discord takes it: the
-                        // window grabs whatever the profile has saved, and a saved
-                        // token can have died server-side. Filed unasked, it links an
-                        // account whose gateway never opens — "linked", then refused.
-                        let service = crate::discord_link::Service::new(&b);
-                        let verdict = connect_verdict(service.user_info(&token).await, token);
-                        // A token only lives in memory when the vault won't take it: keep
-                        // the sign-in page's session for a retry instead of discarding it.
-                        let saved = match verdict {
-                            LinkOutcome::Connected(token, user) => match crate::vault::set("discord token", b.data_dir(), token.as_bytes()) {
-                                Ok(()) => Ok(LinkOutcome::Connected(token, user)),
-                                Err(e) => {
-                                    log::warn!("saving the Discord sign-in: {e}");
-                                    // The keyring may hold the token and only the file cleanup failed.
-                                    if crate::vault::get("discord token", b.data_dir()).as_deref() == Some(token.as_bytes()) {
-                                        Ok(LinkOutcome::Connected(token, user))
-                                    } else {
-                                        Err(LinkOutcome::Failed("Couldn't save the Discord sign-in. Connect the account again.".into()))
-                                    }
-                                }
-                            },
-                            other => Ok(other),
-                        };
-                        match saved {
-                            Ok(verdict) => {
-                                // One copy of the sign-in, the app's: the profile's saved token
-                                // is what goes stale while the app lives on its own — and what a
-                                // later Connect would hand back over, auto-closing before the
-                                // page could say. `set_cookie`'s rule, for the token window.
-                                let profile = b.discord_profile();
-                                if !tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await.unwrap_or(false) {
-                                    // The old profile could not be deleted: the next sign-in
-                                    // gets a fresh one instead of reusing its session.
-                                    b.rotate_discord_profile();
-                                }
-                                verdict
-                            }
-                            // The vault write failed: keep the page's session for a retry.
-                            Err(outcome) => outcome,
+        let b = self.backend.clone();
+        self.backend.spawn(async move {
+            let service = crate::discord_link::Service::new(&b);
+            let verdict = connect_verdict(service.user_info(&token).await, token);
+            let result = match verdict {
+                LinkOutcome::Connected(token, user) => match crate::vault::set("discord token", b.data_dir(), token.as_bytes()) {
+                    Ok(()) => LinkOutcome::Connected(token, user),
+                    Err(e) => {
+                        log::warn!("saving the Discord sign-in: {e}");
+                        if crate::vault::get("discord token", b.data_dir()).as_deref() == Some(token.as_bytes()) {
+                            LinkOutcome::Connected(token, user)
+                        } else {
+                            LinkOutcome::Failed(tr!("discord-token-save-failed").to_owned())
                         }
                     }
-                    // No token came out of the page; the busy flag still has to end.
-                    crate::login::Outcome::Cancelled | crate::login::Outcome::Cookie(_) => LinkOutcome::Cancelled,
-                    crate::login::Outcome::Failed(e) => LinkOutcome::Failed(e),
-                };
-                *LINK_RESULT.lock().unwrap() = Some(result);
-                b.wake();
-            });
-        };
-        crate::login::spawn(crate::login::Site::Discord, profile, done);
+                },
+                other => other,
+            };
+            *LINK_RESULT.lock().unwrap() = Some(result);
+            b.wake();
+        });
     }
 
-    /// The sign-in window's outcome, if one has landed since last asked.
+    /// Outcome of the fallback token check, if one landed since last asked.
     pub(super) fn take_discord_link_result(&mut self) -> Option<LinkOutcome> {
-        if self.discord_cleanup.as_ref().is_some_and(|done| done.load(Ordering::Acquire)) {
-            self.discord_cleanup = None;
-            self.discord_link_busy = false;
-        }
         let r = LINK_RESULT.lock().unwrap().take()?;
         self.discord_link_busy = false;
         Some(r)
     }
 
-    /// Disconnect the linked account: the gateway goes away, the token is deleted,
-    /// and the sign-in page's own copy of the session goes with it — kept, it signs
-    /// the next Connect straight back into the old account, without showing it.
+    /// Remove the saved fallback account token and shut down any fallback gateway.
     pub(super) fn unlink_discord(&mut self) {
         if let Some(link) = self.discord_link.take() {
             link.shutdown();
@@ -414,27 +478,31 @@ impl App {
         crate::vault::delete("discord token", self.backend.data_dir());
         self.discord_link_token = None;
         self.discord_link_user = None;
-        self.discord_sent = None;
-        // The next Connect must not open the folder this cleanup is deleting.
-        self.discord_link_busy = true;
-        let done = Arc::new(AtomicBool::new(false));
-        self.discord_cleanup = Some(done.clone());
-        let profile = self.backend.discord_profile();
-        let backend = self.backend.clone();
-        let wake = backend.clone();
-        let task = backend.clone();
-        backend.spawn(async move {
-            if !tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await.unwrap_or(false) {
-                // Keep the old session out of the next Connect even if it couldn't be deleted.
-                task.rotate_discord_profile();
-            }
-            done.store(true, Ordering::Release);
-            wake.wake();
-        });
-        // Fall back to the plain IPC card while presence stays on.
-        if self.discord_enabled && self.discord.is_none() {
-            self.discord = crate::discord::Discord::spawn();
+        self.discord_link_notice = None;
+        self.discord_token_draft.clear();
+        self.discord_show_token = false;
+        // Preserve active local IPC tracking when only removing a standby fallback token
+        // so stopping playback still sends a clear to the local Discord client.
+        let keeping_ipc = self.discord_route == DiscordRoute::LocalIpc
+            && self.discord_enabled
+            && self.discord.as_ref().is_some_and(|d| d.is_connected());
+        if !keeping_ipc {
+            self.discord_sent = None;
+            self.discord_updates = Default::default();
+            self.discord_route = DiscordRoute::Off;
         }
+        if self.discord_enabled && self.discord.is_none() {
+            self.discord = spawn_discord_ipc(&self.backend);
+        }
+    }
+
+    /// Discord rejected the saved fallback token (`4004`): clear the dead token from
+    /// the vault, preserve the reason on the Settings row, and keep local IPC active.
+    pub(super) fn handle_discord_token_refused(&mut self) {
+        log::warn!("discord link: fallback gateway refused token (4004); clearing saved token");
+        self.unlink_discord();
+        self.discord_link_notice = Some(crate::discord_link::TOKEN_REFUSED_MSG.to_owned());
+        self.toast(crate::discord_link::TOKEN_REFUSED_MSG);
     }
 
     /// Tell Last.fm what's playing, and scrobble it once it has played half its length
@@ -485,6 +553,25 @@ impl App {
             self.scrobble = Some((self.generation, true));
             self.backend.spawn(async move { crate::lastfm::scrobble(&http, play).await });
         }
+    }
+
+    /// How long until the playing song has played enough to scrobble, while it hasn't yet:
+    /// the hidden window wakes for it then (`sync_scrobbles`).
+    pub(super) fn scrobble_wait(&self) -> Option<Duration> {
+        if (self.lastfm_user.is_none() && self.listenbrainz_user.is_none()) || !self.playing() || self.buffering {
+            return None;
+        }
+        let (generation, done) = self.scrobble?;
+        if generation != self.generation || done {
+            return None;
+        }
+        let dur = Duration::from_millis(self.audio.status.duration_ms.load(Ordering::Relaxed));
+        if dur < Duration::from_secs(30) {
+            return None;
+        }
+        let left = (dur / 2).min(Duration::from_secs(240)).saturating_sub(self.audio.status.position());
+        // The song's position moves at its speed; a little after, so it's past the mark.
+        Some(left.div_f64(f64::from(self.audio.status.speed()).max(0.1)) + Duration::from_millis(50))
     }
 
     pub(super) fn lastfm_sign_in(&mut self) {
@@ -1165,7 +1252,60 @@ impl App {
         if wayland {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         } else {
-            self.show_window(ctx);
+            if std::mem::take(&mut self.hidden_to_tray) {
+                log::info!("bringing the window back from the tray");
+            }
+            // Re-asserted over the next few frames (see `tray_window`), so one dropped
+            // request doesn't strand the window.
+            self.show_asserts = SHOW_ASSERTS;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    /// Hidden (minimized or in the tray) for a while: give back the memory that only
+    /// drawing needs. The pictures' textures and their downloaded copies go, then Windows
+    /// is asked to page out what's left unused. Shown again, the covers come back from the
+    /// disk cache. `YTM_TRIM_AFTER=<secs>` changes the wait. Not while the song-recognition
+    /// card is up: it's a window of its own, shown with the app's hidden, and its cover
+    /// would go blank.
+    pub(super) fn trim_hidden(&mut self, ctx: &egui::Context) {
+        if !self.window_hidden || self.recognize.phase().is_some() {
+            self.hidden_since = None;
+            self.trim = super::Trim::No;
+            return;
+        }
+        // Not the pass's time: no pass runs for a minimized window, so that one stands still.
+        let since = *self.hidden_since.get_or_insert_with(std::time::Instant::now);
+        match self.trim {
+            super::Trim::No => {
+                let after = dev_var("YTM_TRIM_AFTER").and_then(|v| v.parse().ok()).unwrap_or(crate::trim::AFTER.as_secs_f64());
+                let left = after - since.elapsed().as_secs_f64();
+                if left > 0.0 {
+                    ctx.request_repaint_after(Duration::from_secs_f64(left));
+                    return;
+                }
+                ctx.forget_all_images();
+                super::comments::forget_gifs();
+                // Covered, the frame painted for it is what would show when uncovered, until
+                // that's noticed: the textures go with the next frame drawn instead.
+                if self.occluded {
+                    self.trim = super::Trim::Page;
+                    ctx.request_repaint();
+                    return;
+                }
+                // eframe paints nothing for a minimized window, and the textures would only
+                // go with the next painted frame: when it's back.
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                ctx.request_repaint();
+                self.trim = super::Trim::Paint;
+            }
+            super::Trim::Page => {
+                crate::trim::working_set();
+                self.trim = super::Trim::Done;
+            }
+            super::Trim::Paint | super::Trim::Done => {}
         }
     }
 
@@ -1175,9 +1315,17 @@ impl App {
         if std::mem::take(&mut self.hidden_to_tray) {
             log::info!("bringing the window back from the tray");
         }
+        // Bring it back from being covered too: the occlusion look goes again at once.
+        self.occlusion.recheck();
         // Re-asserted over the next few frames (see `tray_window`), so one dropped
         // request doesn't strand the window.
         self.show_asserts = SHOW_ASSERTS;
+        self.focus_mini_switch_at = None;
+        if self.focus_mini_active {
+            self.focus_mini_active = false;
+            self.focus_mini_interacted = false;
+            self.mini.request(false);
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

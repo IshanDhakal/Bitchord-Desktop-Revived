@@ -58,6 +58,10 @@ pub struct Track {
     /// Length in seconds, when Spotify gives one.
     #[serde(default)]
     pub duration: Option<u32>,
+    /// `spotify:track:…` (`spotify:local:…` for a file), which tells one song from another
+    /// when a synced playlist is read again.
+    #[serde(default)]
+    pub uri: Option<String>,
 }
 
 impl Track {
@@ -75,6 +79,8 @@ pub struct SearchHit {
 
 pub struct Playlist {
     pub name: String,
+    /// The cover, about 64 px (none for Liked Songs).
+    pub art: Option<String>,
     pub tracks: Vec<Track>,
     /// Removed songs, podcast episodes and other items with no title or artist.
     pub skipped: usize,
@@ -328,7 +334,7 @@ impl Client {
         let body = self.query("fetchPlaylist", variables).await?;
         let playlist = &body["data"]["playlistV2"];
         if playlist.is_null() || playlist["__typename"] == "NotFound" {
-            bail!(tr!("transfer-error-playlist-not-found"));
+            return Err(anyhow::Error::new(NotFound));
         }
         Ok(playlist.clone())
     }
@@ -375,13 +381,14 @@ impl Client {
                 items.extend(page);
             }
         }
-        to_playlist(tr!("transfer-liked-songs").to_owned(), &items)
+        to_playlist(tr!("transfer-liked-songs").to_owned(), None, &items)
     }
 
     /// The whole playlist: one page for the name and total, then every other page at once.
     pub async fn playlist(&self, id: &str, on_progress: impl Fn(usize, usize)) -> Result<Playlist> {
         let first = self.page(id, 0, PAGE).await?;
         let name = first["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("Spotify returned no playlist name")?.to_owned();
+        let cover = first["images"]["items"].as_array().and_then(|i| i.first()).and_then(|i| art(&i["sources"]));
         let total = first["content"]["totalCount"].as_u64().unwrap_or(0) as usize;
         let mut items: Vec<Value> = first["content"]["items"].as_array().cloned().unwrap_or_default();
         let total = total.max(items.len());
@@ -400,7 +407,7 @@ impl Client {
             .await?;
         pages.sort_by_key(|(offset, _)| *offset);
         items.extend(pages.into_iter().flat_map(|(_, page)| page));
-        to_playlist(name, &items)
+        to_playlist(name, cover, &items)
     }
 }
 
@@ -437,7 +444,7 @@ fn art(sources: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn to_playlist(name: String, items: &[Value]) -> Result<Playlist> {
+fn to_playlist(name: String, art: Option<String>, items: &[Value]) -> Result<Playlist> {
     let mut tracks = Vec::with_capacity(items.len());
     let mut skipped = 0;
     for item in items {
@@ -447,7 +454,7 @@ fn to_playlist(name: String, items: &[Value]) -> Result<Playlist> {
         }
     }
     ensure!(!tracks.is_empty(), tr!("transfer-error-no-songs"));
-    Ok(Playlist { name, tracks, skipped })
+    Ok(Playlist { name, art, tracks, skipped })
 }
 
 fn parse_track(item: &Value) -> Option<Track> {
@@ -456,9 +463,10 @@ fn parse_track(item: &Value) -> Option<Track> {
         track = &track["data"];
     }
     let name = track["name"].as_str()?.trim();
+    let uri = track["uri"].as_str().filter(|u| !u.is_empty()).map(str::to_owned);
     if track["__typename"] == "LocalTrack" {
         let artists = split_artists(track["artistName"].as_str().unwrap_or_default());
-        return (!name.is_empty()).then(|| Track { name: name.to_owned(), artists, local: true, art: None, duration: None });
+        return (!name.is_empty()).then(|| Track { name: name.to_owned(), artists, local: true, art: None, duration: None, uri });
     }
     let artists = track["artists"]["items"].as_array().or(track["artists"].as_array())?;
     let artists: Vec<String> = artists
@@ -473,7 +481,7 @@ fn parse_track(item: &Value) -> Option<Track> {
         .into_iter()
         .find_map(Value::as_u64)
         .map(|ms| ((ms + 500) / 1000) as u32);
-    (!name.is_empty() && !artists.is_empty()).then(|| Track { name: name.to_owned(), artists, local: false, art, duration })
+    (!name.is_empty() && !artists.is_empty()).then(|| Track { name: name.to_owned(), artists, local: false, art, duration, uri })
 }
 
 /// A local file's artist field, which lists every artist in one string.
@@ -543,6 +551,18 @@ impl std::fmt::Display for SignedOut {
 }
 
 impl std::error::Error for SignedOut {}
+
+/// Spotify has no such playlist, or it's private and this isn't its owner.
+#[derive(Debug)]
+pub struct NotFound;
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", tr!("transfer-error-playlist-not-found"))
+    }
+}
+
+impl std::error::Error for NotFound {}
 
 /// Spotify's clock, as the web player reads it: the code is refused once this computer's
 /// clock is a minute or so off. Falls back to this computer's clock.
@@ -748,6 +768,7 @@ mod tests {
         assert_eq!(hits[0].track.name, "Brat");
         assert_eq!(hits[0].track.artists, ["Charli XCX"]);
         assert_eq!(hits[0].track.duration, Some(220));
+        assert_eq!(hits[0].track.uri.as_deref(), Some("spotify:track:4uLU6hGCN0BvZ1MQf9SUmu"));
     }
 
     #[test]

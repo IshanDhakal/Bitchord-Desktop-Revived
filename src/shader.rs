@@ -493,7 +493,12 @@ impl eframe::egui_wgpu::CallbackTrait for WgpuPaint {
         let p = &self.p;
         let px = self.rect.size() * screen.pixels_per_point;
         let u = [p.blend, p.time, p.intensity, p.scale, p.saturation, p.dim, px.x, px.y];
-        queue.write_buffer(&s.uniforms, 0, &u.iter().flat_map(|f| f.to_ne_bytes()).collect::<Vec<u8>>());
+        // The 32 bytes on the stack: this runs for every draw of every frame.
+        let mut bytes = [0u8; 32];
+        for (b, f) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(u) {
+            *b = f.to_ne_bytes();
+        }
+        queue.write_buffer(&s.uniforms, 0, &bytes);
         Vec::new()
     }
 

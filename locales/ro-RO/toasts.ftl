@@ -1,6 +1,11 @@
 ### The short notices at the bottom of the window.
 
+
 airplay-failed = a apărut o eroare
+
+## Recognize song: the card by the player bar while it listens to what the computer
+## plays, and with what Shazam heard.
+
 # The card's window title. Experimental: it uses an unofficial Shazam service.
 recognize-overline = Identifică piesa · Experimental
 # The command: in the tray menu, the shortcuts, the palette, and on the search box.
@@ -27,3 +32,5 @@ recognize-play = Redă
 recognize-playlist = Adaugă în playlist
 recognize-cancel = Anulează
 recognize-dismiss = Închide
+toast-lyrics-saved = Versuri salvate
+toast-lyrics-reset-failed = Nu s-au putut reseta versurile

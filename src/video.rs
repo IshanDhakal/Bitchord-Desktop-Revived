@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use openh264::OpenH264API;
@@ -480,8 +480,40 @@ pub fn content_uv(frame: &egui::ColorImage) -> Option<egui::Rect> {
 #[derive(Default)]
 struct Shared {
     frames: Mutex<VecDeque<Frame>>,
+    /// Told when the UI takes frames (it looks every frame it draws), and when it stops:
+    /// the decoding thread waits on it instead of looking every few milliseconds.
+    taken: Condvar,
     stop: AtomicBool,
     failed: AtomicBool,
+}
+
+/// Without a word from the UI, a paused video's thread looks this often whether the clock
+/// jumped (a seek the UI didn't draw a frame for).
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+impl Shared {
+    /// Waits while `wait` holds for the frames, until the UI takes one, it stops, or
+    /// `most` passes. Once only: the caller looks again (the clock may have jumped).
+    fn nap(&self, wait: impl FnOnce(&VecDeque<Frame>) -> bool, most: Duration) {
+        let frames = self.frames.lock().unwrap();
+        // Under the lock, as `stop` and `took` tell under it too: no word goes missing.
+        if self.stop.load(Ordering::Relaxed) || !wait(&frames) {
+            return;
+        }
+        drop(self.taken.wait_timeout(frames, most).unwrap());
+    }
+
+    /// The UI looked for a frame: the thread sees to the room, or to a jumped clock.
+    fn took(&self) {
+        self.taken.notify_all();
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Taken and let go, so a thread between looking at `stop` and waiting has waited.
+        drop(self.frames.lock().unwrap());
+        self.taken.notify_all();
+    }
 }
 
 /// A video being decoded along with the audio. Stops when dropped.
@@ -521,6 +553,9 @@ impl Player {
         while frames.front().is_some_and(|f| f.pts <= now) {
             due = frames.pop_front();
         }
+        drop(frames);
+        // Taken or not: a frame drawn is also when a seek or a resume shows.
+        self.shared.took();
         due
     }
 
@@ -532,7 +567,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.stop();
     }
 }
 
@@ -658,7 +693,9 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                     if shared.frames.lock().unwrap().len() < ready {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    // The UI taking a frame wakes it at once; otherwise this is the look
+                    // for a clock that jumped (a seek with no frame drawn).
+                    shared.nap(|f| f.len() >= ready, LOOK_EVERY);
                 }
                 shared.frames.lock().unwrap().push_back(frame);
                 if let Some((since, from)) = waiting_since.take() {

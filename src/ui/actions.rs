@@ -62,6 +62,13 @@ impl App {
                 self.queue_list = None;
                 self.play_list(tracks, 0);
             }
+            Action::PlayAll(tracks) => {
+                self.queue_source = None;
+                self.queue_list = None;
+                // A radio still on its way was for the queue this replaces, even if its song is in it.
+                self.radio_pending = false;
+                self.play_list(tracks, 0);
+            }
             // In a locked party the only permitted list play is the room's current song:
             // that's a pause/resume toggle, not a queue replacement.
             Action::PlayRows(entries, i, _) if self.jam.locked() && entries.get(i).is_some_and(|e| self.playing_song().is(&e.track.id)) => self.toggle(),
@@ -256,6 +263,26 @@ impl App {
                     self.prefetch_next();
                 }
             }
+            Action::QueueRemoveMany(rows) => {
+                // The steered phone's own queue, as one removal per row: the link protocol
+                // can remove a row on it, but not many at once.
+                if let Some(remote) = self.steered() {
+                    if self.is_connect_remote() {
+                        self.toast("Queue editing isn't supported while playing on your phone.");
+                    } else {
+                        for row in &rows {
+                            if let Some(spot) = steer_spot(&remote, *row) {
+                                self.connect.link.remote_queue("remove", spot);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(saved) = self.queue.remove_many(&rows) {
+                    self.toast_undo(tr!("status-removed-queue"), Undo::Queue(saved));
+                    self.prefetch_next();
+                }
+            }
             Action::QueueNext(i) => {
                 // A steered phone's up next is its own queue, mirrored here: the link
                 // protocol can jump or remove a row on it, but not reorder one, so the
@@ -365,6 +392,15 @@ impl App {
                 }
                 self.send_rating_edit(Req::LikeMany { video_ids: tracks.into_iter().map(|t| t.id).collect(), like });
             }
+            Action::Hide(id, hide) => {
+                // A hidden song staged to follow gapless is dropped (`sync_staged`).
+                let hidden = std::sync::Arc::make_mut(&mut self.hidden_tracks);
+                if hide {
+                    hidden.insert(id);
+                } else {
+                    hidden.remove(&id);
+                }
+            }
             Action::Share(target) => {
                 self.share_pending = Some(share_url(&target));
                 self.toast(tr!("status-link-copied"));
@@ -384,6 +420,7 @@ impl App {
             Action::DownloadMany(target, title, tracks) => {
                 self.backend.request(Req::DownloadMany { target, title, tracks, confirmed: false });
             }
+            Action::ExportPlaylist { id, title, format } => self.backend.request(Req::ExportPlaylist { id, title, format }),
             Action::DeleteDownload(t) => self.backend.request(Req::Delete { track: t }),
             Action::CancelDownload(key) => self.backend.cancel_downloads(&key),
             Action::AddToPlaylist(tracks) => {
@@ -428,6 +465,7 @@ impl App {
                     });
                 }
             }
+            Action::PreviewAlbumCover(thumbs) => self.dialog = Some(Dialog::AlbumCover(super::dialogs::AlbumCover::new(thumbs))),
             Action::SortPlaylist(id, actions) => {
                 self.sorting.insert(id.clone(), super::lists::SortWait::new(actions.clone()));
                 self.backend.request(Req::SortPlaylist { id, actions });
@@ -446,10 +484,21 @@ impl App {
             Action::SaveToLibrary(target, save) => {
                 if !self.logged_in {
                     self.toast(tr!("status-sign-in-save"));
+                } else if !save {
+                    self.remove_from_library_soon(target);
+                } else if self.removing_from_library(&target) {
+                    self.undo();
+                } else if self.save_again_after_removal(&target) {
+                    // Its removal is on its way: shown saved now, and saved once that's answered.
                 } else {
-                    self.backend.request(Req::SaveToLibrary { target, save });
+                    // Not shown as being removed any more (a removal this app no longer keeps).
+                    if let Target::Song(t) = &target {
+                        super::saved::set_removing_song(&t.id, false);
+                    }
+                    self.backend.request(Req::SaveToLibrary { target, save: true });
                 }
             }
+            Action::SpeedDial(target, pin) => self.backend.request(Req::SpeedDial { target, pin }),
             Action::Subscribe(on) => {
                 if !self.logged_in {
                     self.toast(tr!("status-sign-in-subscribe"));
@@ -468,7 +517,12 @@ impl App {
                     self.np_open = open;
                 }
             }
-            Action::Mini(on) => self.mini.request(on),
+            Action::Mini(on) => {
+                self.focus_mini_active = false;
+                self.focus_mini_interacted = false;
+                self.focus_mini_switch_at = None;
+                self.mini.request(on);
+            }
             Action::RevertQuality => {
                 // Mark the playing stream's id (a song version differs from the listed id)
                 // so resolve skips hi-res for it, then replay at the same position.
@@ -526,7 +580,7 @@ impl App {
         // and the playlist reloads when it confirms.
         c.remove_rows(rows);
         log::debug!("list {playlist}: removing {} entries", items.len());
-        self.lists.edits.remove(&playlist, items.iter().map(|(_, set)| set.clone()));
+        self.lists.edits.remove(&playlist, &items);
         // Picks are by row number, and only the open playlist's rows were picked.
         if self.page_list() == Some(playlist.as_str()) {
             self.selection.clear();
@@ -665,12 +719,23 @@ impl App {
         palette::shortcut(self, ctx);
         let keys = &self.keybinds.bindings;
         use keybinds::Cmd;
-        let (space, back, fwd, next, prev, seek_bwd, seek_fwd, lyr, queue, np, full, search, vol_up, vol_down, mute, mini) = (
+        // Shift+N / Shift+P join the rebindable pair as extra triggers (#834): once
+        // per press, and never while a text box or other widget has the focus.
+        let shift_key = |key: egui::Key| {
+            !ctx.text_edit_focused()
+                && ctx.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. }
+                            if *k == key && m.shift && !m.ctrl && !m.alt && !m.command)
+                    })
+                })
+        };
+        let (space, back, fwd, next, prev, seek_bwd, seek_fwd, lyr, queue, np, full, search, vol_up, vol_down, mute, mini, switch_device) = (
             keys.matches(Cmd::TogglePlay, ctx),
             keys.matches(Cmd::Back, ctx) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)),
             keys.matches(Cmd::Forward, ctx) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2)),
-            keys.matches(Cmd::Next, ctx),
-            keys.matches(Cmd::Prev, ctx),
+            keys.matches(Cmd::Next, ctx) || shift_key(egui::Key::N),
+            keys.matches(Cmd::Prev, ctx) || shift_key(egui::Key::P),
             keys.matches(Cmd::SeekBackward, ctx),
             keys.matches(Cmd::SeekForward, ctx),
             // Once per press, like the toggles below: L and Q flip their panel, and
@@ -685,6 +750,7 @@ impl App {
             // Once per press: holding it doesn't flip back and forth.
             keys.matches_once(Cmd::Mute, ctx),
             keys.matches_once(Cmd::MiniPlayer, ctx),
+            keys.matches_once(Cmd::SwitchDevice, ctx),
         );
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         // Quits for real, with Close to tray on too: GNOME has no tray to quit from (#143).
@@ -699,6 +765,9 @@ impl App {
         }
         if mini {
             self.actions.push(Action::Mini(!self.mini.target()));
+        }
+        if switch_device {
+            self.toggle_pinned_device();
         }
         // The mini player has no pages or now playing to go to, nor does a window on
         // its way back until it's there.
@@ -779,6 +848,9 @@ impl App {
                     }
                     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 }
+            } else if self.queue.sel.on && self.queue_shown() {
+                // Picking in the queue: its Esc, not the panel behind the picks.
+                self.queue.sel.clear();
             } else {
                 self.np_open = false;
             }
@@ -799,6 +871,38 @@ impl App {
         if mute {
             super::shell::toggle_mute(self, ctx);
         }
+    }
+
+    /// Plays on `to` from now on, `name` saying which it is while it isn't found.
+    pub(super) fn set_destination(&mut self, to: crate::destination::Destination, name: String) {
+        self.audio.send(crate::audio::AudioCmd::SetDestination(to.clone()));
+        self.destination = to;
+        self.destination_name = name;
+    }
+
+    /// The keyboard shortcut for it (Settings > Keyboard shortcuts): jump between the two
+    /// pinned devices. The pin the app isn't playing through wins. A pinned card that isn't
+    /// connected is still picked, as in Play on, and the system's default plays until it's
+    /// back: the toast says so rather than that it's playing there.
+    pub(super) fn toggle_pinned_device(&mut self) {
+        use crate::destination::Destination;
+        let Some((to, name)) = next_pin(&self.destination, self.pinned_a.clone(), self.pinned_b.clone()) else {
+            return;
+        };
+        let said = match &to {
+            Destination::Local(Some(id)) => {
+                // Listed as Play on lists them, around the device playing, so its label
+                // finds this one too.
+                self.output_devices = crate::audio::output_devices(Some(id));
+                super::pages::card_label(id, &name, &self.output_devices)
+            }
+            _ => Ok(name.clone()),
+        };
+        self.set_destination(to, name);
+        self.toast(match said {
+            Ok(name) => crate::tr!("settings-playing-on", name = name.as_str()),
+            Err(missing) => missing,
+        });
     }
 
     /// Now playing on its lyrics, or, on them already, on its art (L and the lyrics button).
@@ -905,6 +1009,16 @@ impl App {
     /// queue becomes this list, rather than pausing it: the queue plays from somewhere else.
     pub(super) fn click_replays(&self) -> bool {
         !super::queue::pauses_in(self.page_queue_list().as_ref(), self.queue_list.as_ref(), self.queue.plays_elsewhere())
+    }
+}
+
+/// The song a song row's click would play, for choosing a transfer match with it instead
+/// (`Rows::play`). Only rows ask: a page's Play, Resume and Radio pills, a menu's Start
+/// radio and the like still play while a match is being chosen.
+pub(super) fn picked_track(a: &Action) -> Option<Track> {
+    match a {
+        Action::Play(tracks, i) => tracks.get(*i).cloned(),
+        _ => None,
     }
 }
 
@@ -1031,5 +1145,55 @@ mod share_tests {
         assert_eq!(share_url(&Target::Playlist("MPSPPL123".into())), "https://music.youtube.com/playlist?list=PL123");
         assert_eq!(share_url(&Target::Album("MPRE123".into())), "https://music.youtube.com/browse/MPRE123");
         assert_eq!(share_url(&Target::Artist("UC123".into())), "https://music.youtube.com/channel/UC123");
+    }
+}
+
+#[cfg(test)]
+mod transfer_pick_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_that_plays_a_song_names_it_for_the_match() {
+        let track = |id: &str| Track { id: id.into(), ..Track::default() };
+        let t = track("abc123");
+        assert_eq!(picked_track(&Action::Play(vec![track("x"), t.clone()], 1)).unwrap().id, "abc123");
+        // No one song: a radio, an empty list, a whole album, a card opened, a page, no song.
+        assert_eq!(picked_track(&Action::Radio(t.clone())), None);
+        assert_eq!(picked_track(&Action::Play(vec![], 0)), None);
+        assert_eq!(picked_track(&Action::PlayCollection(Target::Album("MPRE123".into()), false)), None);
+        assert_eq!(picked_track(&Action::Open(Target::Song(t))), None);
+        assert_eq!(picked_track(&Action::Go(Page::Transfer)), None);
+    }
+}
+
+/// The pinned device a switch goes to: the one the app isn't playing through. With one
+/// pin or none, or the same device pinned twice, there is nowhere to go.
+fn next_pin(current: &crate::destination::Destination, a: Option<super::Pin>, b: Option<super::Pin>) -> Option<super::Pin> {
+    let (Some(a), Some(b)) = (a, b) else { return None };
+    if a.0 == b.0 {
+        return None;
+    }
+    if *current == a.0 { Some(b) } else { Some(a) }
+}
+
+#[cfg(test)]
+mod pinned_device_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_lands_on_the_pin_not_playing() {
+        use crate::destination::Destination;
+        let card = |id: &str| (Destination::Local(Some(id.to_owned())), id.to_owned());
+        let (a, b) = (card("a"), card("b"));
+        // Playing through A: to B. Playing through B, or the system's default: to A.
+        assert_eq!(next_pin(&Destination::Local(Some("a".into())), Some(a.clone()), Some(b.clone())).map(|(d, _)| d), Some(Destination::Local(Some("b".into()))));
+        assert_eq!(next_pin(&Destination::Local(Some("b".into())), Some(a.clone()), Some(b.clone())).map(|(d, _)| d), Some(Destination::Local(Some("a".into()))));
+        assert_eq!(next_pin(&Destination::Local(None), Some(a.clone()), Some(b.clone())).map(|(d, _)| d), Some(Destination::Local(Some("a".into()))));
+        // One pin or none: nowhere to go.
+        assert_eq!(next_pin(&Destination::Local(None), Some(a.clone()), None), None);
+        assert_eq!(next_pin(&Destination::Local(None), None, None), None);
+        // The same card pinned twice, as saved by hand: nowhere to go either.
+        assert_eq!(next_pin(&Destination::Local(Some("a".into())), Some(a.clone()), Some(a.clone())), None);
+        assert_eq!(next_pin(&Destination::Local(None), Some(a.clone()), Some((a.0.clone(), "other name".into()))), None);
     }
 }

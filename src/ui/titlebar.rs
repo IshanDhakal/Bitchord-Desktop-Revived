@@ -382,22 +382,22 @@ pub fn below_lights(ctx: &egui::Context) -> f32 {
     if lights_rect(ctx).is_some() { HEIGHT } else { 0.0 }
 }
 
-/// Once a frame, before drawing: macOS keeps the traffic lights on the app's top row.
-/// `full`: the full window is up (the mini player keeps the system's title strip),
-/// None while switching between them.
+/// Once a frame, before drawing: macOS keeps the traffic lights on the app's top row, and
+/// Windows forgets where the maximize button was until it's drawn again (not in the mini
+/// player or full screen). `full` means the full window layout is showing.
 ///
 /// macOS puts them back where its own title strip would have them when it lays the
 /// window out again (resized, full screen left, the frame back after the mini player),
 /// and that can come after the frame drawn for the change. So for a moment after one,
 /// it's looked at again a few times a second, until they stay put.
-pub fn sync(ctx: &egui::Context, full: Option<bool>) {
+pub fn sync(ctx: &egui::Context, full: bool) {
     #[cfg(target_os = "macos")]
     if inset() {
         let id = Id::unique("titlebar-sync");
         let (now, state) = ctx.input(|i| (i.time, (i.viewport().inner_rect.map(|r| r.size()), i.viewport().fullscreen, i.focused)));
         let (last, until) = ctx.data(|d| d.get_temp::<((Option<egui::Vec2>, Option<bool>, bool), f64)>(id)).map_or((None, 0.0), |(l, u)| (Some(l), u));
         let until = if last != Some(state) { now + 1.0 } else { until };
-        let moved = full.is_some_and(|full| mac::sync(full, f64::from(HEIGHT) / 2.0, f64::from(LIGHTS_X)));
+        let moved = full && mac::sync(f64::from(HEIGHT) / 2.0, f64::from(LIGHTS_X));
         let until = if moved { until.max(now + 0.5) } else { until };
         ctx.data_mut(|d| d.insert_temp(id, (state, until)));
         if now < until {
@@ -642,15 +642,38 @@ pub fn set_hwnd(hwnd: *mut std::ffi::c_void, gl_vendor: Option<&str>) {
 /// where a captioned window's drawable area would start, a caption's height lower than
 /// the window's, while the pointer lands where it should. Full screen, which drops the
 /// style, and the system title bar, whose drawable area does start below a caption,
-/// show it in place. Dropping the style costs only those animations, so it's for
-/// Intel's OpenGL alone. `YTM_DROP_CAPTION=1` drops it anywhere, `=0` keeps it.
+/// show it in place. Dropping the style costs only those animations, so it's for the
+/// older chips' Intel drivers alone. `YTM_DROP_CAPTION=1` drops it anywhere, `=0` keeps it.
+///
+/// Only the older chips have that offset: an Xe or Arc driver draws in place, and
+/// dropping the caption there costs the animations for nothing (#701, where an Iris Xe
+/// machine lost them after an update). `older_intel` is which side of that line a driver
+/// string falls on, so the reported renderer has to travel with the vendor.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn drop_caption(gl_vendor: Option<&str>, forced: Option<&str>) -> bool {
     match forced {
         Some("1") => true,
         Some("0") => false,
-        _ => gl_vendor.is_some_and(|v| v.to_ascii_lowercase().contains("intel")),
+        _ => gl_vendor.is_some_and(older_intel),
     }
+}
+
+/// Whether an OpenGL driver string is an Intel one from the chips whose drawable area sits
+/// a caption too low without the caption style (#196), rather than from the ones that draw
+/// in place, where dropping the caption only costs the window's animations (#701).
+///
+/// The offset was reported on an HD 5500, a Gen8 chip. Xe (Gen12, Iris Xe included) and
+/// Arc are not reported, and an Iris Xe machine has the animations until this workaround
+/// takes them (#701), so those keep the caption. "Iris" alone doesn't say which side a
+/// chip is on: Iris 6100 is a Gen8 chip like the HD 5500, Iris Plus 640 a Gen9 one like the
+/// UHD 630. A string that names neither the old parts nor the new ones is left as it was
+/// before: it drops the caption, since a drawing bug is worse than a missing animation,
+/// and `YTM_DROP_CAPTION=0` is still there for it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn older_intel(gl: &str) -> bool {
+    let gl = gl.to_ascii_lowercase();
+    let newer = ["xe", "arc"].iter().any(|chip| gl.contains(chip));
+    gl.contains("intel") && !newer
 }
 
 /// macOS: the main window's view, from `main`.
@@ -660,13 +683,16 @@ pub fn set_view(ns_view: *mut std::ffi::c_void) {
 }
 
 #[cfg(target_os = "macos")]
+pub use mac::set_mini;
+
+#[cfg(target_os = "macos")]
 mod mac {
     use std::sync::atomic::{AtomicPtr, Ordering};
 
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, Message};
     use objc2::runtime::{AnyClass, NSObjectProtocol};
-    use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
+    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
     use objc2_foundation::{NSClassFromString, NSPoint, NSProcessInfo, NSString, NSUserDefaults};
 
     static VIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -676,36 +702,49 @@ mod mac {
         VIEW.store(ns_view, Ordering::Relaxed);
     }
 
-    /// Put the traffic lights' left edge at `left` and their middle `center_y` down from
-    /// the window's top; or, not `full` (the mini player), give the window its title strip
-    /// back. Whether anything had to change.
-    pub fn sync(full: bool, center_y: f64, left: f64) -> bool {
+    fn main_window() -> Option<Retained<NSWindow>> {
         let ptr = VIEW.load(Ordering::Relaxed);
         if ptr.is_null() || MainThreadMarker::new().is_none() {
-            return false;
+            return None;
         }
         // SAFETY: winit's view of the main window, alive as long as the app's loop that
         // calls this, and used on the main thread.
         let view = unsafe { &*(ptr as *const NSView) };
-        let Some(window) = view.window() else { return false };
+        view.window()
+    }
+
+    /// Keep AppKit's rounded frame while the mini player fills the title bar.
+    pub fn set_mini(mini: bool) {
+        let Some(window) = main_window() else { return };
+        let inset = mini || super::inset();
+        let mut mask = window.styleMask();
+        mask.set(NSWindowStyleMask::FullSizeContentView, inset);
+        if mask != window.styleMask() {
+            set_mask(&window, mask);
+        }
+        window.setTitlebarAppearsTransparent(inset);
+        window.setTitleVisibility(if inset { NSWindowTitleVisibility::Hidden } else { NSWindowTitleVisibility::Visible });
+        if macos_major() < 26 {
+            window.setTitlebarSeparatorStyle(if inset { NSTitlebarSeparatorStyle::None } else { NSTitlebarSeparatorStyle::Automatic });
+        }
+        for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+            if let Some(button) = window.standardWindowButton(kind) {
+                button.setHidden(mini);
+            }
+        }
+    }
+
+    /// Put the traffic lights' left edge at `left` and their middle `center_y` down from
+    /// the window's top. Whether the buttons moved.
+    pub fn sync(center_y: f64, left: f64) -> bool {
+        let Some(window) = main_window() else { return false };
         let mask = window.styleMask();
-        // Borderless is the mini player; full screen has macOS's own top, sliding down.
+        // Borderless is the compact pill; full screen has macOS's own top, sliding down.
         if !mask.contains(NSWindowStyleMask::Titled) || mask.contains(NSWindowStyleMask::FullScreen) {
             return false;
         }
-        if !full {
-            if !mask.contains(NSWindowStyleMask::FullSizeContentView) {
-                return false;
-            }
-            // macOS lays the strip out afresh, the buttons back in their usual place.
-            set_mask(&window, mask & !NSWindowStyleMask::FullSizeContentView);
-            window.setTitlebarAppearsTransparent(false);
-            window.setTitleVisibility(NSWindowTitleVisibility::Visible);
-            return true;
-        }
         if !mask.contains(NSWindowStyleMask::FullSizeContentView) {
-            // Back from the mini player; or winit set the mask afresh, without this, when
-            // the frame came back after the pill.
+            // Restoring decorations after the compact pill resets the style mask.
             set_mask(&window, mask | NSWindowStyleMask::FullSizeContentView);
         }
         if !window.titlebarAppearsTransparent() {
@@ -816,14 +855,15 @@ mod mac {
     fn set_mask(window: &NSWindow, mask: NSWindowStyleMask) {
         let content = || window.contentView().map(|v| v.frame().size.height);
         let before = content();
+        let top = window.frame().max().y;
         window.setStyleMask(mask);
         if let (Some(before), Some(after)) = (before, content()) {
-            let lost = before - after;
-            if lost.abs() > 0.5 {
-                let mut f = window.frame();
-                f.origin.y -= lost;
-                f.size.height += lost;
-                window.setFrame_display(f, true);
+            let frame = window.frame();
+            let mut target = frame;
+            target.size.height += before - after;
+            target.origin.y = top - target.size.height;
+            if target != frame {
+                window.setFrame_display(target, true);
             }
         }
     }
@@ -852,16 +892,20 @@ mod mac {
 mod frame {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, GetWindowRgnBox, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow};
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetWindowLongW, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WINDOWPOS,
-        WM_CHAR, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_STYLECHANGING, WM_SYSCHAR, WM_WINDOWPOSCHANGING, WS_CAPTION,
+        WM_CHAR, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_SETICON, WM_SETTEXT, WM_STYLECHANGING, WM_SYSCHAR, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_VISIBLE,
     };
 
     /// See `super::drop_caption`.
     static NO_CAPTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Windows' own messages to draw a title bar and a frame the old way (not in its headers).
+    const WM_NCUAHDRAWCAPTION: u32 = 0xAE;
+    const WM_NCUAHDRAWFRAME: u32 = 0xAF;
 
     pub fn init(hwnd: *mut std::ffi::c_void, no_caption: bool) {
         let hwnd = HWND(hwnd);
@@ -924,6 +968,33 @@ mod frame {
                 if msg == WM_NCPAINT {
                     clear_edge(hwnd);
                     return LRESULT(1);
+                }
+            }
+            // Clipped to a shape (the mini player's pill), the window's frame is no longer
+            // the desktop's to draw but Windows' own, which draws an old-style title bar
+            // over the app until its next frame: as the shape changes, on activation, and
+            // for a new title or icon. None of it is drawn, as for the frameless window above.
+            if matches!(msg, WM_NCACTIVATE | WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME | WM_SETTEXT | WM_SETICON) && GetWindowRgnBox(hwnd, &mut RECT::default()).0 != 0 {
+                match msg {
+                    WM_NCACTIVATE => {
+                        DefSubclassProc(hwnd, msg, wparam, LPARAM(-1));
+                        return LRESULT(1);
+                    }
+                    WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return LRESULT(0),
+                    // The title and the icon are still set: only while the window counts as
+                    // hidden does Windows not draw them.
+                    _ => {
+                        let style = GetWindowLongW(hwnd, GWL_STYLE);
+                        let visible = style & WS_VISIBLE.0 as i32 != 0;
+                        if visible {
+                            SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_VISIBLE.0 as i32));
+                        }
+                        let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                        if visible {
+                            SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) | WS_VISIBLE.0 as i32);
+                        }
+                        return result;
+                    }
                 }
             }
             if msg != WM_NCCALCSIZE || wparam.0 == 0 {
@@ -1086,6 +1157,22 @@ mod tests {
         assert!(drop_caption(None, Some("1")));
         assert!(!drop_caption(Some("Intel"), Some("0")));
         assert!(!drop_caption(Some("ATI Technologies Inc."), Some("")));
+    }
+
+    /// The chips that draw in place keep the caption, so they keep their animations (#701).
+    #[test]
+    fn the_newer_intel_chips_keep_the_caption_style() {
+        let drops = |gl: &str| drop_caption(Some(gl), None);
+        assert!(drops("Intel(R) HD Graphics 5500 (4.4.0 - Build 20.19.15.4835, Intel)"));
+        assert!(drops("Intel(R) UHD Graphics 630 (4.6.0, Intel)"));
+        assert!(!drops("Intel(R) Iris(R) Xe Graphics (3.3.0 - Build 32.0.101.7092, Intel)"));
+        assert!(!drops("Intel(R) Arc(TM) A770 Graphics (4.6.0, Intel)"));
+        // Iris names chips on both sides: these two are as old as the HD 5500 and UHD 630.
+        assert!(drops("Intel(R) Iris(R) Plus Graphics 640 (Intel)"));
+        assert!(drops("Intel(TM) Graphics 6100 (Intel)"));
+        // A name that says neither is left on the old side, and only the vendor matters there.
+        assert!(drops("Intel(R) Graphics (4.6.0, Intel)"));
+        assert!(!drops("AMD Radeon RX 6800 XT (4.6.0, ATI Technologies Inc.)"));
     }
 
     #[test]
