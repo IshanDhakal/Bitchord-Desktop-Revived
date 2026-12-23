@@ -42,7 +42,7 @@ pub const KEYS: &[&str] = &[
     "lyric_fx", "lyric_light", "lyric_look",
     // Window, mini player, tray
     "close_to_tray", "tray_click_plays", "song_notifications", "auto_mini_on_focus_loss", "mini_pinned",
-    "mini_lyrics", "mini_lyrics_autohide", "mini_swipe_to_corner", "mini_transparent_lyrics", "mini_cover_bg",
+    "mini_all_spaces", "mini_lyrics", "mini_lyrics_autohide", "mini_swipe_to_corner", "mini_transparent_lyrics", "mini_cover_bg",
     "mini_pill_extended", "mini_cover_blur", "mini_cover_opacity", "mini_pill_opacity",
     // Updates and Discord
     "update_channel", "discord_enabled", "discord",
