@@ -90,6 +90,19 @@ that need the network, a signed-in account or `YTM_*` env vars are
 `#[ignore]`d — plain `cargo test` is offline and hermetic; run one with
 `cargo test -- --ignored <name> --nocapture` (several want `--release`).
 
+`vendor/egui-prismglass` is the design-system crate at 0.5.0 (upstream git
+`main`, rev `9950f3b`) — **0.5.0 is not on crates.io** (registry tops out at
+0.4.1), so it is vendored like souvlaki and winit and wired through
+`[patch.crates-io]`. Don't "update" it to a registry version, and don't bump
+it by guesswork: check crates.io first (`curl -s
+https://index.crates.io/eg/ui/egui-prismglass`), and while the registry
+still lacks 0.5.x, an upgrade means copying the crate out of upstream git
+(`https://github.com/kayoinreality/egui-prismglass`, crates/egui-prismglass
+— src, fonts, a rewritten standalone Cargo.toml without the workspace
+inheritance or the `[lints]`), then `cargo update -p egui-prismglass` (no
+`--locked` on the first call — it must write the lock) and the clippy +
+test gates. When 0.5.x publishes, drop the vendor for the registry dep.
+
 ---
 
 ## The other docs (loaded only on demand — read the one you need)
@@ -160,6 +173,14 @@ Placeholders are Fluent's: `tr!("id", count = n)`.
 Deliberate divergences a port or a cleanup must not quietly take out
 (they read like bugs if you don't know they're asked for):
 
+- **Liquid for everything.** Every glass surface the material system builds
+  (`ui/glass.rs`'s `tokens()`) wears `EdgeStyle::Beveled` — the classic
+  Liquid Glass machined 3D rim — never 0.5's flat Prism hairline. The
+  `every_material_wears_the_liquid_bevel` test in `ui/glass.rs` is the
+  checklist: a new `Material` constructor that doesn't take the bevel fails
+  it, not the UI. egui-prismglass 0.5 defaults the tokens' `edge` to
+  `Beveled`, but the field is public and a preset or a port could set it —
+  this is the contract that says it stays liquid.
 - **Pages that wear no art sit on a static fill, not the animated
   background.** `shell::background` paints the Kawarp pass only where a
   page's own artwork is worn (`App::page_wears_art`: artist, album,
