@@ -536,7 +536,7 @@ impl App {
                 }
             }
             Resp::Uploads(t) => {
-                self.uploads = Some(t);
+                self.set_uploads(t);
                 if self.page == Page::Library(LibTab::Uploads) {
                     self.loading = false;
                 }
@@ -1193,6 +1193,15 @@ impl App {
     pub(super) fn read_local(&mut self) {
         self.local = crate::local::tracks();
         self.local_seen = crate::local::revision();
+    }
+
+    /// A new Uploads list. Picks are row numbers, so they go when the rows change.
+    fn set_uploads(&mut self, t: Vec<Track>) {
+        let ids = |t: &[Track]| t.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        if self.selection.page == Some(Page::Library(LibTab::Uploads)) && self.uploads.as_deref().map(ids) != Some(ids(&t)) {
+            self.selection.clear();
+        }
+        self.uploads = Some(t);
     }
 
     /// The Downloads page takes on the songs saved since it was read, at the top, from

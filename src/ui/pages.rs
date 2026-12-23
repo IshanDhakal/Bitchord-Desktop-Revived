@@ -2182,10 +2182,14 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
         if pill(ui, "Upload to YouTube Music", Some(icon::UPLOAD), true).clicked() {
             app.pick_uploads(ui.ctx());
         }
-        if app.uploads.as_ref().is_some_and(|u| !u.is_empty()) && pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
-            let mut t = app.uploads.clone().unwrap_or_default();
-            super::shuffle(&mut t);
-            app.actions.push(Action::Play(t, 0));
+        if app.uploads.as_ref().is_some_and(|u| !u.is_empty()) {
+            if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                let mut t = app.uploads.clone().unwrap_or_default();
+                super::shuffle(&mut t);
+                app.actions.push(Action::Play(t, 0));
+            }
+            // Picked songs download together from the selection bar.
+            select_pill(ui, &mut app.selection, &app.page);
         }
     });
     ui.add_space(12.0);
