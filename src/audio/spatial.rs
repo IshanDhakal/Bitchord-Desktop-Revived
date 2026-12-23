@@ -64,6 +64,7 @@ pub enum RouteKind {
 /// Shared mode may use spatial/surround directly; a display only counts as a
 /// safe HDMI route when the listener opted that device in as a receiver, or
 /// when the existing manual bit-perfect + lock path is armed in Exclusive mode.
+/// `route_atmos` keeps that manual PCM path out of the Atmos request.
 pub fn route_immersive(kind: RouteKind, info: &EndpointInfo, receiver_opted_in: bool, manual_armed: bool) -> bool {
     if !info.route_capable() {
         return false;
@@ -79,6 +80,14 @@ pub fn route_immersive(kind: RouteKind, info: &EndpointInfo, receiver_opted_in: 
         RouteKind::Exclusive => info.safe_hdmi() && (receiver_opted_in || manual_armed),
         RouteKind::Encoded => info.safe_hdmi(),
     }
+}
+
+/// Whether the current route can render an Atmos source now. Manual bit-perfect
+/// + volume lock on an Exclusive display stays an immersive PCM path, but with
+/// the per-display DD+ switch off no fresh stream passes its gate, and native
+/// Media Foundation only renders through a Shared sink.
+pub fn route_atmos(kind: RouteKind, info: &EndpointInfo, receiver_opted_in: bool) -> bool {
+    route_immersive(kind, info, receiver_opted_in, false)
 }
 
 /// Inputs to the receiver bitstream gate. Lending bit-perfect and the volume
@@ -354,9 +363,7 @@ impl super::AudioStatus {
         let opted_in = self.receiver_endpoints.lock().unwrap()
             .iter().any(|id| id.eq_ignore_ascii_case(&info.endpoint.id));
         let receiver = opted_in && super::slider_unity(&self.volume.lock().unwrap());
-        let manual = self.bit_perfect_pref.load(std::sync::atomic::Ordering::Relaxed)
-            && self.lock_volume_pref.load(std::sync::atomic::Ordering::Relaxed);
-        route_immersive(kind, &info, receiver, manual)
+        route_atmos(kind, &info, receiver)
     }
 
     pub fn windows_dolby_decoders(&self) -> bool {
@@ -643,6 +650,38 @@ mod tests {
         let hdmi = info("wasapi:c", None, 2, true, true, 48_000, 0);
         assert!(route_immersive(RouteKind::Exclusive, &hdmi, false, true));
         assert!(!route_immersive(RouteKind::Exclusive, &hdmi, false, false));
+    }
+
+    #[test]
+    fn automatic_quality_requires_renderable_atmos_route() {
+        let spatial = info("wasapi:a", Some("Dolby Atmos for Headphones"), 2, false, false, 48_000, 16);
+        let surround = info("wasapi:b", None, 6, false, false, 48_000, 0);
+        let hdmi = info("wasapi:c", None, 2, true, true, 48_000, 0);
+        let auto = |kind, info: &EndpointInfo, receiver_opted_in| {
+            crate::backend::WindowsPolicy::new(
+                crate::backend::WindowsQuality::Auto,
+                route_atmos(kind, info, receiver_opted_in),
+                info.dolby_decoders,
+            )
+        };
+        // Manual bit-perfect + volume lock keeps Exclusive display PCM immersive,
+        // but with the per-display switch off no fresh route renders Atmos.
+        assert!(route_immersive(RouteKind::Exclusive, &hdmi, false, true));
+        assert!(!auto(RouteKind::Exclusive, &hdmi, false).prefer_atmos());
+        // Local Dolby decoders on a Shared spatial or surround route render it.
+        assert!(auto(RouteKind::Shared, &spatial, false).prefer_atmos());
+        assert!(auto(RouteKind::Shared, &surround, false).prefer_atmos());
+        let mut no_decoders = spatial.clone();
+        no_decoders.dolby_decoders = false;
+        assert!(!auto(RouteKind::Shared, &no_decoders, false).prefer_atmos());
+        // An opted-in display receiver's DD+ switch renders it in either mode.
+        assert!(auto(RouteKind::Shared, &hdmi, true).prefer_atmos());
+        assert!(auto(RouteKind::Exclusive, &hdmi, true).prefer_atmos());
+        // An encoded output already carries the bitstream.
+        assert!(auto(RouteKind::Encoded, &hdmi, false).prefer_atmos());
+        // The explicit Atmos choice stays, and Stereo stays off, without a route.
+        assert!(crate::backend::WindowsPolicy::new(crate::backend::WindowsQuality::Atmos, false, false).prefer_atmos());
+        assert!(!crate::backend::WindowsPolicy::new(crate::backend::WindowsQuality::Stereo, true, true).prefer_atmos());
     }
 
     #[test]
