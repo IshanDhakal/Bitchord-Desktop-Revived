@@ -733,7 +733,8 @@ impl GlassButton {
         let font_id = prism_font(ui.ctx(), self.font_size, weight);
         let accessible_label = self.accessible_label();
         let icon_slot = self.icon_slot();
-        let galley = self.layout_label(ui, font_id, enabled);
+        // The painter below carries the disabled fade for Prism, so sections must not fade twice.
+        let galley = self.layout_label(ui, font_id, true);
         let min_size = self
             .min_size
             .unwrap_or_else(|| vec2(0.0, theme.density.height(32.0)));
