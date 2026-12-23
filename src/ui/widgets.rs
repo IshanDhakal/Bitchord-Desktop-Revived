@@ -1772,6 +1772,9 @@ pub struct RowOpts {
     /// The row's index in the queue: its menu moves it up or takes it out instead of
     /// queueing it in again.
     pub queue_remove: Option<usize>,
+    /// Leave room for the duration column, whether or not this song has one: set for a
+    /// whole list, so its album column lines up from row to row.
+    pub dur_col: bool,
     /// On an album page, the song is by the album's own artists: its artist line would
     /// repeat the header on every row, so it's left out.
     pub album_artists: bool,
@@ -1947,6 +1950,18 @@ fn on_checkbox(ui: &Ui, resp: &Response) -> bool {
     ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x < resp.rect.left() + 40.0)
 }
 
+/// Space for a song row's duration or queue `×` button: left out of a list none of whose
+/// songs has a duration, so titles aren't cut off by an empty gap after the like button
+/// (#1092). By list (`dur_col`), not by row, so a list's columns stay lined up.
+fn row_duration_width(dur_col: bool, queue_remove: bool) -> f32 {
+    if dur_col || queue_remove { 52.0 } else { 0.0 }
+}
+
+/// A list's `RowOpts::dur_col`: whether any of its songs has a duration.
+pub fn list_dur_col<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> bool {
+    tracks.into_iter().any(|t| t.duration.is_some())
+}
+
 /// Song row: cover (or index), title, artists, album, duration. Click plays.
 pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) -> Response {
     let (rect, base) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
@@ -2020,7 +2035,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         x += 54.0;
     }
     let right = rect.right() - 51.0;
-    let dur_w = 52.0;
+    let dur_w = row_duration_width(o.dur_col, o.queue_remove.is_some());
     // A star for the song's rating, when the list shows them.
     let (rating, show_rating) = super::ratings::row(ui, t, o.liked, pointer_on(&base) && ui.ctx().dragged_id().is_none() && !o.pick && o.selected.is_none());
     let rating_w = if show_rating { 28.0 } else { 0.0 };
@@ -3483,6 +3498,7 @@ mod double_click_tests {
             selected,
             remove: None,
             queue_remove: None,
+            dur_col: true,
             album_artists: false,
             hide_duration_hover: false,
             replays: false,
@@ -3842,5 +3858,26 @@ mod artist_column_tests {
         for x in xs {
             assert_eq!(click_at(x, false), (false, true), "at {x}");
         }
+    }
+
+    #[test]
+    fn duration_space_is_reserved_only_when_used() {
+        assert_eq!(super::row_duration_width(false, false), 0.0);
+        assert_eq!(super::row_duration_width(true, false), 52.0);
+        assert_eq!(super::row_duration_width(false, true), 52.0);
+        assert_eq!(super::row_duration_width(true, true), 52.0);
+    }
+
+    #[test]
+    fn a_list_with_some_durations_keeps_its_columns_lined_up() {
+        use crate::model::Track;
+        let timed = Track { duration: Some(200), ..Track::default() };
+        let untimed = Track { duration: None, ..Track::default() };
+        // Any song with a duration: every row keeps the space, so the album column lines up.
+        assert!(super::list_dur_col([&timed, &untimed]));
+        assert!(super::list_dur_col([&untimed, &timed]));
+        // None has one (the home page's songs with play counts): no row keeps it.
+        assert!(!super::list_dur_col([&untimed, &untimed]));
+        assert!(!super::list_dur_col(std::iter::empty::<&Track>()));
     }
 }
