@@ -167,7 +167,16 @@ impl LibraryRemovals {
         };
         let r = self.0.remove(i);
         match (ok, r.resave) {
-            (true, Some(save)) => Answered::Save(save),
+            (true, Some(save)) => match self.0.iter().position(|r| same_library_item(&r.target, target)) {
+                // Another removal of the same thing still on its way: the resave rides
+                // it — sent now, the requests run as separate tasks, and the stale
+                // removal could land after the save and take it out again.
+                Some(rest) => {
+                    self.0[rest].resave = self.0[rest].resave.clone().or(Some(save));
+                    Answered::Done
+                }
+                None => Answered::Save(save),
+            },
             (true, None) | (false, Some(_)) => Answered::Done,
             (false, None) => Answered::PutBack(r.taken),
         }
@@ -845,6 +854,26 @@ mod tests {
         // A plain removal is always sent.
         let mut removals = LibraryRemovals::default();
         assert!(removals.expired(removed.clone(), LibraryTaken::default(), same(&removed), false));
+    }
+
+    #[test]
+    fn a_resave_waits_for_every_removal_of_the_same_thing_to_be_answered() {
+        let removed = song("re2flight01");
+        let same = |t: &Target| {
+            let t = t.clone();
+            move |pending: &Target, _: Option<&str>| same_library_item(pending, &t)
+        };
+        // Saved again while the first removal is on its way, then a second removal sent
+        // before any answer: whichever answer lands first, the save is held until the
+        // other removal is answered too — the requests run as separate tasks, so the
+        // stale removal could otherwise land after the save and take it out again.
+        let mut removals = LibraryRemovals::default();
+        removals.sent(removed.clone(), LibraryTaken::default());
+        removals.save_again(&removed, same(&removed));
+        removals.sent(removed.clone(), LibraryTaken::default());
+        assert_eq!(removals.answered(&removed, true), Answered::Done);
+        assert_eq!(removals.answered(&removed, true), Answered::Save(removed.clone()));
+        assert_eq!(removals.answered(&removed, true), Answered::Unknown);
     }
 
     #[test]

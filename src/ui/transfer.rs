@@ -1913,12 +1913,17 @@ pub fn settings_section(app: &mut App, ui: &mut Ui) {
 }
 
 /// Whether the sidebar shows the transfer card: while it runs, waits or failed, and for
-/// a few seconds after it finishes (the summary stays on the transfer page).
+/// a few seconds after it finishes (the summary stays on the transfer page). A finished
+/// card kept past its seconds gives way to what a check since it finished may have
+/// left waiting — the synced fallback None shows.
 pub fn sidebar_visible(app: &App, now: f64) -> bool {
     match app.transfer.job.lock().unwrap().as_ref().map(|j| &j.phase) {
         // No transfer: a synced playlist that needs a look.
         None => app.page != Page::Transfer && app.transfer.needs_you(&app.backend.api()).is_some(),
-        Some(Phase::Done) => app.xfer.done_at.is_none_or(|t| now - t < DONE_LINGER),
+        Some(Phase::Done) => {
+            app.xfer.done_at.is_none_or(|t| now - t < DONE_LINGER)
+                || app.page != Page::Transfer && app.transfer.needs_you(&app.backend.api()).is_some()
+        }
         Some(_) => true,
     }
 }
@@ -1929,6 +1934,15 @@ const DONE_LINGER: f64 = 6.0;
 /// The card above Settings in the sidebar while a transfer runs, waits or just finished.
 pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon_x: f32) {
     let synced = app.transfer.needs_you(&app.backend.api());
+    // The completion's card is over (the result stays on the Transfer page): a check
+    // since it finished may have left work waiting, and it's that one's turn.
+    if app.transfer.job.lock().unwrap().as_ref().is_some_and(|j| j.phase == Phase::Done)
+        && app.xfer.done_at.is_some_and(|t| ui.input(|i| i.time) - t >= DONE_LINGER)
+        && let Some(row) = synced
+    {
+        synced_card(app, ui, &row, collapsed, fade, icon_x);
+        return;
+    }
     let (frac, status) = {
         let guard = app.transfer.job.lock().unwrap();
         let Some(job) = guard.as_ref() else {

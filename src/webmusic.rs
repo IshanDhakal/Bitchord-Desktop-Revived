@@ -38,15 +38,17 @@ pub struct Session {
     /// check, the web player), for the API to take into the session.
     #[serde(skip)]
     replaced: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    /// Which sign-in this is, in this run: every copy of it (newer cookies, another
-    /// channel) has the same, another sign-in never does.
-    #[serde(skip, default = "new_login")]
+    /// Which sign-in this is: every copy of it (newer cookies, another channel) has
+    /// the same, another sign-in never does. Saved with the session, so a synced
+    /// playlist keeps matching its sign-in across a restart instead of meeting a
+    /// process-local counter reborn at 1 — the id is random, not counted, so a
+    /// previous run's sign-ins never share one with this run's.
+    #[serde(default = "new_login")]
     login: u64,
 }
 
 fn new_login() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    uuid::Uuid::new_v4().as_u128() as u64
 }
 
 /// Google has signed the session out (password change, "sign out everywhere", or a
@@ -588,8 +590,11 @@ mod tests {
         }
         // Another sign-in isn't, even with the same cookies (or none of the ones compared).
         assert!(!Session::new("SID=a; SAPISID=k".into(), 0, None).same_login(&s));
+        // One saved and loaded back — what a restart does — is the same sign-in now:
+        // its login id rode the save, which is what keeps a synced playlist that was
+        // made with it matching it instead of meeting a counter reborn at 1.
         let loaded: Session = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
-        assert!(!loaded.same_login(&s));
+        assert!(loaded.same_login(&s));
     }
 
     #[test]

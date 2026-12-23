@@ -2,6 +2,8 @@
 //! itself gets (see `ytmapi.rs` for the transport): home feed, search, albums,
 //! playlists, artists, radio, charts, the library, and edits to it.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::backend::{ArtistPage, Collection, ShelfLink};
@@ -932,11 +934,27 @@ fn fill_artist_profiles(artists: &mut [Link], profiles: &[Link]) {
 
 /// A playlist (including mixes and Liked Music), with up to `limit` tracks (`None`: all of them).
 pub async fn playlist(api: &Api, id: &str, auth: bool, limit: Option<usize>) -> anyhow::Result<Collection> {
-    let (mut pl, mut token, limit) = playlist_start(api, id, auth, limit).await?;
-    while pl.tracks.len() < limit {
-        let Some(t) = token.take() else { break };
-        let (more, ids, next) = playlist_more(api, &t, auth).await?;
-        if more.is_empty() {
+    playlist_account(api, api.account().as_deref(), id, auth, limit).await
+}
+
+/// Like [`playlist`], as `account` (`auth` still gates whether it rides the request):
+/// a synced playlist's reads run as the sign-in that owns them, not one picked while
+/// they waited.
+async fn playlist_account(api: &Api, account: Option<&Session>, id: &str, auth: bool, limit: Option<usize>) -> anyhow::Result<Collection> {
+    let (mut pl, mut token, limit) = playlist_start_as(api, id, account, auth, limit).await?;
+    // A page can come back only greyed-out rows and still go on: the filter leaves
+    // nothing of it, so loading follows the token through, ending only where it ends
+    // or repeats (the guard the export loader already has — a token leading nowhere
+    // can't loop).
+    let mut seen = HashSet::new();
+    while pl.tracks.len() < limit
+        && let Some(t) = token.take()
+    {
+        if !seen.insert(t.clone()) {
+            break;
+        }
+        let (more, ids, next) = playlist_more_as(api, &t, account.filter(|_| auth)).await?;
+        if more.is_empty() && next.is_none() {
             break;
         }
         pl.tracks.extend(more);
@@ -946,6 +964,74 @@ pub async fn playlist(api: &Api, id: &str, auth: bool, limit: Option<usize>) -> 
     pl.tracks.truncate(limit);
     pl.set_ids.truncate(limit);
     Ok(pl)
+}
+
+/// A playlist read as a given sign-in, which a sync's link owns: [`playlist`] reads as
+/// whoever is signed in by the time it runs.
+pub async fn playlist_as(api: &Api, account: &Session, id: &str, limit: Option<usize>) -> anyhow::Result<Collection> {
+    playlist_account(api, Some(account), id, true, limit).await
+}
+
+/// Every entry of playlist `id` as `account` — (`video id`, playlist entry id) pairs,
+/// rows YouTube greys out included, which [`playlist`] leaves out of what it lists —
+/// up to `limit` of them. A sync's removals take out what the link added even when
+/// YouTube won't play it; the entry id is empty where a row carries none, and the
+/// loading follows a continuation through a page that came back all greyed.
+pub async fn playlist_entries_as(api: &Api, account: &Session, id: &str, limit: Option<usize>) -> anyhow::Result<Vec<(String, String)>> {
+    let browse = if id.starts_with(SHOW_PREFIX) { id.to_owned() } else { format!("VL{id}") };
+    let v = api.call_with("browse", json!({ "browseId": browse }), Some(account)).await?;
+    if v["contents"].is_null() {
+        // A playlist's page with no contents at all: it isn't there (or this server
+        // doesn't know of it yet), the same answer [`playlist`] takes.
+        return Err(NoPlaylist.into());
+    }
+    let two = &v["contents"]["twoColumnBrowseResultsRenderer"];
+    let shelf = &two["secondaryContents"]["sectionListRenderer"]["contents"][0];
+    let shelf = if shelf["musicPlaylistShelfRenderer"].is_null() { &shelf["musicShelfRenderer"] } else { &shelf["musicPlaylistShelfRenderer"] };
+    let rows = arr(&shelf["contents"]);
+    let mut out: Vec<(String, String)> = rows.iter().filter_map(entry_pair).collect();
+    let mut token = item_token(rows).or_else(|| continuation(shelf));
+    let mut seen = HashSet::new();
+    let limit = limit.unwrap_or(usize::MAX);
+    while out.len() < limit
+        && let Some(t) = token.take()
+    {
+        if !seen.insert(t.clone()) {
+            break;
+        }
+        let v = api.call_with("browse", json!({ "continuation": t }), Some(account)).await?;
+        let (page, next) = playlist_continuation_entries(&v);
+        if page.is_empty() && next.is_none() {
+            break;
+        }
+        out.extend(page);
+        token = next;
+    }
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// One row's pair for [`playlist_entries_as`]: its video id and its playlist entry id,
+/// the entry id empty where the row carries none. Rows without a video id — a shelf's
+/// own heading, a promo — aren't entries.
+fn entry_pair(i: &Value) -> Option<(String, String)> {
+    let r = &i["musicResponsiveListItemRenderer"];
+    let id = r["playlistItemData"]["videoId"].as_str()?;
+    Some((id.to_owned(), r["playlistItemData"]["playlistSetVideoId"].as_str().unwrap_or_default().to_owned()))
+}
+
+/// A continuation page's entries, greyed-out rows included, and its next token.
+fn playlist_continuation_entries(v: &Value) -> (Vec<(String, String)>, Option<String>) {
+    let items = &v["onResponseReceivedActions"][0]["appendContinuationItemsAction"]["continuationItems"];
+    if !items.is_null() {
+        let rows = arr(items);
+        return (rows.iter().filter_map(entry_pair).collect(), item_token(rows));
+    }
+    let cont = &v["continuationContents"];
+    // A podcast show's episodes continue as a plain shelf.
+    let shelf = if cont["musicPlaylistShelfContinuation"].is_null() { &cont["musicShelfContinuation"] } else { &cont["musicPlaylistShelfContinuation"] };
+    let rows = arr(&shelf["contents"]);
+    (rows.iter().filter_map(entry_pair).collect(), item_token(rows).or_else(|| continuation(shelf)))
 }
 
 /// The songs saved to the library, as Library › Songs lists them on the website: liked
@@ -2083,6 +2169,14 @@ pub async fn set_like(api: &Api, video_id: &str, like: bool) -> anyhow::Result<(
     Ok(())
 }
 
+/// Like [`set_like`], as `account`: the sign-in and channel that asked for it — a
+/// sync's likes wait on the likes lock, and mustn't land as one signed in since.
+pub async fn set_like_as(api: &Api, account: &Session, video_id: &str, like: bool) -> anyhow::Result<()> {
+    let endpoint = if like { "like/like" } else { "like/removelike" };
+    write_as(api, account, endpoint, json!({ "target": { "videoId": video_id } })).await?;
+    Ok(())
+}
+
 /// Tell YouTube the account played a song, so it lands in watch history (and from
 /// there in Recap, recommendations and "Listen again"), the way music.youtube.com does:
 /// the signed-in player response carries a stats URL that the web player pings once
@@ -2178,6 +2272,15 @@ async fn write_no_replay(api: &Api, endpoint: &str, body: Value) -> anyhow::Resu
     Ok(value)
 }
 
+/// Like [`write_no_replay`], as `account`: the sign-in and channel that asked for it.
+async fn write_no_replay_as(api: &Api, account: &Session, endpoint: &str, body: Value) -> anyhow::Result<Value> {
+    let value = api.call_signed_in_as_no_replay(account, endpoint, body).await?;
+    if value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")) {
+        anyhow::bail!("YouTube Music rejected the change");
+    }
+    Ok(value)
+}
+
 pub async fn create_playlist(api: &Api, title: &str, video_id: Option<&str>) -> anyhow::Result<String> {
     let mut body = json!({"title": title, "description": "", "privacyStatus": "PRIVATE"});
     if let Some(id) = video_id {
@@ -2192,6 +2295,16 @@ pub async fn create_playlist_with(api: &Api, title: &str, video_ids: &[String]) 
     // YouTube Music errors out on titles containing these.
     let title: String = title.chars().filter(|c| !matches!(c, '<' | '>')).collect();
     let value = write_no_replay(api, "playlist/create", json!({"title": title, "description": "", "privacyStatus": "PRIVATE", "videoIds": video_ids})).await?;
+    value["playlistId"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("YouTube Music did not return a playlist"))
+}
+
+/// Like [`create_playlist_with`], as `account`: the sign-in and channel that asked for
+/// it — a sync's overflow part is made by the account that owns the link, not whoever
+/// signed in while its songs were being matched.
+pub async fn create_playlist_with_as(api: &Api, account: &Session, title: &str, video_ids: &[String]) -> anyhow::Result<String> {
+    // YouTube Music errors out on titles containing these.
+    let title: String = title.chars().filter(|c| !matches!(c, '<' | '>')).collect();
+    let value = write_no_replay_as(api, account, "playlist/create", json!({"title": title, "description": "", "privacyStatus": "PRIVATE", "videoIds": video_ids})).await?;
     value["playlistId"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("YouTube Music did not return a playlist"))
 }
 
@@ -2545,6 +2658,14 @@ pub fn forget_speed_dial() {
 
 /// Keep a card's pin toggle, if its menu carries one: only Listen again's do.
 fn note_speed_dial(target: &Target, menu: &Value) {
+    // A request the account signed out of since it started: its card's toggles are the
+    // old account's, and saved::reset has cleared the map for the new one (the
+    // library-toggle cache below the file is guarded the same way).
+    if let Ok(epoch) = REQUEST_EPOCH.try_with(|e| *e)
+        && epoch != library_epoch()
+    {
+        return;
+    }
     if let Some(t) = parse_speed_dial(menu) {
         speed_dials().insert(speed_dial_key(target), t);
     }

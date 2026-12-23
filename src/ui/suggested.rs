@@ -192,6 +192,15 @@ pub(super) fn section(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             heading(ui, None);
             widgets::skeleton_rows(ui, now, PLACEHOLDER_ROWS);
         }
+        // A failed ask is retried by `want` on a later frame, and with playback paused
+        // nothing draws one: wake up for the frame that runs the retry when its turn
+        // comes. The no-token and Ready paths stay idle — their answers, when they
+        // come, wake the app on their own.
+        if let Some(Entry::Failed(at)) = app.suggested.lists.get(id)
+            && near_view(ui.cursor().top(), ui.clip_rect().bottom())
+        {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((RETRY_AFTER - (now - at)).max(0.01)));
+        }
         return;
     };
     let Some(listed) = app.lists.get(id) else { return };

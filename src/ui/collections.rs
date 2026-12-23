@@ -471,12 +471,28 @@ const MADE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 /// `listed` (the library's playlists) with the ones made here lately (`made`) that it
 /// lacks, newest first, ahead of the listener's other playlists and after Liked Music
 /// and the like. `made` forgets the ones `listed` has by itself, and the old ones.
+/// `listed` is the server's own list: one it lists has its card from the server for
+/// good, so its marker retires here. A copy this app filled in itself (the library's
+/// while a reload is on its way, last launch's sidebar) goes through [`add_made`]
+/// instead — what it holds was put there, not said.
 pub(super) fn keep_made(listed: &mut Vec<Card>, made: &mut Vec<(Card, std::time::Instant)>) {
     let has = |cards: &[Card], card: &Card| cards.iter().any(|c| c.target == card.target);
     made.retain(|(card, at)| at.elapsed() < MADE_FOR && !has(listed, card));
+    add_made(listed, made);
+}
+
+/// `listed` with the ones made here lately that it lacks, newest first, ahead of the
+/// listener's other playlists and after Liked Music and the like — only put in, never
+/// a marker retired: the server's list is what acknowledges a playlist, a local copy
+/// of it isn't (one made after the copy filled in would be lost from the interface
+/// when the next server list still lacked it).
+pub(super) fn add_made(listed: &mut Vec<Card>, made: &mut [(Card, std::time::Instant)]) {
+    let has = |cards: &[Card], card: &Card| cards.iter().any(|c| c.target == card.target);
     let at = listed.iter().position(|c| matches!(&c.target, Target::Playlist(id) if id.starts_with("PL"))).unwrap_or(listed.len());
-    for (card, _) in made.iter() {
-        listed.insert(at, card.clone());
+    for (card, made_at) in made.iter() {
+        if made_at.elapsed() < MADE_FOR && !has(listed, card) {
+            listed.insert(at, card.clone());
+        }
     }
 }
 
@@ -595,7 +611,7 @@ mod tests {
 
     #[test]
     fn a_playlist_made_here_stays_listed_until_the_library_has_it() {
-        use super::{MADE_FOR, keep_made};
+        use super::{MADE_FOR, add_made, keep_made};
         use std::time::{Duration, Instant};
         let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None };
         let ids = |cards: &[Card]| cards.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
@@ -606,9 +622,11 @@ mod tests {
         keep_made(&mut listed, &mut made);
         assert_eq!(ids(&listed), ["LM", "PLb", "PLa", "PLold"]);
         assert_eq!(made.len(), 2);
-        // Putting them in again doesn't double them.
-        keep_made(&mut listed, &mut made);
+        // Putting them in again doesn't double them (a copy filled in here takes the
+        // insertions only — the server's list is what retires a marker).
+        add_made(&mut listed, &mut made);
         assert_eq!(ids(&listed), ["LM", "PLb", "PLa", "PLold"]);
+        assert_eq!(made.len(), 2, "a local copy retires no marker");
         // Once the library lists one itself, its own card is the one shown.
         let mut made = vec![(card("PLa"), Instant::now())];
         let mut listed = vec![card("LM"), card("PLa"), card("PLold")];
@@ -622,5 +640,28 @@ mod tests {
         keep_made(&mut listed, &mut made);
         assert_eq!(ids(&listed), ["LM"]);
         assert!(made.is_empty());
+    }
+
+    #[test]
+    fn a_copy_this_app_filled_in_never_retires_a_marker() {
+        use super::add_made;
+        use std::time::Instant;
+        let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None };
+        let ids = |cards: &[Card]| cards.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
+        // Create A, then B before the server lists either: B's insertion must not take
+        // A's marker — the server's next list still lacking A would drop it otherwise.
+        let mut made = vec![(card("PLa"), Instant::now())];
+        let mut listed = vec![card("LM")];
+        add_made(&mut listed, &mut made);
+        assert_eq!(ids(&listed), ["LM", "PLa"]);
+        made.push((card("PLb"), Instant::now()));
+        add_made(&mut listed, &mut made);
+        assert_eq!(ids(&listed), ["LM", "PLb", "PLa"]);
+        assert_eq!(made.len(), 2, "the copy's own insertions retire nothing");
+        // The server's list still lacking both: both stay in, A's marker included.
+        let mut server = vec![card("LM")];
+        super::keep_made(&mut server, &mut made);
+        assert_eq!(ids(&server), ["LM", "PLb", "PLa"]);
+        assert_eq!(made.len(), 2);
     }
 }

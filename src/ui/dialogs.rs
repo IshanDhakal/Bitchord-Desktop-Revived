@@ -876,6 +876,13 @@ impl Ticks {
         self.on.remove(id);
     }
 
+    /// Whether the dialog opened with the song already in playlist `id` — YouTube
+    /// Music's say-so, not a tick made by hand since: only that one is an earlier add's
+    /// to take back out when it fails, a newer picker's fresh pick stays ticked.
+    pub fn opened_with(&self, id: &str) -> bool {
+        self.initial.contains(id)
+    }
+
     /// YouTube Music's answer: the playlists that have the song, or `None` if it didn't
     /// say. Ones ticked meanwhile stay. `pending` — playlists whose removal of the song
     /// is still to go or in flight here — aren't ones that have it, whatever YouTube

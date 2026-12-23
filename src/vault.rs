@@ -360,17 +360,77 @@ mod file {
         _folder: FolderLock,
     }
 
-    /// Windows has no flock, and its file is sealed to the signed-in Windows user
-    /// anyway: the in-process mutex alone is the one-at-a-time.
+    /// Windows has no flock: a named mutex named to the data folder stands in for it,
+    /// so two BitChord processes — the single-instance takeover lets both live —
+    /// take their turns instead of sharing the `.tmp` companion file (one's rename
+    /// can take it from under the other's write: a stored secret half written, a
+    /// save reporting success, the other's rename failing `NotFound`). The mutex is
+    /// `Local\` — this user's session, the files being theirs — and dies with the
+    /// handle, so a crash mid-save can't leave the next launch locked out (no lock
+    /// file left among the secrets either).
     #[cfg(not(unix))]
-    fn one_at_a_time(_dir: &Path) -> anyhow::Result<OneAtATime> {
+    fn one_at_a_time(dir: &Path) -> anyhow::Result<OneAtATime> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        Ok(OneAtATime { _one: ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) })
+        let one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(OneAtATime { _one: one, _mutex: NamedMutex::acquire(dir)? })
     }
 
     #[cfg(not(unix))]
     struct OneAtATime {
         _one: std::sync::MutexGuard<'static, ()>,
+        _mutex: NamedMutex,
+    }
+
+    /// A named Windows mutex held for its life: `CreateMutexW` by a name keyed to the
+    /// data folder, waited for like every other holder, released and closed on drop.
+    #[cfg(not(unix))]
+    struct NamedMutex(*mut std::ffi::c_void);
+
+    #[cfg(not(unix))]
+    impl NamedMutex {
+        fn acquire(dir: &Path) -> anyhow::Result<Self> {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            Path::hash(dir, &mut h);
+            // `Local\` is the current session's namespace: the secrets are the
+            // signed-in user's, not the machine's.
+            let name: Vec<u16> = format!("Local\\bitchord vault {}", h.finish()).encode_utf16().chain([0]).collect();
+            // SAFETY: Win32 — the handle is created here, the name outlives the call.
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            anyhow::ensure!(!handle.is_null(), "CreateMutexW failed: {}", std::io::Error::last_os_error());
+            // SAFETY: Win32 — the handle is valid and owned from here until drop.
+            // WAIT_ABANDONED (0x80) grants it too: the last owner crashed, and its
+            // half-written companion is cleaned up by a delete, as a flock released by
+            // the crash would be.
+            let waited = unsafe { WaitForSingleObject(handle, u32::MAX) };
+            if waited != 0 && waited != 0x80 {
+                let e = std::io::Error::last_os_error();
+                unsafe { CloseHandle(handle) };
+                anyhow::bail!("waiting for the vault's lock failed: {e}");
+            }
+            Ok(NamedMutex(handle))
+        }
+    }
+
+    #[cfg(not(unix))]
+    impl Drop for NamedMutex {
+        fn drop(&mut self) {
+            // SAFETY: Win32 — the handle is ours and valid until now; a release
+            // before close is what returns the mutex to the next waiter.
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[allow(non_snake_case)]
+    unsafe extern "system" {
+        fn CreateMutexW(attributes: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+        fn ReleaseMutex(handle: *mut std::ffi::c_void) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
 
     /// The data folder, flocked for the duration of a save or delete. Flocking the

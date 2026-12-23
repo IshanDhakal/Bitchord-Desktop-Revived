@@ -495,6 +495,7 @@ impl App {
             Resp::Library(mut l) => {
                 // A half that didn't load keeps what was shown (or last launch's sidebar),
                 // rather than emptying it.
+                let playlists_listed = !l.playlists_failed;
                 if l.playlists_failed {
                     l.playlists = self.library.as_ref().map(|o| o.playlists.clone()).or_else(|| self.sidebar_cache.clone()).unwrap_or_default();
                 }
@@ -504,8 +505,14 @@ impl App {
                 if l.artists_failed {
                     l.artists = self.library.as_ref().map(|o| o.artists.clone()).unwrap_or_default();
                 }
-                // One made here that it doesn't list yet stays in.
-                super::collections::keep_made(&mut l.playlists, &mut self.made_playlists);
+                // One made here that it doesn't list yet stays in. The failed half's
+                // fallback is a copy this app filled in: it can't acknowledge a
+                // playlist, so its markers stay for the server's next list.
+                if playlists_listed {
+                    super::collections::keep_made(&mut l.playlists, &mut self.made_playlists);
+                } else {
+                    super::collections::add_made(&mut l.playlists, &mut self.made_playlists);
+                }
                 // One deleted or removed from library here, waiting on its Undo, stays out.
                 l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p) || self.removing_playlist_from_library(p)));
                 l.albums.retain(|c| !matches!(&c.target, Target::Album(a) if self.removing_album_from_library(a)));
@@ -942,7 +949,10 @@ impl App {
                 self.made_playlists.push((card, std::time::Instant::now()));
                 let mut made = std::mem::take(&mut self.made_playlists);
                 if let Some(cards) = self.playlist_cards() {
-                    super::collections::keep_made(cards, &mut made);
+                    // The copy is this app's own — inserted here, nothing acknowledged:
+                    // a marker made after it (a playlist made before YouTube Music
+                    // lists any) must survive to the server's next list.
+                    super::collections::add_made(cards, &mut made);
                 }
                 self.made_playlists = made;
                 self.request_library();
@@ -954,9 +964,13 @@ impl App {
                 self.go(Page::Playlist(id));
             }
             Resp::PlaylistChanged { id, message, seq } => {
-                // Done's toast told of its own adds already.
-                let quiet = message == "status-playlist-added" && self.done_adds.answered_playlist(&id);
-                self.on_playlist_changed(id, message, seq, !quiet);
+                // Done's toast says the adds were sent, not that they landed: one that
+                // lands (or a duplicate's question) is what says so. The marker is still
+                // taken here, so a late question or failure can't take it for a newer ask.
+                if message == "status-playlist-added" {
+                    self.done_adds.answered_playlist(&id);
+                }
+                self.on_playlist_changed(id, message, seq, true);
             }
             Resp::AlreadyInPlaylist { id, tracks, done } => {
                 let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
@@ -967,9 +981,12 @@ impl App {
                 if done {
                     self.done_adds.answered(&id, &video_ids);
                 }
-                // Ticked in the Add to playlist dialog: not after all.
+                // Ticked in the Add to playlist dialog: not after all — but only one
+                // YouTube Music said was there when it opened. A pick made since isn't
+                // this failure's to take out: the failed add was an earlier ask's.
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && tracks.iter().any(|t| video_ids.contains(&t.id))
+                    && ticks.opened_with(&id)
                 {
                     ticks.take_out(&id);
                 }
@@ -1577,6 +1594,10 @@ impl App {
         self.library = None;
         self.history = None;
         self.uploads = None;
+        // Playlists made here lately belong to the account that made them: keep_made
+        // would otherwise put the last account's into this one's list for their two
+        // minutes.
+        self.made_playlists = Vec::new();
         // Whether it's subscribed is this account's (or channel's) to say.
         self.artist = None;
         self.subscriptions = Default::default();

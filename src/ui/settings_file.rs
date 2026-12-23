@@ -4,7 +4,7 @@
 //! else from the vault, and not what belongs to this computer (the window's place, the
 //! audio device, the downloads folder, opening at sign-in).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use super::App;
@@ -63,12 +63,19 @@ const TEXT: &[&str] = &[
 /// No text preference comes close to this long.
 const MAX_TEXT: usize = 1000;
 
-/// Whether `v` is the kind of value the app saves for `k`.
+/// Whether `v` is the kind of value the app saves for `k`, and the kind the loader
+/// that reads it back takes: an import that reports success can't fall back to
+/// defaults after the restart it forces.
 fn fits(k: &str, v: &str) -> bool {
     let number = |v: &str| v.parse::<f64>().is_ok_and(f64::is_finite);
     match k {
-        "eq_gains" => v.split(',').all(number),
-        "hidden_home_sections" | "hidden_tracks" | "discord" => serde_json::from_str::<serde_json::Value>(v).is_ok(),
+        // The equalizer's ten gains, as parse_gains reads them back.
+        "eq_gains" => super::parse_gains(v).is_some(),
+        // The Discord card's own shape, as Prefs::from_saved reads it.
+        "discord" => crate::discord::Prefs::from_saved(v).is_some(),
+        // Lists of names and of song ids, as the loaders take them.
+        "hidden_home_sections" => serde_json::from_str::<Vec<String>>(v).is_ok(),
+        "hidden_tracks" => serde_json::from_str::<HashSet<String>>(v).is_ok(),
         // Lists the fork writes one a line: the sources' order, the hi-res addons.
         "source_priority" | "hires_source" | "hires_disabled" => v.split('\n').all(|l| l.len() <= MAX_TEXT && !l.chars().any(char::is_control)),
         _ if NUMBERS.contains(&k) => number(v),
@@ -182,6 +189,20 @@ impl App {
             }
             Picked::Import(Err(bad)) => self.toast(bad.say()),
             Picked::Import(Ok(settings)) => {
+                // The addon sources live in sources.json, which wins over the app's
+                // settings once it exists: an import that changed them only here would
+                // come back the old ones after the restart. The exit save writes that
+                // file from the in-memory list, so the imported one is put there now,
+                // split the way startup splits it.
+                if let Some(hires_source) = settings.get("hires_source").map(String::as_str) {
+                    let hires_sources: Vec<String> = super::dedupe_hires(hires_source.lines().map(str::trim).filter(|l| !l.is_empty()));
+                    let disabled: HashSet<String> = settings.get("hires_disabled").map(String::as_str).into_iter().flat_map(|d| d.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned)).collect();
+                    let hires_enabled: Vec<bool> = hires_sources.iter().map(|s| !disabled.contains(s.as_str())).collect();
+                    let on: Vec<&str> = hires_sources.iter().enumerate().filter(|(i, _)| hires_enabled[*i]).map(|(_, s)| s.as_str()).collect();
+                    self.backend.set_hires_source(&on.join("\n"));
+                    self.hires_sources = hires_sources;
+                    self.hires_enabled = hires_enabled;
+                }
                 for (k, v) in &settings {
                     storage.set_string(k, v.clone());
                 }
@@ -224,7 +245,7 @@ mod tests {
     fn a_file_holds_preferences_and_never_the_account_or_this_computers() {
         let saved: BTreeMap<&str, &str> = BTreeMap::from([
             ("theme", "midnight"),
-            ("eq_gains", "1,2,3"),
+            ("eq_gains", "1,2,3,4,5,6,7,8,9,10"),
             ("lyric_pins", "{\"song\":\"pinned\"}"),
             ("lyric_song_offsets", "{\"song\":0.5}"),
             ("mini_x11", "1"),
@@ -250,7 +271,7 @@ mod tests {
             assert!(!text.contains(kept_out), "{kept_out} is in the file");
         }
         let back = parse(&text).unwrap();
-        assert_eq!(back, BTreeMap::from([("eq_gains".to_owned(), "1,2,3".to_owned()), ("theme".to_owned(), "midnight".to_owned())]));
+        assert_eq!(back, BTreeMap::from([("eq_gains".to_owned(), "1,2,3,4,5,6,7,8,9,10".to_owned()), ("theme".to_owned(), "midnight".to_owned())]));
     }
 
     #[test]
@@ -288,7 +309,11 @@ mod tests {
             ("autoplay", "yes"),
             ("volume_step", "NaN"),
             ("eq_gains", "1,x,3"),
+            ("eq_gains", "1,2,3"),
             ("discord", "{not json"),
+            ("discord", "3"),
+            ("hidden_home_sections", "[3]"),
+            ("hidden_tracks", "{\"song\":true}"),
             ("theme", "a\nb"),
             ("signature_api", "http://\u{7}"),
         ] {
@@ -298,8 +323,13 @@ mod tests {
         let fine = [
             ("autoplay", "0"),
             ("volume_step", "5"),
-            ("eq_gains", "0,-3.5,2"),
+            // Ten gains, as parse_gains takes them, and the Discord card's shapes.
+            ("eq_gains", "0,-3.5,2,1,1,1,1,1,1,1"),
             ("discord", "{}"),
+            // The card's container-level default takes an empty list as all-defaults.
+            ("discord", "[]"),
+            ("hidden_home_sections", "[\"Shorts\"]"),
+            ("hidden_tracks", "[\"dQw4w9WgXcQ\"]"),
             ("language", ""),
             ("source_priority", "youtube\njiosaavn"),
             ("hires_source", "https://example.com/addon"),

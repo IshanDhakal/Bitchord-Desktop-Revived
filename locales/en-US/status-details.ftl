@@ -5,8 +5,8 @@ status-playlist-created = Playlist created
 status-playlist-added = Added to playlist
 status-added-playlists =
     { $count ->
-        [one] Added to playlist
-       *[other] Added to { $count } playlists
+        [one] Adding to playlist…
+       *[other] Adding to { $count } playlists…
     }
 status-removed-playlists =
     { $count ->

@@ -2272,6 +2272,11 @@ impl Backend {
                         [one] => ytm::create_playlist(api, &title, Some(one)).await?,
                         many => ytm::create_playlist_with(api, &title, many).await?,
                     };
+                    // Signed in as someone else while it was made: the playlist, its
+                    // card and its page are the old account's, not this one's to show.
+                    if api.epoch() != epoch {
+                        return Ok(None);
+                    }
                     note_new_playlist(&self.new_playlists, &id);
                     Resp::PlaylistCreated { id, title, songs: video_ids.len() }
                 }
@@ -4853,7 +4858,14 @@ impl Backend {
         let (c, mut token, limit) = load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), std::time::Instant::now, || ytm::playlist_start(&self.api, &id, me, None)).await?;
         let mut have = c.tracks.len();
         let mut resp = Resp::Collection { load, c, more: token.is_some() && have < limit };
+        // A page can come back only greyed-out rows and still go on (ytm::playlist
+        // follows it the same way), so a repeated token — not an empty page — is what
+        // ends this, or a token leading nowhere could loop.
+        let mut seen = HashSet::new();
         while let Some(t) = token.take().filter(|_| have < limit) {
+            if !seen.insert(t.clone()) {
+                break;
+            }
             let _ = self.tx.send(resp);
             self.wake();
             // Failing here, the page keeps what came.
@@ -4861,7 +4873,7 @@ impl Backend {
             tracks.truncate(limit - have);
             set_ids.truncate(limit - have);
             have += tracks.len();
-            token = next.filter(|_| !tracks.is_empty());
+            token = next;
             resp = Resp::CollectionMore { id: id.clone(), load, more: token.is_some() && have < limit, tracks, set_ids };
         }
         Ok(resp)

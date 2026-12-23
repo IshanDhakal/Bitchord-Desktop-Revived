@@ -90,8 +90,9 @@ pub struct Row {
 /// Where a link's songs go.
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum LinkDest {
-    /// The playlist's name, and its parts' IDs (more than one past 5,000 songs).
-    Playlists { title: String, ids: Vec<String> },
+    /// The playlist's name, its parts' IDs (more than one past 5,000 songs), and how
+    /// many songs each part holds — the fill of the one that fills next.
+    Playlists { title: String, ids: Vec<String>, #[serde(default)] counts: Vec<usize> },
     Liked,
 }
 
@@ -143,6 +144,17 @@ pub struct Link {
     /// When a check last ran, whether or not it worked (Unix seconds).
     #[serde(default)]
     last_tried: Option<u64>,
+    /// Signed back in to Spotify: the check that ran as nobody failed on its say-so,
+    /// so this one is due at once, `last_checked` notwithstanding — an hour or six
+    /// could otherwise pass before it takes the sign-in it was waiting for.
+    #[serde(default)]
+    retry_now: bool,
+    /// Which instance of the link this is: bumped when it's made, adopted, or its
+    /// removal setting is toggled — a check that started on an earlier one stops
+    /// writing to it, rather than recreating a stopped link or overwriting the
+    /// newer setting.
+    #[serde(default)]
+    pub(super) generation: u64,
 }
 
 impl Link {
@@ -192,6 +204,9 @@ impl Link {
     fn due(&self, auto: Auto, now: u64, started: u64) -> bool {
         if auto == Auto::Off || matches!(self.problem, Some(Problem::Unreadable | Problem::PlaylistGone)) {
             return false;
+        }
+        if self.retry_now {
+            return true;
         }
         let last = self.last_tried.or(self.last_checked).unwrap_or(0);
         match (self.failures, auto) {
@@ -284,6 +299,12 @@ impl Transfer {
     }
 
     pub(super) fn load_links(&self) -> Vec<Link> {
+        // The setting is read even with no link ever made: `set_auto` writes it without
+        // the links folder, and a restart would otherwise come back Off — the atomic's
+        // starting value — until the first link exists.
+        let auto = std::fs::read_to_string(self.dir().join("sync")).ok();
+        let auto = Auto::ALL.into_iter().find(|a| Some(a.key()) == auto.as_deref().map(str::trim)).unwrap_or(Auto::Hours);
+        self.auto.store(auto as u8, Ordering::Relaxed);
         let Ok(dir) = std::fs::read_dir(self.links_dir()) else { return Vec::new() };
         let mut links: Vec<Link> = dir
             .flatten()
@@ -293,9 +314,6 @@ impl Transfer {
             .collect();
         links.sort_by_key(|l| l.name.to_lowercase());
         *self.rows.lock().unwrap() = links.iter().map(Link::row).collect();
-        let auto = std::fs::read_to_string(self.dir().join("sync")).ok();
-        let auto = Auto::ALL.into_iter().find(|a| Some(a.key()) == auto.as_deref().map(str::trim)).unwrap_or(Auto::Hours);
-        self.auto.store(auto as u8, Ordering::Relaxed);
         links
     }
 
@@ -374,6 +392,9 @@ impl Transfer {
     pub fn set_remove(&self, key: &str, on: bool) {
         if let Some(mut link) = self.link(key) {
             link.remove = on;
+            // A check running on the older setting doesn't overwrite this one: it's a
+            // newer instance of the link now.
+            link.generation = self.next_generation();
             self.put_link(link);
         }
     }
@@ -389,6 +410,7 @@ impl Transfer {
         let waiting: Vec<Link> = self.links.lock().unwrap().iter().filter(|l| l.problem == Some(Problem::SpotifySignIn)).cloned().collect();
         for mut link in waiting {
             (link.problem, link.error, link.failures, link.last_tried) = (None, None, 0, None);
+            link.retry_now = true;
             self.put_link(link);
         }
     }
@@ -415,6 +437,7 @@ impl Transfer {
         if let (Some(mut link), Some(scope)) = (self.link(key), Self::scope(api)) {
             link.account = scope;
             (link.problem, link.error, link.failures) = (None, None, 0);
+            link.generation = self.next_generation();
             self.put_link(link);
         }
     }
@@ -422,13 +445,19 @@ impl Transfer {
     /// A finished transfer becomes a link.
     pub(super) fn link_job(&self, api: &Api) {
         let Some(account) = Self::scope(api) else { return };
+        let generation = self.next_generation();
         let link = self.with_job(|j| {
             let dest = match &j.dest {
-                Dest::Playlist(title) => LinkDest::Playlists { title: title.clone(), ids: j.created.clone() },
+                // Each part holds PLAYLIST_MAX of what was placed, the last the rest:
+                // what each part's room is, as the link goes on counting.
+                Dest::Playlist(title) => {
+                    let counts = (0..j.created.len()).map(|i| j.added.saturating_sub(i * PLAYLIST_MAX).min(PLAYLIST_MAX)).collect();
+                    LinkDest::Playlists { title: title.clone(), ids: j.created.clone(), counts }
+                }
                 Dest::Liked => LinkDest::Liked,
             };
             let songs = j.tracks.iter().zip(&j.results).map(|(t, r)| LinkSong { track: t.clone(), result: r.clone(), added: r.track().map(|t| t.id.clone()) }).collect();
-            Link { version: LINK_VERSION, key: j.source.key().to_owned(), name: j.name.clone(), art: j.art.clone(), dest, account, songs, last_checked: Some(now()), last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None }
+            Link { version: LINK_VERSION, key: j.source.key().to_owned(), name: j.name.clone(), art: j.art.clone(), dest, account, songs, last_checked: Some(now()), last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None, retry_now: false, generation }
         });
         self.put_link(link);
     }
@@ -451,6 +480,18 @@ impl Transfer {
         self.put_link(link);
     }
 
+    /// The next link generation (see [`Link::generation`]).
+    fn next_generation(&self) -> u64 {
+        self.link_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Whether the link on file is still this check's own: stopped, resynced or its
+    /// removal toggled while it ran, and the newer decision owns what happens next —
+    /// the check's snapshot is not the one to write back.
+    fn still_owns(&self, key: &str, generation: u64) -> bool {
+        self.link(key).is_some_and(|l| l.generation == generation)
+    }
+
     /// Read the Spotify playlist again and add what's new. Runs on its own, beside
     /// whatever is playing; the link's row shows how it went.
     pub fn check_link(self: &Arc<Self>, rt: &crate::backend::Backend, key: &str) {
@@ -462,20 +503,26 @@ impl Transfer {
     /// otherwise it's the schedule's, which says what it added and keeps quiet about a
     /// failure until it has failed three times.
     async fn run_check(&self, api: &Api, key: &str, scheduled: bool) {
-        if self.running() {
-            return;
-        }
         {
-            // One at a time.
+            // One at a time, and the running test inside the hold: a job installing
+            // beside this (its own admission under the same hold) mustn't slip past a
+            // running() read made before the lock was taken.
             let mut checking = self.checking.lock().unwrap();
-            if checking.is_some() {
+            if self.running() || checking.is_some() {
                 return;
             }
             *checking = Some(key.to_owned());
         }
         self.wake();
+        // The link this check is for: stopped, resynced or re-set while it runs, and
+        // its outcome is not the current one's to take (a fresh link's first check
+        // isn't "tried and failed", a stopped one doesn't come back to life).
+        let generation = self.link(key).map(|l| l.generation);
         let res = self.check(api, key).await;
-        if let Some(mut link) = self.link(key) {
+        if let Some(mut link) = self.link(key).filter(|l| generation.is_some_and(|g| l.generation == g)) {
+            // The retry the sign-in asked for has been asked for: whatever the check
+            // found, it doesn't stay due at once.
+            link.retry_now = false;
             link.last_tried = Some(now());
             match res {
                 Ok(()) => {
@@ -540,6 +587,14 @@ impl Transfer {
         let mut link = self.link(key).context("no such synced playlist")?;
         let epoch = api.epoch();
         anyhow::ensure!(self.own_link(&link, api), tr!("sync-error-other-account"));
+        // This check's instance of the link: stopped, resynced or re-set while it runs,
+        // and the newer decision owns what happens next — not this snapshot.
+        let generation = link.generation;
+        // Everything the check asks of YouTube Music goes as the sign-in and channel
+        // that own the link, so a switch while it waits (the likes lock, a slow match)
+        // doesn't read or write another account's playlist under this link's name. The
+        // epoch checks before the writes and the commit drop one that switched anyway.
+        let account = api.account().context(tr!("transfer-error-account-changed"))?.clone();
         let source = link.source();
         let cookie = self.cookie();
         if cookie.is_none() && source == Source::Liked {
@@ -566,29 +621,34 @@ impl Transfer {
         // ---- take out what's gone from Spotify, first: if this fails, the link isn't
         // saved, and the next check finds the same songs gone
         let mut removed = 0;
-        if link.remove && let LinkDest::Playlists { ids: parts, .. } = &link.dest {
+        if link.remove && let LinkDest::Playlists { ids: parts, counts, .. } = &mut link.dest {
+            // A link older than the counts, or shorter than its parts: every part is
+            // taken as full, so a new one is made rather than an unknown one filled.
+            if counts.len() != parts.len() {
+                *counts = vec![PLAYLIST_MAX; parts.len()];
+            }
             let mut drop = to_remove(&link.songs, &gone);
             if dry {
                 removed = drop.len();
             } else if !drop.is_empty() {
                 anyhow::ensure!(api.epoch() == epoch, tr!("transfer-error-account-changed"));
-                for part in parts {
-                    let there = match retry(|| ytm::playlist(api, part, true, Some(PLAYLIST_MAX))).await {
+                for (i, part) in parts.iter().enumerate() {
+                    if !self.still_owns(key, generation) {
+                        return Ok(());
+                    }
+                    // Every entry of the part, the rows YouTube greys out included: what
+                    // the link added is still there to take out even when it can't play.
+                    let there = match retry(|| ytm::playlist_entries_as(api, &account, part, Some(PLAYLIST_MAX))).await {
                         Ok(there) => there,
                         Err(e) if not_found(&e) => return Err(anyhow::Error::new(PlaylistGone)),
                         Err(e) => return Err(e.context(tr!("sync-error-remove"))),
                     };
                     // One entry each: a copy the user added themself stays.
-                    let entries: Vec<(String, String)> = there
-                        .tracks
-                        .iter()
-                        .zip(there.set_ids.iter().chain(std::iter::repeat(&None)))
-                        .filter(|(t, _)| drop.remove(&t.id))
-                        .map(|(t, set)| (t.id.clone(), set.clone().unwrap_or_default()))
-                        .collect();
+                    let entries: Vec<(String, String)> = there.into_iter().filter(|(v, _)| drop.remove(v.as_str())).collect();
                     for batch in entries.chunks(200) {
-                        retry(|| ytm::remove_videos(api, part, batch)).await.context(tr!("sync-error-remove"))?;
+                        retry(|| ytm::remove_videos_as(api, &account, part, batch)).await.context(tr!("sync-error-remove"))?;
                     }
+                    counts[i] = counts[i].saturating_sub(entries.len());
                     removed += entries.len();
                 }
             }
@@ -639,33 +699,60 @@ impl Transfer {
         let ids: Vec<String> = new.iter().map(|(_, id)| id.clone()).filter(|id| have.insert(id.clone())).collect();
         anyhow::ensure!(api.epoch() == epoch, tr!("transfer-error-account-changed"));
         if !ids.is_empty() && !dry {
-            match &mut link.dest {
-                LinkDest::Playlists { title, ids: parts } => {
-                    let mut room = (PLAYLIST_MAX * parts.len()).saturating_sub(have.len() - ids.len());
+            // The destination is taken out for the adds and put back after, so a part
+            // the check creates can be checkpointed into the link the moment it exists:
+            // a later batch failing mustn't lose its id (the next check would make
+            // another for the same songs, and Duplicates::Skip can't see across
+            // playlist ids).
+            let mut dest = std::mem::replace(&mut link.dest, LinkDest::Liked);
+            match dest {
+                LinkDest::Playlists { title, ids: mut parts, counts: mut counts } => {
+                    // A link older than the counts, or shorter than its parts: every
+                    // part is taken as full, so a new one is made rather than an
+                    // unknown one overflowed.
+                    if counts.len() != parts.len() {
+                        counts = vec![PLAYLIST_MAX; parts.len()];
+                    }
+                    // The last part is the one that fills, and only its own room
+                    // counts — not the space the earlier parts freed, which an append
+                    // to the last one can't reach.
+                    let mut room = PLAYLIST_MAX.saturating_sub(*counts.last().unwrap_or(&PLAYLIST_MAX));
                     for batch in ids.chunks(200) {
+                        if !self.still_owns(key, generation) {
+                            return Ok(());
+                        }
                         let (fits, over) = batch.split_at(room.min(batch.len()));
                         if let (false, Some(part)) = (fits.is_empty(), parts.last())
-                            && let Err(e) = retry(|| ytm::add_videos(api, part, fits, ytm::Duplicates::Skip)).await
+                            && let Err(e) = retry(|| ytm::add_videos_as(api, &account, part, fits, ytm::Duplicates::Skip)).await
                         {
                             return Err(if not_found(&e) { anyhow::Error::new(PlaylistGone) } else { e.context(tr!("transfer-error-add")) });
                         }
                         room -= fits.len();
+                        if let Some(count) = counts.last_mut() {
+                            *count += fits.len();
+                        }
                         if !over.is_empty() {
                             let part_title = if parts.is_empty() { title.clone() } else { format!("{title} ({})", parts.len() + 1) };
-                            parts.push(ytm::create_playlist_with(api, &part_title, over).await.context(tr!("transfer-error-create"))?);
+                            parts.push(ytm::create_playlist_with_as(api, &account, &part_title, over).await.context(tr!("transfer-error-create"))?);
+                            counts.push(over.len());
                             room = PLAYLIST_MAX - over.len();
+                            let mut checkpoint = link.clone();
+                            checkpoint.dest = LinkDest::Playlists { title: title.clone(), ids: parts.clone(), counts: counts.clone() };
+                            self.put_link(checkpoint);
                         }
                     }
+                    link.dest = LinkDest::Playlists { title, ids: parts, counts };
                 }
                 LinkDest::Liked => {
                     let _turn = crate::backend::LIKES.lock().await;
-                    let liked = retry(|| ytm::playlist(api, "LM", true, Some(20_000))).await.context(tr!("transfer-error-read-liked"))?;
+                    let liked = retry(|| ytm::playlist_as(api, &account, "LM", Some(20_000))).await.context(tr!("transfer-error-read-liked"))?;
                     let liked: HashSet<String> = liked.tracks.into_iter().map(|t| t.id).collect();
                     // Oldest first, so Liked Music ends up in Spotify's order.
                     for id in ids.iter().rev().filter(|id| !liked.contains(*id)) {
-                        retry(|| ytm::set_like(api, id, true)).await.context(tr!("transfer-error-like"))?;
+                        retry(|| ytm::set_like_as(api, &account, id, true)).await.context(tr!("transfer-error-like"))?;
                         tokio::time::sleep(crate::backend::LIKE_GAP).await;
                     }
+                    link.dest = LinkDest::Liked;
                 }
             }
         }
@@ -674,11 +761,46 @@ impl Transfer {
                 link.songs[i].added = Some(id);
             }
         }
+        // The account or the link changed under the check: its songs and its numbers
+        // are not the current one's to take — the newer decision owns what's written.
+        anyhow::ensure!(api.epoch() == epoch, tr!("transfer-error-account-changed"));
+        if !self.still_owns(key, generation) {
+            return Ok(());
+        }
         link.last_added = ids.len();
         link.last_removed = removed;
         link.last_checked = Some(now());
         self.put_link(link);
         Ok(())
+    }
+
+    /// The review's transfer made another part of the link's playlist: kept in the link
+    /// the moment it exists — a failure later mustn't leave the part out of it while
+    /// its songs are in, unmarked, for the next check to re-add into a part it knows.
+    /// Only while the same instance of the link (its `generation`) is the one on file:
+    /// stopped or resynced meanwhile, the newer one owns its parts.
+    pub(super) fn note_review_part(&self, key: &str, generation: u64, part: String, songs: usize) {
+        if let Some(mut link) = self.link(key).filter(|l| l.generation == generation)
+            && let LinkDest::Playlists { ids, counts, .. } = &mut link.dest
+        {
+            ids.push(part);
+            counts.push(songs);
+            self.put_link(link);
+        }
+    }
+
+    /// A review's batch of `songs` landed in part `part` of the link's playlist: its
+    /// count keeps step as the review goes, so the room a later check computes stays
+    /// true even if the review fails before its songs settle into the link.
+    pub(super) fn note_review_added(&self, key: &str, generation: u64, part: &str, songs: usize) {
+        if let Some(mut link) = self.link(key).filter(|l| l.generation == generation)
+            && let LinkDest::Playlists { ids, counts, .. } = &mut link.dest
+            && let Some(i) = ids.iter().position(|id| id == part)
+            && i < counts.len()
+        {
+            counts[i] += songs;
+            self.put_link(link);
+        }
     }
 
     /// Go through a link's doubtful songs in the transfer's review; the ones picked are
@@ -757,7 +879,7 @@ mod tests {
     }
 
     fn link() -> Link {
-        Link { version: LINK_VERSION, key: "k".into(), name: "n".into(), art: None, dest: LinkDest::Liked, account: Default::default(), songs: Vec::new(), last_checked: None, last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None }
+        Link { version: LINK_VERSION, key: "k".into(), name: "n".into(), art: None, dest: LinkDest::Liked, account: Default::default(), songs: Vec::new(), last_checked: None, last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None, retry_now: false, generation: 0 }
     }
 
     #[test]
@@ -771,6 +893,12 @@ mod tests {
         assert!(l.due(Auto::Hours, started - 10 + 6 * HOUR, started));
         l.last_tried = Some(now);
         assert!(!l.due(Auto::Start, now + 30 * HOUR, started), "once a run");
+        // Signed back in to Spotify after a check failed on it: due at once, a recent
+        // check notwithstanding (the sign-in is what it was waiting for).
+        l.retry_now = true;
+        assert!(l.due(Auto::Hours, now, started));
+        assert!(!l.due(Auto::Off, now, started));
+        l.retry_now = false;
 
         l.failures = 1;
         assert!(!l.due(Auto::Hours, now + HOUR - 1, started));
