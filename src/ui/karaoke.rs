@@ -1148,6 +1148,9 @@ impl View {
         // Lines that aren't credits.
         let lines_n = layout.blocks.iter().filter(|b| b.line.is_some()).count();
         let line_h = cfg.size * 1.333;
+        // The pill shows a line whole when it fits with the margin its clip band keeps
+        // (`pill_lyrics`) clear of the edge fade; a taller one pages through it row by row.
+        let fits = |h: f32| f.own.follow && h + 12.0 <= rect.height();
 
         // Clock: the extension shows lyrics this far ahead of the media time.
         let t = f.t + if richsync { RICHSYNC_OFFSET } else { LINE_OFFSET };
@@ -1182,9 +1185,9 @@ impl View {
             }
             animating |= st.exit.is_some();
             if st.selected && t >= b.start {
-                // The pill's one-line window shows the row being sung, not the whole
-                // block: a line that wraps scrolls through it row by row.
-                active_h = if f.own.follow { b.height.min(line_h) } else { b.height };
+                // The pill shows a line that fits it whole; a taller one's window shows
+                // the row being sung, and it scrolls through row by row.
+                active_h = if f.own.follow && !fits(b.height) { b.height.min(line_h) } else { b.height };
             }
         }
 
@@ -1269,6 +1272,10 @@ impl View {
         // the bigger views keep the whole line centred.
         let compact_line = active.iter().copied().rev().find(|&i| layout.blocks[i].start <= t);
         let follow_line = if f.own.follow { compact_line } else { None };
+        // The pill's window moves on to a row once it is lit, not ahead of the highlight,
+        // so the row still being sung isn't scrolled out of it. A line that fits the
+        // pill whole (two rows, say) stays whole instead, with no row half cut off.
+        let follow_y = |i: usize| if fits(layout.blocks[i].height) { 0.0 } else { row_y(i).unwrap_or(0.0) };
         let card_line = if f.soft && !credits_focused { compact_line } else { None };
         let pos = |i: usize| layout.pad_top + layout.blocks[i].top;
         let row_top = |i, y, offset| pos(i) + y + line_h * 0.5 - offset;
@@ -1281,7 +1288,7 @@ impl View {
             (i, row as i32)
         };
         let page = if let Some(i) = follow_line {
-            row_y(i).map(|y| row_page(i, y))
+            Some(row_page(i, follow_y(i)))
         } else if let Some(i) = card_line {
             // A fitting block is a single page. Track it too so a line seen during
             // the lead-in is still centered when its singing actually starts.
@@ -1342,8 +1349,9 @@ impl View {
                 top = (pos(c) + h(c) / 2.0 - offset).min(pos(ls));
             }
             let top = if let Some(i) = follow_line {
-                // A one-line window: keep the row being sung in the middle as the line rolls on.
-                row_y(i).map_or(centre - offset, |y| row_top(i, y, offset))
+                // The pill: keep a line that fits in the middle whole, and a taller one's
+                // row being sung in the middle as the line rolls on.
+                if fits(h(i)) { pos(i) + h(i) / 2.0 - offset } else { row_top(i, follow_y(i), offset) }
             } else if f.soft && credits_focused && let Some(c) = credits {
                 // The mini player opens its band to the credits once the song is sung: centre them.
                 pos(c) + h(c) / 2.0 - offset
@@ -1697,7 +1705,9 @@ impl View {
                 }
                 if sharp > 0.0 {
                     let opacity = opacity * sharp;
-                    let lit = LitState::new(&cfg, st, t, f.now, sung_now || st.selected);
+                    let mut lit = LitState::new(&cfg, st, t, f.now, sung_now || st.selected);
+                    // A line the pill shows whole keeps its sung rows lit, as any other view does.
+                    lit.rows &= !fits(b.height);
                     paint_words(&painter, &cfg, &b.words, &b.groups, &xf, &lit, dim, opacity, atlas, &mut glow_work, &mut self.glyphs, (f.key, i, 0));
                     for (k, d) in b.decos.iter().enumerate() {
                         let dxf = xf;
@@ -2153,7 +2163,9 @@ fn light_paint(
                 let text_alpha = 0.6 * lerp(dim, 1.0, text_lit);
                 // The pill belongs to its line: it fades out with the line's text.
                 let fade = lerp(dim, 1.0, text_lit);
-                let lit = LitState::new(cfg, st, t, f.now, sung_now || st.selected);
+                let mut lit = LitState::new(cfg, st, t, f.now, sung_now || st.selected);
+                // A line the pill shows whole keeps its sung rows lit, as any other view does.
+                lit.rows &= !(f.own.follow && b.height + 12.0 <= rect.height());
                 let word = |w: &Word| {
                     let at = content + w.pos.to_vec2();
                     let a = dim * if w.bg { 0.78 } else { 1.0 };
@@ -2413,11 +2425,13 @@ struct LitState {
     exit: Option<(f32, f64)>,
     t: f64,
     fill: Fill,
+    /// Only the row being sung lights: the pill, paging through a line taller than it.
+    rows: bool,
 }
 
 impl LitState {
     fn new(cfg: &Cfg, st: LineState, t: f64, now: f64, live: bool) -> Self {
-        Self { live: live && st.exit.is_none(), exit: st.exit.map(|e| ((now - e) as f32, st.exit_t)), t, fill: cfg.fill }
+        Self { live: live && st.exit.is_none(), exit: st.exit.map(|e| ((now - e) as f32, st.exit_t)), t, fill: cfg.fill, rows: cfg.active_row }
     }
 }
 
@@ -2752,11 +2766,11 @@ fn paint_words(
     if !base.vertices.is_empty() {
         painter.add(Shape::mesh(base));
     }
-    // In a compact one-line window only the row being sung may light. Its words still
-    // fill in turn through the normal sweep; the row it leaves fades out instead of
-    // cutting.
+    // In a compact one-line window, paging through a line taller than it, only the row
+    // being sung may light. Its words still fill in turn through the normal sweep; the
+    // row it leaves fades out instead of cutting.
     const ROW_FADE: f64 = 0.3;
-    let active_row = if cfg.active_row && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep {
+    let active_row = if lit.rows && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep {
         timed_row(words, lit.t)
     } else {
         None
@@ -2774,7 +2788,7 @@ fn paint_words(
         // which showed up as a flash as the row scrolled up.
         let look = if cfg.active_row && w.bg {
             WordLook { opacity: 0.0, ..look }
-        } else if cfg.active_row && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep && !w.line_synced {
+        } else if lit.rows && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep && !w.line_synced {
             match active_row {
                 Some(row) if (w.pos.y - row).abs() <= 0.5 => look,
                 Some(_) if previous_row.is_some_and(|row| (w.pos.y - row).abs() <= 0.5) => {
@@ -3933,6 +3947,63 @@ mod tests {
         assert_eq!(copied, Some(Copied::Lyrics));
         let all = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
         assert_eq!(text.as_deref(), Some(all.as_str()));
+    }
+
+    /// The pill shows a line that wraps onto two rows whole, centred, for as long as it is
+    /// sung; a line too tall to sit clear of its edges still rolls through it a row at a time.
+    #[test]
+    fn the_pill_shows_a_two_row_line_whole() {
+        let ctx = shot_ctx();
+        let words = |at: i32, n: i32| (0..n).map(|k| Part { start: at + k * 300, dur: 280, text: format!("word{k} "), bg: false }).collect::<Vec<_>>();
+        let line = |at: i32, n: i32| {
+            let parts = words(at, n);
+            Line { start: at, dur: n * 300, text: parts.iter().map(|p| p.text.as_str()).collect::<String>().trim_end().into(), parts, ..Default::default() }
+        };
+        let style: &'static LyricStyle = Box::leak(Box::new(LyricStyle::default()));
+        let own = Own { size: Some(13.0), anchor: Some(0.5), padding: Some(0.0), follow: true, active_row: true, ..Own::default() };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(245.0, 54.0));
+        let line_h = 13.0 * 1.333;
+        // Frames at song times `ts`: the sung line's height and the scroll at each.
+        let run = |lyrics: &Lyrics, ts: &[f64]| {
+            let mut view = View::default();
+            let mut now = 100.0;
+            ts.iter()
+                .map(|&t| {
+                    let input = egui::RawInput { time: Some(now), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+                    now += 1.0 / 60.0;
+                    let mut active_h = 0.0;
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let n = lyrics.lines.len();
+                        let f = Frame { lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: true, t, playing: true, now, rect, style, accent: Color32::RED, centered: false, own, glow_boost: 0.0, light: false, soft: false, copy_menu: false };
+                        active_h = view.show(ui, f).active_h;
+                    });
+                    out.textures_delta.clear();
+                    (active_h, view.scroll_top)
+                })
+                .collect::<Vec<_>>()
+        };
+        let lyr = |n: i32| Lyrics { lines: vec![line(1000, n)], sync: Sync::Word, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+        // The fewest words that wrap onto a second row with the fonts loaded: how many fit a
+        // row depends on them, so it's found rather than assumed.
+        let two_n = (2..40).find(|&n| run(&lyr(n), &[1.05])[0].0 > line_h * 1.5).expect("the pill never showed a two-row line whole");
+        // Sung from its first word to its last, it shows whole and doesn't move.
+        let end = 1.0 + two_n as f64 * 0.3;
+        let seen = run(&lyr(two_n), &[1.05, (1.0 + end) / 2.0, end - 0.1]);
+        let (h, top) = seen[0];
+        assert!(h + 12.0 <= rect.height(), "a two-row line too tall for the pill: {h} (row {line_h})");
+        for &(h2, top2) in &seen[1..] {
+            assert_eq!(h2, h, "the whole line stopped showing");
+            assert!((top2 - top).abs() < 0.5, "the two-row line scrolled: {top} → {top2}");
+        }
+        // Twice as many words make three rows or more, reaching the pill's faded edges: they
+        // still page, a row at a time.
+        let seen = run(&lyr(two_n * 2), &[1.05]);
+        assert!((seen[0].0 - line_h).abs() < 0.5, "a three-row line should show a row at a time: {}", seen[0].0);
+        // Too tall for the pill: the window shows one row and moves down with the singing.
+        let long = lyr(40);
+        let seen = run(&long, &[1.05, 12.5]);
+        assert!((seen[0].0 - line_h).abs() < 0.5, "a tall line should show a row at a time: {}", seen[0].0);
+        assert!(seen[1].1 > seen[0].1 + line_h, "a tall line didn't roll on: {} → {}", seen[0].1, seen[1].1);
     }
 
     /// The app's fonts in a headless egui, for the pictures below.
