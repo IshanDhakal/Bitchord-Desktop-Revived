@@ -546,7 +546,7 @@ pub enum Resp {
     /// song to Spotify's canvas then.
     CanvasUrl { id: String, url: Option<String> },
     /// Spotify's canvas for the playing song; `key` is what the UI asked it for.
-    SpotifyCanvas { key: String, url: Option<String>, lyrics: bool },
+    SpotifyCanvas { key: String, url: Option<String>, lyrics: bool, failed: bool },
     /// A signature for an artist, already whitened for the header.
     ArtistSignature { key: String, signature: Option<crate::artist_signature::Signature> },
     Radio { seed: String, tracks: Vec<Track>, autoplay: bool },
@@ -1417,20 +1417,21 @@ impl Backend {
     /// is an answer the cache may hold; a failed attempt is not — the sleeve, the
     /// lyrics backdrop and Discord share this cache, and one consumer's broken
     /// sign-in or flaky search must not tell the others the song has no canvas.
-    pub(crate) async fn spotify_canvas(&self, key: &str, title: &str, artist: &str, duration_ms: Option<u64>) -> Option<String> {
+    /// The Err goes to the caller to tell apart from a miss.
+    pub(crate) async fn spotify_canvas(&self, key: &str, title: &str, artist: &str, duration_ms: Option<u64>) -> anyhow::Result<Option<String>> {
         // Player and Discord may ask about the same song on the same frame.
         let mut cache = self.canvas_cache.lock().await;
         if let Some(hit) = cache.get(key) {
-            return hit.clone();
+            return Ok(hit.clone());
         }
         match self.spotify_canvas_inner(title, artist, duration_ms).await {
             Ok(hit) => {
                 cache.insert(key, hit.clone());
-                hit
+                Ok(hit)
             }
             Err(e) => {
                 log::info!("canvas: {e:#}");
-                None
+                Err(e)
             }
         }
     }
@@ -1987,11 +1988,17 @@ impl Backend {
                     Resp::CanvasUrl { id: track.id, url }
                 }
                 Req::SpotifyCanvas { key, title, artist, duration_ms, lyrics } => {
-                    let url = self.spotify_canvas(&key, &title, &artist, duration_ms).await;
-                    if url.is_none() {
+                    // A failure is not a miss: the reply carries which it was, so the
+                    // listener's side backs off briefly instead of holding the song
+                    // absent for ten minutes while whatever broke heals
+                    let (url, failed) = match self.spotify_canvas(&key, &title, &artist, duration_ms).await {
+                        Ok(url) => (url, false),
+                        Err(_) => (None, true),
+                    };
+                    if url.is_none() && !failed {
                         log::debug!("canvas: none for '{title}' by '{artist}'");
                     }
-                    Resp::SpotifyCanvas { key, url, lyrics }
+                    Resp::SpotifyCanvas { key, url, lyrics, failed }
                 }
                 Req::ArtistSignature { key, endpoint, name } => {
                     let signature = crate::artist_signature::lookup(&self.http(), &endpoint, &name).await;

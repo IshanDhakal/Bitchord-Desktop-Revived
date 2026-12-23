@@ -82,6 +82,10 @@ impl App {
             self.canvas_lyrics_missed
                 .retain(|_, t| t.elapsed() < std::time::Duration::from_secs(600));
         }
+        if self.canvas_lyrics_failed.len() > 512 {
+            self.canvas_lyrics_failed
+                .retain(|_, t| t.elapsed() < std::time::Duration::from_secs(60));
+        }
         if self.canvas_lyrics.len() > 512 {
             self.canvas_lyrics.clear();
         }
@@ -671,7 +675,7 @@ impl App {
                     }
                 }
             }
-            Resp::SpotifyCanvas { key, url, lyrics } => {
+            Resp::SpotifyCanvas { key, url, lyrics, failed } => {
                 if lyrics {
                     // the lyrics panel's own ask: routed to its own map, so the
                     // sleeve's Apple-first order never hears of it
@@ -680,13 +684,21 @@ impl App {
                     // session of its own: the backdrop ends with the sign-in, and
                     // the map must not refill behind its back.
                     if self.transfer.spotify_signed_in() {
-                        match url {
-                            Some(url) => {
+                        match (url, failed) {
+                            (Some(url), _) => {
                                 self.canvas_lyrics_missed.remove(&key);
+                                self.canvas_lyrics_failed.remove(&key);
                                 self.canvas_lyrics.insert(key, url);
                             }
-                            None => {
+                            // the song has no canvas — an answer, held for ten minutes
+                            (None, false) => {
+                                self.canvas_lyrics_failed.remove(&key);
                                 self.canvas_lyrics_missed.insert(key, std::time::Instant::now());
+                            }
+                            // the ask itself broke — a backoff, not an absence
+                            (None, true) => {
+                                self.canvas_lyrics_missed.remove(&key);
+                                self.canvas_lyrics_failed.insert(key, std::time::Instant::now());
                             }
                         }
                     }

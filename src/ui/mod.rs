@@ -875,6 +875,9 @@ pub struct App {
     canvas_lyrics_waiting: std::collections::HashSet<String>,
     /// Songs the lyrics canvas had nothing for, and when: asked again after a while.
     canvas_lyrics_missed: std::collections::HashMap<String, std::time::Instant>,
+    /// Lyrics canvas asks that broke, and when: a brief backoff, not an absence —
+    /// the song might have a canvas the moment the breakage heals.
+    canvas_lyrics_failed: std::collections::HashMap<String, std::time::Instant>,
 
     /// Decoders for the animated covers on screen.
     motion_views: std::collections::HashMap<String, MotionView>,
@@ -1661,6 +1664,7 @@ impl App {
             canvas_lyrics: Default::default(),
             canvas_lyrics_waiting: Default::default(),
             canvas_lyrics_missed: Default::default(),
+            canvas_lyrics_failed: Default::default(),
             motion_views: Default::default(),
             signature_api: get("signature_api").unwrap_or_default(),
             signature_tex: Default::default(),
@@ -2248,8 +2252,9 @@ impl App {
     /// The lyrics panel's own song's Spotify canvas backdrop
     /// (BitChord-PC's `useCanvas`): looked up only where it can be shown — the
     /// Spotify setting on, no reduced motion — whatever Apple found for the sleeve,
-    /// and once per song with a miss remembered for ten minutes. The clip's URL
-    /// once one is known; the panel hands it to [`Self::motion_sprite`].
+    /// and once per song, with a miss remembered for ten minutes and a broken ask
+    /// for one. The clip's URL once one is known; the panel hands it to
+    /// [`Self::motion_sprite`].
     pub(super) fn lyrics_canvas(&mut self, track: &crate::model::Track) -> Option<String> {
         if !self.spotify_canvas || crate::theme::motion() <= 0.0 || track.id.is_empty() {
             // the clip a showing backdrop would have asked for goes with the ask:
@@ -2270,6 +2275,10 @@ impl App {
             return Some(url.clone());
         }
         if self.canvas_lyrics_missed.get(&track.id).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(600)) {
+            return None;
+        }
+        // a failed ask waits a minute, not ten: whatever broke may heal
+        if self.canvas_lyrics_failed.get(&track.id).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60)) {
             return None;
         }
         if !self.canvas_lyrics_waiting.contains(&track.id) {
