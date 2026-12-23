@@ -31,6 +31,7 @@ link-open-artist = Open this artist
 link-queue-hint = Shift+Enter adds it to the queue
 nav-new-releases-for-you = New releases for you
 nav-new-releases = Popular new releases
+nav-new-albums-singles = New albums & singles
 nav-top-songs = Top songs
 nav-charts = Charts
 nav-no-results = No results

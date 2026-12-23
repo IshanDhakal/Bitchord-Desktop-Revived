@@ -87,6 +87,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
         match &page {
             Page::Home => home(app, ui, now),
             Page::New => new(app, ui, now),
+            Page::NewReleases => new_releases(app, ui, now),
             Page::Mood(p) => mood(app, ui, p, now),
             Page::Search(q) => search(app, ui, q, now),
             Page::Album(id) | Page::Playlist(id) => collection(app, ui, id, now),
@@ -843,7 +844,9 @@ fn new(app: &mut App, ui: &mut Ui, now: f64) {
     }
     let rows = Rows::new(app, now);
     let Some(e) = &app.explore else { return };
-    card_row(ui, "ex-new", if app.logged_in { tr!("nav-new-releases-for-you") } else { tr!("nav-new-releases") }, &e.new_albums, &mut app.actions);
+    let new = if app.logged_in { tr!("nav-new-releases-for-you") } else { tr!("nav-new-releases") };
+    // Show all where YouTube Music lists more than the row's pick of them.
+    card_row_all(ui, "ex-new", new, &e.new_albums, e.new_all.len() > e.new_albums.len(), &mut app.actions, || Action::Go(Page::NewReleases));
     if !e.top.is_empty() {
         song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", tr!("nav-top-songs"), None, &e.top, 4, false, None);
     }
@@ -851,6 +854,26 @@ fn new(app: &mut App, ui: &mut Ui, now: f64) {
     for g in &e.moods {
         mood_grid(ui, g, &mut app.actions);
     }
+}
+
+/// Explore's Show all for new releases: every new album and single YouTube Music lists,
+/// in a grid.
+fn new_releases(app: &mut App, ui: &mut Ui, now: f64) {
+    page_title(ui, tr!("nav-new-albums-singles"));
+    if app.explore.is_none() {
+        placeholder(app, ui, now, 3, CARD);
+        return;
+    }
+    let Some(e) = &app.explore else { return };
+    let acts = &mut app.actions;
+    ui.add_space(14.0);
+    let g = arrive::group(ui, "new-releases");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
+        for (i, c) in e.new_all.iter().enumerate() {
+            arrive::item(ui, g, i, 16.0, |ui| card(ui, c, CARD, false, None, acts));
+        }
+    });
 }
 
 /// A group of Moods & genres: its categories in as many columns as fit, each opening its page.
