@@ -3734,6 +3734,44 @@ impl eframe::App for App {
         self.save_to(storage);
         self.last_saved = std::time::Instant::now();
     }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.connect.manager.stop();
+        self.settle_now();
+        if let (Some(bg), Some(gl)) = (&self.bg, gl) {
+            bg.destroy(gl);
+        }
+        // The glass blur's programs and framebuffers go while the GL context is current.
+        if let Some(gl) = gl {
+            self.glass.destroy(gl);
+        }
+        // Presence doesn't come down with the app on its own — Discord keeps showing
+        // it for a while after the app behind it goes — so the card goes here, before
+        // anything that relaunches or installs.
+        if let Some(d) = self.discord.take() {
+            d.quit();
+        }
+        if let Some(link) = self.discord_link.take() {
+            // The linked card lives on the account's gateway session; the session
+            // goes here too, which takes the card with it.
+            if let Some(token) = self.discord_link_token.clone() {
+                link.set_presence(token, None);
+            }
+            link.shutdown();
+        }
+        // A downloaded update installs only when the user restarted for it; nothing is
+        // installed behind their back as the app closes. The settings' backup into the
+        // update is `main`'s to take, after `run_native` has torn eframe's storage
+        // (and the background thread that writes app.ron) down — here that write
+        // would still be on its way, and a backup taken off it could race it.
+        if let Some(u) = &self.updater
+            && self.restart_for_update
+        {
+            u.install(true);
+        } else if self.restart_app {
+            crate::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl App {
@@ -3947,46 +3985,6 @@ impl App {
         }
         for (k, v) in self.imported.iter().flatten() {
             storage.set_string(k, v.clone());
-        }
-    }
-}
-
-impl eframe::App for App {
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        self.connect.manager.stop();
-        self.settle_now();
-        if let (Some(bg), Some(gl)) = (&self.bg, gl) {
-            bg.destroy(gl);
-        }
-        // The glass blur's programs and framebuffers go while the GL context is current.
-        if let Some(gl) = gl {
-            self.glass.destroy(gl);
-        }
-        // Presence doesn't come down with the app on its own — Discord keeps showing
-        // it for a while after the app behind it goes — so the card goes here, before
-        // anything that relaunches or installs.
-        if let Some(d) = self.discord.take() {
-            d.quit();
-        }
-        if let Some(link) = self.discord_link.take() {
-            // The linked card lives on the account's gateway session; the session
-            // goes here too, which takes the card with it.
-            if let Some(token) = self.discord_link_token.clone() {
-                link.set_presence(token, None);
-            }
-            link.shutdown();
-        }
-        // A downloaded update installs only when the user restarted for it; nothing is
-        // installed behind their back as the app closes. The settings' backup into the
-        // update is `main`'s to take, after `run_native` has torn eframe's storage
-        // (and the background thread that writes app.ron) down — here that write
-        // would still be on its way, and a backup taken off it could race it.
-        if let Some(u) = &self.updater
-            && self.restart_for_update
-        {
-            u.install(true);
-        } else if self.restart_app {
-            crate::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
