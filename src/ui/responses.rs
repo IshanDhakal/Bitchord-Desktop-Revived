@@ -117,7 +117,12 @@ impl App {
                         } else if self.repeats_one() {
                             self.play_current();
                         } else {
+                            let before = self.generation;
                             self.next();
+                            // Nothing started (the last song, or only hidden ones after it).
+                            if self.generation == before {
+                                self.park_at_start();
+                            }
                         }
                     }
                 }
@@ -1501,6 +1506,11 @@ impl App {
                 self.next();
             } else {
                 self.skip_streak = 0;
+                // The last song (or one that can't be skipped past) waits at its start:
+                // Play or its row starts it again as a new play.
+                if !self.jam.follows() {
+                    self.park_at_start();
+                }
                 self.toast(format!("Can't play \"{title}\": {reason}"));
             }
         }

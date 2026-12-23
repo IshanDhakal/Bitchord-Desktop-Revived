@@ -591,6 +591,15 @@ impl App {
         self.toast(format!("Picked up \"{}\" from your other device. Press play to carry on.", track.title));
     }
 
+    /// Nothing plays on from the current song (the queue ran out, only hidden songs are
+    /// left, or it wouldn't play) and the player has let go of it: it waits at its start.
+    /// Play or its row starts it again as a new play; the seek bar moves where it starts.
+    pub(super) fn park_at_start(&mut self) {
+        self.audio.status.position_ms.store(0, Ordering::Relaxed);
+        self.resume_at = Some(Duration::ZERO);
+        self.resume_counts = true;
+    }
+
     /// `track` (the current one) waits at its start, paused, without loading audio: Play
     /// starts it as a new play.
     fn hold_at_start(&mut self, track: &Track) {
@@ -1222,8 +1231,11 @@ impl App {
         self.generation = self.alloc_generation();
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         self.audio.send(AudioCmd::Stop);
-        if !self.jam.follows() && self.queue.at_end() {
-            self.top_up();
+        if !self.jam.follows() {
+            self.park_at_start();
+            if self.queue.at_end() {
+                self.top_up();
+            }
         }
     }
 
