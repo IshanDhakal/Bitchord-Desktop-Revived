@@ -21,6 +21,7 @@ nav-refresh = Reîncarcă
 nav-refresh-shortcut = Reîncarcă (F5)
 nav-search-music = Caută piese, albume, artiști
 nav-search-podcasts = Caută piese, albume, artiști, podcasturi
+
 # A YouTube Music or YouTube link pasted into the search box.
 link-open = Deschide linkul
 link-not-found = Nu s-a găsit nimic la acest link
@@ -29,8 +30,10 @@ link-open-album = Deschide acest album
 link-open-playlist = Deschide acest playlist
 link-open-artist = Deschide pagina artistului
 link-queue-hint = Shift+Enter adaugă în lista de redare
+
 nav-new-releases-for-you = Lansări noi pentru tine
 nav-new-releases = Lansări noi populare
+nav-new-albums-singles = Albume și single-uri noi
 nav-top-songs = Piese de top
 nav-charts = Clasamente
 nav-no-results = Niciun rezultat
@@ -39,6 +42,8 @@ nav-videos = Videoclipuri
 nav-more-songs = Mai multe piese
 nav-episodes = Episoade
 nav-top-result = Cel mai relevant rezultat
+nav-showing-results-for = Rezultate pentru „{ $query }”
+nav-did-you-mean = Ai vrut să scrii „{ $query }”?
 nav-show-all = Arată tot
 nav-from-library = Din biblioteca ta
 nav-featured-on = Apare pe

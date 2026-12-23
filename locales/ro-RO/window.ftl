@@ -1,5 +1,6 @@
 ### App interface.
 
+
 ui-off = Dezactivat
 ui-none = Niciuna
 ui-normal = Normal
@@ -11,8 +12,12 @@ ui-automatic = Automat
 window-system-titlebar = A sistemului
 window-minimize = Minimizează
 window-maximize = Maximizează
+window-mac-close = Închide
 window-restore = Restaurează
+window-tray-show = Arată YT Music
 window-quit = Ieși
+window-startup-error-title = YT Music nu a putut porni
+window-startup-error-log = Detaliile au fost salvate în { $path }.
 window-update-available = Actualizare disponibilă
 window-release-notes-github = Vezi toate noutățile pe GitHub
 window-current-version = Versiunea pe care o folosești.
@@ -23,11 +28,15 @@ window-dismiss = Închide
 window-all-notes = Vezi toate noutățile
 window-got-it = Am înțeles
 window-package-download = Descarcă noul fișier .deb și deschide-l pentru a-l instala peste versiunea curentă.
+window-package-rpm = Descarcă noul fișier .rpm și instalează-l peste versiunea curentă cu sudo dnf install pe Fedora sau sudo zypper install --oldpackage --allow-unsigned-rpm pe openSUSE.
 window-package-appimage = Descarcă noul fișier AppImage și folosește-l în locul celui actual.
 widget-pin-playlist = Fixează playlistul
 widget-unpin-playlist = Anulează fixarea playlistului
 widget-hide-from-sidebar = Ascunde din bara laterală
+widget-pin-speed-dial = Fixează în „Ascultă din nou”
+widget-unpin-speed-dial = Anulează fixarea în „Ascultă din nou”
 widget-show-in-folder = Arată în dosar
+widget-delete-download = Șterge din dosarul de descărcări
 palette-pages = Pagini
 palette-actions = Acțiuni
 palette-title = Paletă de comenzi
