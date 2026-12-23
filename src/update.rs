@@ -88,6 +88,24 @@ pub fn is_nightly(version: &str) -> bool {
     version.contains(NIGHTLY)
 }
 
+/// Which update channel to use at launch: the saved one, unless this is a nightly build
+/// launched right after a stable one (replacing a stable package with a nightly leaves
+/// `update_channel` as `"stable"` from the old copy, which would offer a downgrade).
+/// In a Flatpak, Flatpak picks the version, so it's whichever this build is.
+pub fn launch_nightly(saved: Option<&str>, last_version: Option<&str>, current_version: &str, flatpak: bool) -> bool {
+    let current_nightly = is_nightly(current_version);
+    if flatpak {
+        return current_nightly;
+    }
+    let Some(saved_nightly) = saved.map(|v| v == "nightly") else {
+        return current_nightly;
+    };
+    if current_nightly && !saved_nightly && last_version.is_some_and(|v| !is_nightly(v)) {
+        return true;
+    }
+    saved_nightly
+}
+
 /// Whether this copy was installed by the installer (which leaves its uninstaller
 /// beside the exe, or on Linux `install.sh` its `install.txt`), or on macOS runs from
 /// an app bundle that isn't the portable one, so it's safe to update in place.
@@ -845,7 +863,7 @@ fn client() -> anyhow::Result<reqwest::Client> {
 
 #[cfg(test)]
 mod tests {
-    use super::{asset_sha256, deb_version, file_sha256, in_flatpak, newer, pacman_package, rpm_package};
+    use super::{asset_sha256, deb_version, file_sha256, in_flatpak, launch_nightly, newer, pacman_package, rpm_package};
 
     #[test]
     fn appimage_release_without_asset_notifies_both_modes_and_recovers() {
@@ -995,6 +1013,29 @@ mod tests {
         // A higher version's nightly is newer, whatever the dates.
         assert!(newer("v2.1.0-nightly.20261201", "v2.0.3-nightly.20261230"));
         assert!(newer("v2.1.0-nightly.20261201", "v2.0.3"));
+    }
+
+    #[test]
+    fn launch_channel_after_manual_nightly_install() {
+        // Fresh installs follow the build's own channel.
+        assert!(!launch_nightly(None, None, "0.4.1", false));
+        assert!(launch_nightly(None, None, "0.4.2-nightly.20261209", false));
+
+        // Replacing a stable package with a nightly: the old copy saved "stable", so stay on nightly.
+        assert!(launch_nightly(Some("stable"), Some("0.4.1"), "0.4.2-nightly.20261209", false));
+
+        // Explicitly switching from nightly back to stable in Settings stays stable across relaunch.
+        assert!(!launch_nightly(Some("stable"), Some("0.4.2-nightly.20261209"), "0.4.2-nightly.20261209", false));
+
+        // Explicitly switching from stable to nightly in Settings stays nightly across relaunch.
+        assert!(launch_nightly(Some("nightly"), Some("0.4.1"), "0.4.1", false));
+
+        // A nightly user updated to a stable release stays on nightly for the next nightly.
+        assert!(launch_nightly(Some("nightly"), Some("0.4.1-nightly.20261128"), "0.4.1", false));
+
+        // Flatpak always follows the installed build.
+        assert!(!launch_nightly(Some("nightly"), Some("0.4.1"), "0.4.1", true));
+        assert!(launch_nightly(Some("stable"), Some("0.4.2-nightly.20261209"), "0.4.2-nightly.20261209", true));
     }
 
     #[test]

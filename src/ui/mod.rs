@@ -1627,11 +1627,12 @@ impl App {
             picked: false,
             coll_search: None,
             update_checked: None,
-            // A nightly build stays on nightlies until told otherwise. In a Flatpak,
-            // Flatpak picks the version, so it's whichever this build is.
-            update_nightly: get("update_channel")
-                .filter(|_| !crate::update::flatpak())
-                .map_or_else(|| crate::update::is_nightly(&crate::update::build_version()), |v| v == "nightly"),
+            update_nightly: crate::update::launch_nightly(
+                get("update_channel").as_deref(),
+                get("last_version").as_deref(),
+                &crate::update::build_version(),
+                crate::update::flatpak(),
+            ),
             update_announced: get("update_seen").into_iter().collect(),
             update_seen: get("update_seen"),
             notes_dialog: None,
