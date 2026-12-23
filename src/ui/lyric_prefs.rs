@@ -2,7 +2,7 @@
 //! source order (some switched off) with a per-song pick, translation language, and
 //! timing offsets. Also the smoothed clock the lyrics follow.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::lyrics::{Line, Lyrics, LyricsSet, Provider, SyncKind};
 
@@ -125,8 +125,11 @@ impl Prefs {
         storage.set_string("lyric_scale", format!("{:.2}", self.text_scale));
         storage.set_string("lyric_glow", if self.glow_boost { "1" } else { "0" }.to_owned());
         storage.set_string("lyric_glow_strength", format!("{:.2}", self.glow_strength));
-        storage.set_string("lyric_song_offsets", serde_json::to_string(&self.song_offsets).unwrap_or_default());
-        let pins: HashMap<&String, &str> = self.pins.iter().map(|(k, p)| (k, p.key())).collect();
+        // Sorted, so the same settings always save as the same text (a `HashMap`'s order
+        // changes from run to run, which would rewrite the file with nothing changed).
+        let offsets: BTreeMap<&String, &f32> = self.song_offsets.iter().collect();
+        storage.set_string("lyric_song_offsets", serde_json::to_string(&offsets).unwrap_or_default());
+        let pins: BTreeMap<&String, &str> = self.pins.iter().map(|(k, p)| (k, p.key())).collect();
         storage.set_string("lyric_pins", serde_json::to_string(&pins).unwrap_or_default());
     }
 
@@ -224,6 +227,47 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings as eframe keeps them: strings by key.
+    #[derive(Default)]
+    struct Strings(HashMap<String, String>);
+
+    impl eframe::Storage for Strings {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&self) {}
+    }
+
+    /// The same picks and offsets save as the same text, however they were put in, and
+    /// load back as they were.
+    #[test]
+    fn unchanged_picks_and_offsets_save_the_same() {
+        let saved = |order: &[&str]| {
+            let mut p = Prefs::load(&|_| None);
+            for (i, id) in order.iter().enumerate() {
+                p.pins.insert((*id).to_owned(), Provider::ALL[i % Provider::ALL.len()]);
+                p.song_offsets.insert(format!("{id}|x"), i as f32);
+            }
+            let mut s = Strings::default();
+            p.save(&mut s);
+            s
+        };
+        let ids = ["d", "a", "c", "b", "f", "e", "h", "g"];
+        let a = saved(&ids);
+        let b = saved(&ids);
+        assert_eq!(a.0["lyric_pins"], b.0["lyric_pins"]);
+        assert_eq!(a.0["lyric_song_offsets"], b.0["lyric_song_offsets"]);
+        let back = Prefs::load(&|k| a.0.get(k).cloned());
+        assert_eq!(back.pins.len(), ids.len());
+        assert_eq!(back.song_offsets.len(), ids.len());
+    }
 
     #[test]
     fn stored_order_merges_new_sources_and_keeps_disabled() {

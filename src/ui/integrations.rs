@@ -487,6 +487,25 @@ impl App {
         }
     }
 
+    /// How long until the playing song has played enough to scrobble, while it hasn't yet:
+    /// the hidden window wakes for it then (`sync_scrobbles`).
+    pub(super) fn scrobble_wait(&self) -> Option<Duration> {
+        if (self.lastfm_user.is_none() && self.listenbrainz_user.is_none()) || !self.playing() || self.buffering {
+            return None;
+        }
+        let (generation, done) = self.scrobble?;
+        if generation != self.generation || done {
+            return None;
+        }
+        let dur = Duration::from_millis(self.audio.status.duration_ms.load(Ordering::Relaxed));
+        if dur < Duration::from_secs(30) {
+            return None;
+        }
+        let left = (dur / 2).min(Duration::from_secs(240)).saturating_sub(self.audio.status.position());
+        // The song's position moves at its speed; a little after, so it's past the mark.
+        Some(left.div_f64(f64::from(self.audio.status.speed()).max(0.1)) + Duration::from_millis(50))
+    }
+
     pub(super) fn lastfm_sign_in(&mut self) {
         if self.lastfm_busy.swap(true, Ordering::Relaxed) {
             return;
@@ -1201,6 +1220,13 @@ impl App {
                 }
                 ctx.forget_all_images();
                 super::comments::forget_gifs();
+                // Covered, the frame painted for it is what would show when uncovered, until
+                // that's noticed: the textures go with the next frame drawn instead.
+                if self.occluded {
+                    self.trim = super::Trim::Page;
+                    ctx.request_repaint();
+                    return;
+                }
                 // eframe paints nothing for a minimized window, and the textures would only
                 // go with the next painted frame: when it's back.
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
@@ -1221,6 +1247,8 @@ impl App {
         if std::mem::take(&mut self.hidden_to_tray) {
             log::info!("bringing the window back from the tray");
         }
+        // Bring it back from being covered too: the occlusion look goes again at once.
+        self.occlusion.recheck();
         // Re-asserted over the next few frames (see `tray_window`), so one dropped
         // request doesn't strand the window.
         self.show_asserts = SHOW_ASSERTS;

@@ -2410,7 +2410,9 @@ fn pick_bar(app: &mut App, ctx: &egui::Context, area: Rect, salt: &str) {
 
 // ------------------------------------------------------------------ toast
 
-pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
+/// Timed by `super::clock`, as the toast's time runs out in `logic`.
+pub fn toast(app: &mut App, ctx: &egui::Context) {
+    let now = super::clock();
     let Some((msg, shown)) = &app.toast else { return };
     if *shown < 0.0 {
         return;

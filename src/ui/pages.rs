@@ -5407,6 +5407,7 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
             ui.ctx().data_mut(|d| d.insert_temp(since, now));
         }
         // Speakers turn up as they answer, and connect a while after they're picked.
+        app.speakers_wanted = Some(std::time::Instant::now());
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);

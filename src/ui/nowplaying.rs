@@ -953,8 +953,9 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let busy = on_controls || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx) || !playing(app);
     let quiet = !busy && now - since > super::pointer_hide::STILL_SECS;
     let shown = theme::anim_bool(&ctx, "video-full-controls", !quiet, 0.25);
-    if !quiet {
-        // To see the pointer has been still long enough.
+    if !quiet && !busy {
+        // To see the pointer has been still long enough. Busy (paused, say), it never counts
+        // as still, so there's nothing to wait for.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     // Full screen hides the pointer once it's still, but not on the controls kept up for it.

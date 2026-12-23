@@ -19,6 +19,15 @@ use super::{App, MixFrom, PlayingAs, Repeat, Session, Sleep, StagedNext, VideoCh
 /// becomes the louder of the two at 65% of the mix. That's when the player follows it.
 const MIX_SWITCH: f32 = 0.65;
 
+/// How long a SponsorBlock skip takes to show in the position: no second one meanwhile.
+const SKIP_SETTLE: Duration = Duration::from_millis(1500);
+
+/// What's left at `now` of a wait of `len` from `since`, if any. By the clock, not egui's:
+/// that one stands still while the window is hidden.
+fn wait_left(since: Option<std::time::Instant>, len: Duration, now: std::time::Instant) -> Option<Duration> {
+    since.map(|t| len.saturating_sub(now.saturating_duration_since(t))).filter(|d| !d.is_zero())
+}
+
 fn segment_holds_for_sleep(end: f64, duration: f64, sleep: Option<Sleep>) -> bool {
     end >= duration - 1.0 && sleep == Some(Sleep::SongEnd)
 }
@@ -1276,10 +1285,33 @@ impl App {
         destination::set_allowed(self.local_network);
         if self.local_network {
             destination::discover();
+            self.speakers_wanted = Some(std::time::Instant::now());
         } else if self.destination.is_remote() {
             self.destination = Destination::default();
             self.destination_name.clear();
             self.audio.send(crate::audio::AudioCmd::SetDestination(Destination::default()));
+        }
+    }
+
+    /// Speakers are looked for while they may be wanted: the music plays on them (or
+    /// reconnects to them), or the "Play on" menu was up a moment ago. Otherwise the mDNS
+    /// listener stops: it wakes for every device announcing itself on the network, all day.
+    pub(super) fn sync_speaker_search(&mut self, ctx: &egui::Context) {
+        // Long enough that the menu opened again soon still has its speakers listed.
+        const KEEP: Duration = Duration::from_secs(30);
+        // Played on, they're kept looked for (the audio thread started it), and a while
+        // after the music comes back here.
+        if self.destination.is_remote() {
+            self.speakers_wanted = Some(std::time::Instant::now());
+            return;
+        }
+        let Some(at) = self.speakers_wanted else { return };
+        let left = KEEP.saturating_sub(at.elapsed());
+        if left.is_zero() {
+            crate::destination::stop_looking();
+            self.speakers_wanted = None;
+        } else {
+            ctx.request_repaint_after(left);
         }
     }
 
@@ -1370,13 +1402,18 @@ impl App {
     /// Jump over a SponsorBlock segment once playback is inside it; one that runs to the
     /// end finishes the song. A member who doesn't drive the party follows it, and the one
     /// who does skips for everyone.
-    pub(super) fn skip_segments(&mut self, ctx: &egui::Context, now: f64) {
+    pub(super) fn skip_segments(&mut self, ctx: &egui::Context) {
         if !self.sponsorblock || self.jam.follows() || self.resume_at.is_some() || self.buffering || !self.playing() {
             return;
         }
         let Some((id, segs)) = &self.segments else { return };
-        // A seek takes a moment to show in the position: don't send it twice.
-        if self.playing_id() != Some(id.as_str()) || now - self.segment_skipped < 1.5 {
+        if self.playing_id() != Some(id.as_str()) {
+            return;
+        }
+        // A seek takes a moment to show in the position: don't send it twice, but look again
+        // once it has (nothing else may wake it, hidden).
+        if let Some(left) = wait_left(self.segment_skipped, SKIP_SETTLE, std::time::Instant::now()) {
+            ctx.request_repaint_after(left);
             return;
         }
         // The stream's own length: the song row's can be another cut's (the song's,
@@ -1385,13 +1422,15 @@ impl App {
         let pos = self.audio.status.position().as_secs_f64();
         let mut segs = segs.iter().filter(|s| s.fits(duration));
         let Some(seg) = segs.clone().find(|s| pos >= s.start && pos < s.end - 0.3).copied() else {
-            // Wake up for the next one even when nothing else repaints.
+            // Wake up for the next one even when nothing else repaints. The position moves
+            // at the song's speed, the clock in real time.
             if let Some(next) = segs.find(|s| s.start > pos) {
-                ctx.request_repaint_after(Duration::from_secs_f64(next.start - pos + 0.05));
+                let speed = (self.audio.status.speed() as f64).max(0.1);
+                ctx.request_repaint_after(Duration::from_secs_f64((next.start - pos) / speed + 0.05));
             }
             return;
         };
-        self.segment_skipped = now;
+        self.segment_skipped = Some(std::time::Instant::now());
         log::info!("sponsorblock: skipping {:.1}–{:.1} s", seg.start, seg.end);
         if segment_holds_for_sleep(seg.end, duration, self.sleep) {
             self.sleep_at_song_end();
@@ -1647,7 +1686,21 @@ pub(super) fn shifted(pos: Duration, ms: i64) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{as_song_version, has_song_version, has_stand_in, shows_video_switch, video_on};
+    use std::time::{Duration, Instant};
+
+    use super::{SKIP_SETTLE, as_song_version, has_song_version, has_stand_in, shows_video_switch, video_on, wait_left};
+
+    #[test]
+    fn a_wait_says_what_is_left_of_it() {
+        let now = Instant::now();
+        let len = Duration::from_millis(1500);
+        assert_eq!(wait_left(None, len, now), None, "nothing waited for");
+        assert_eq!(wait_left(Some(now), len, now), Some(len));
+        assert_eq!(wait_left(Some(now - Duration::from_millis(200)), len, now), Some(Duration::from_millis(1300)));
+        assert_eq!(wait_left(Some(now - len), len, now), None, "over: no wake asked for");
+        assert_eq!(wait_left(Some(now - Duration::from_secs(5)), len, now), None);
+        assert_eq!(SKIP_SETTLE, Duration::from_millis(1500));
+    }
 
     /// "Songs only", as Now playing works it out: songs, not videos.
     fn songs_only(play_songs: bool, setting: bool) -> bool {
