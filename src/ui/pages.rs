@@ -4200,20 +4200,23 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
             setting_row(ui, tr!("settings-mini-pill-extended"), Some("The mini player stays at its hovered width while lyrics are showing, giving the line more room. Pointing at it still shows the controls."), |ui| {
                 toggle(ui, &mut app.mini.pill_extended, tr!("settings-mini-pill-extended"));
             });
-            divider(ui);
-            setting_row(ui, tr!("settings-mini-cover-bg"), Some("The song's cover art fills the mini player card, dimmed behind the lyrics and controls."), |ui| {
-                toggle(ui, &mut app.mini.cover_bg, tr!("settings-mini-cover-bg"));
-            });
-            if app.mini.cover_bg {
+            // The cover fills the pill's card, which only Windows has.
+            if mini::CARD {
                 divider(ui);
-                setting_row(ui, tr!("settings-mini-cover-blur"), None, |ui| {
-                    step_slider(ui, &mut app.mini.cover_blur, (0.0, 10.0, 1.0), Some(0.0), |v| format!("{}", v.round() as u32), tr!("settings-mini-cover-blur"));
+                setting_row(ui, tr!("settings-mini-cover-bg"), Some("The song's cover art fills the mini player card, dimmed behind the lyrics and controls."), |ui| {
+                    toggle(ui, &mut app.mini.cover_bg, tr!("settings-mini-cover-bg"));
                 });
-                divider(ui);
-                setting_row(ui, tr!("settings-mini-cover-opacity"), None, |ui| {
-                    // Fills from the left like a level; a double-click still goes to 100%.
-                    step_slider_home(ui, &mut app.mini.cover_opacity, (0.0, 100.0, 1.0), Some(0.0), Some(100.0), |v| format!("{}%", v.round() as u32), tr!("settings-mini-cover-opacity"));
-                });
+                if app.mini.cover_bg {
+                    divider(ui);
+                    setting_row(ui, tr!("settings-mini-cover-blur"), None, |ui| {
+                        step_slider(ui, &mut app.mini.cover_blur, (0.0, 10.0, 1.0), Some(0.0), |v| format!("{}", v.round() as u32), tr!("settings-mini-cover-blur"));
+                    });
+                    divider(ui);
+                    setting_row(ui, tr!("settings-mini-cover-opacity"), None, |ui| {
+                        // Fills from the left like a level; a double-click still goes to 100%.
+                        step_slider_home(ui, &mut app.mini.cover_opacity, (0.0, 100.0, 1.0), Some(0.0), Some(100.0), |v| format!("{}%", v.round() as u32), tr!("settings-mini-cover-opacity"));
+                    });
+                }
             }
             divider(ui);
             setting_row(ui, tr!("settings-mini-pill-opacity"), Some(tr!("settings-mini-pill-opacity-desc")), |ui| {
