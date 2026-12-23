@@ -21,6 +21,7 @@ ui-song = Piesă
 ui-video = Videoclip
 ui-artist = Artist
 ui-album = Album
+ui-audio-quality = Audio
 ui-duration-seconds = { $seconds } s
 ui-duration-minutes = { $minutes } min
 ui-duration-minutes-seconds = { $minutes } min, { $seconds } s

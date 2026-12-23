@@ -4,6 +4,7 @@ ui-unpin-window = Dezactivează „Mereu deasupra”
 nav-listen-again = Ascultă din nou
 login-youtube = Conectează-te la YouTube Music
 login-lyrics = Se verifică accesul la versuri
+login-menu-edit = Editează
 backend-unexpected-reply = Răspuns nevalid de la YouTube
 backend-signed-out = YouTube Music a încheiat sesiunea. Conectează-te din nou
 backend-cookie-no-sapisid = lipsește cookie-ul SAPISID, deci cookie-urile nu provin dintr-o sesiune autentificată. Conectează-te din nou

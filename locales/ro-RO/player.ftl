@@ -5,6 +5,7 @@
 player-full-screen = Ecran complet
 player-pip = Imagine în imagine
 player-comments = Comentarii
+player-most-replayed = Cel mai redat fragment
 player-no-lyrics = Nu sunt disponibile versuri pentru această piesă
 player-loading-lyrics = Se încarcă versurile…
 player-lyrics-unsynced = Aceste versuri nu sunt sincronizate

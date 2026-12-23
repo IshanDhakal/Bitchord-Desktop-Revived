@@ -248,6 +248,7 @@ settings-import-settings-title = Importă setările
 
 settings-downloads = Descărcări
 settings-download-folder = Dosar de descărcări
+settings-file-format-mp3 = MP3 (convertit)
 settings-change = Schimbă
 settings-open = Deschide
 
@@ -291,6 +292,7 @@ settings-shortcut-open-settings = Deschide setările
 settings-search = Caută
 settings-shift = Shift
 settings-shortcut-device = Comută între cele două dispozitive de ieșire fixate
+settings-shortcut-jump = Salt la 0%, 10% … 90% din durata piesei
 settings-lyrics-and-now-playing = Versuri și ecranul de redare
 
 ## Updates
