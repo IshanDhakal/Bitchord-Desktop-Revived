@@ -1926,7 +1926,7 @@ mod tests {
     fn skipping_translation_only_requests_missing_romanization() {
         use crate::lyrics::{Line, Lyrics, Provider, Sync};
         let mut lyrics = Lyrics {
-            lines: vec![Line { text: "Bun\u{1033} diminea\u{21b}a".into(), ..Default::default() }],
+            lines: vec![Line { text: "Bun\u{0103} diminea\u{21b}a".into(), ..Default::default() }],
             sync: Sync::Line, provider: Provider::BLyricsSynced, language: Some("ro".into()), songwriters: vec![], unison: None,
         };
         assert!(needs_extras(&lyrics, "en", true, true));
