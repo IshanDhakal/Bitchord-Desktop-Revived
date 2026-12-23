@@ -2289,6 +2289,9 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut h);
         lyrics.provider.key().hash(&mut h);
+        // A replacement saved over lyrics that look the same (same song, provider, line
+        // count) is still new text: the edit's revision tells the two apart.
+        app.lyric_edits.of(id).hash(&mut h);
         "lucid".hash(&mut h);
         13.0_f32.to_bits().hash(&mut h);
         super::nowplaying::hash_roman(&roman, &mut h);
@@ -2380,6 +2383,9 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         lyrics.provider.key().hash(&mut h);
         // A download's submitter arrives after its lyrics.
         lyrics.unison.hash(&mut h);
+        // A replacement saved over lyrics that look the same is still new text and
+        // timing: the edit's revision tells the two apart.
+        app.lyric_edits.of(id).hash(&mut h);
         crate::preset::lyric_look(&app.lyric_look).0.hash(&mut h);
         h.finish()
     };
@@ -2965,7 +2971,10 @@ fn pick_playlist(app: &mut App, ui: &mut Ui, t: &crate::model::Track, mut picker
         return Some(picker);
     }
     // Down to the card's foot, less the menu's margin and the card's rounded corners.
-    let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - 22.0;
+    // The card's own foot, not the window's bottom: opened upward, the window is clipped
+    // to the card, so rows below its foot could never be seen or clicked.
+    let limit = card_rect(ui.ctx().content_rect(), app.mini.up).bottom();
+    let room = limit - ui.cursor().top() - 22.0;
     let mut list = egui::ScrollArea::vertical().max_height(room.max(64.0)).auto_shrink([false, true]);
     if changed {
         list = list.vertical_scroll_offset(0.0);
