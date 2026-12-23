@@ -1684,7 +1684,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
             // The sleeve keeps its click through the flight (the sheet lands over it);
             // only its painting stands down for the flying sleeve.
             if !in_flight(&ctx) {
-                widgets::paint_cover_xfade(ui, egui::Id::unique("player-bar-art"), cover, &t.thumbs, 6.0, 1.0);
+                widgets::paint_song_cover_xfade(ui, egui::Id::unique("player-bar-art"), cover, t, 6.0, 1.0);
             }
             let ar = ui.interact(cover, ui.scope_id().with("bar-art"), Sense::click());
             let ar = named(ar, tr!("ui-open-now-playing")).on_hover_cursor(egui::CursorIcon::PointingHand);
