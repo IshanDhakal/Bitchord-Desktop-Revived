@@ -801,8 +801,12 @@ impl App {
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades, and so does a skip when blend skips is
-        // on (the Transition section); going back or picking a song cuts over.
-        let blend = !self.bit_perfect_active() && (self.handoff.is_some() || self.transition.blend_skips) && from.is_zero();
+        // on (the Transition section); going back or picking a song cuts over. A jam's
+        // guest starts the next song where the host is in it, a little past its start,
+        // and crossfades out of the old one when the room's fade asked for one (the
+        // handoff flag `reconcile` sets for the play).
+        let mid_song = self.jam.follows() && self.handoff.is_some();
+        let blend = !self.bit_perfect_active() && ((self.handoff.is_some() || self.transition.blend_skips) && from.is_zero() || mid_song);
         self.audio.send(if blend { AudioCmd::Handoff { natural: self.handoff } } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
