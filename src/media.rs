@@ -143,8 +143,10 @@ impl Media {
             return;
         }
         self.controls = self.attach();
-        // Everything goes out again on the next sync.
-        self.sent = None;
+        // Everything but the position goes out again on the next sync: `sent` keeps it,
+        // so a resumed track still loading publishes the place it was started at, not
+        // the player's still-zero one (show's resend flag is what refreshes the new
+        // attachment with it).
         self.seek_anchor = None;
         self.reported = None;
         self.shuffle = None;
