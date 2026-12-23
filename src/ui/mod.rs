@@ -218,6 +218,8 @@ pub enum Action {
     Like(Track, bool),
     /// Like (or unlike) a selection of songs.
     LikeMany(Vec<Track>, bool),
+    /// A song's Hide song (true) or Unhide song (false), by its id.
+    Hide(String, bool),
     Share(Target),
     /// Keep a playlist at the top of the sidebar and Library › Playlists (true), or not.
     Pin(String, bool),
@@ -1322,6 +1324,9 @@ pub struct App {
     done_adds: dialogs::DoneAdds,
     /// Home sections hidden from their ⋮ menu, by their title as shown.
     hidden_home: Vec<String>,
+    /// Songs hidden from their menu, by id: the queue skips them. Shared with the menus
+    /// (`widgets::song_hidden`).
+    pub hidden_tracks: Arc<HashSet<String>>,
     share_pending: Option<String>,
     smoke: Option<String>,
     /// The one part of egui's memory that's saved (see `save`).
@@ -1877,6 +1882,7 @@ impl App {
             dialog: None,
             done_adds: Default::default(),
             hidden_home: get("hidden_home_sections").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+            hidden_tracks: Arc::new(get("hidden_tracks").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()),
             share_pending: None,
             smoke: None,
         };
@@ -3344,6 +3350,8 @@ impl eframe::App for App {
             return;
         }
         shell::background(self, ui, screen, now, covered.then_some(bar_strip));
+        // Song menus everywhere (now playing's too) offer Hide or Unhide by it.
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("hidden-tracks"), Arc::clone(&self.hidden_tracks)));
         // The veil's fractions are consumed by page widgets. The snapshot is rebuilt only
         // when a run moved, and published only while the pages under the sheet are drawn,
         // so a covered page neither rebuilds the list nor refreshes the temp it can't show.
@@ -3607,6 +3615,7 @@ impl eframe::App for App {
         self.rating_settings.save(storage);
         storage.set_string("list_sorts", serde_json::to_string(&self.sorts.sorts).unwrap_or_default());
         storage.set_string("hidden_home_sections", serde_json::to_string(&self.hidden_home).unwrap_or_default());
+        storage.set_string("hidden_tracks", serde_json::to_string(&self.hidden_tracks).unwrap_or_default());
         storage.set_string("podcasts", b(self.show_podcasts));
         storage.set_string("comments", b(self.show_comments));
         storage.set_string("restricted_mode", b(self.restricted_mode));

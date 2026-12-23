@@ -392,6 +392,15 @@ impl App {
                 }
                 self.send_rating_edit(Req::LikeMany { video_ids: tracks.into_iter().map(|t| t.id).collect(), like });
             }
+            Action::Hide(id, hide) => {
+                // A hidden song staged to follow gapless is dropped (`sync_staged`).
+                let hidden = std::sync::Arc::make_mut(&mut self.hidden_tracks);
+                if hide {
+                    hidden.insert(id);
+                } else {
+                    hidden.remove(&id);
+                }
+            }
             Action::Share(target) => {
                 self.share_pending = Some(share_url(&target));
                 self.toast(tr!("status-link-copied"));

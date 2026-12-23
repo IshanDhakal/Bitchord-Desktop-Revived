@@ -600,7 +600,10 @@ impl App {
         self.set_sleep(None);
         // At the end of what has come of a playlist still loading, `advance` marks the queue
         // to play on when the rest arrives: not while asleep, so this song waits instead.
-        self.queue.hold_at_end(self.repeats_one());
+        // A hidden song is stepped over on the way.
+        if !self.repeats_one() && !self.advance_skipping_hidden() {
+            self.queue.started();
+        }
         self.playing_as = None;
         let Some(track) = self.current().cloned() else { return };
         self.hold_at_start(&track);
@@ -1083,18 +1086,9 @@ impl App {
         }
     }
 
-    /// What track gapless handoff should stage after the current song. Returns `None` at
-    /// the end of a playlist still loading (`queue.fill.is_some()`), where `Queue::advance`
-    /// waits for more tracks instead of wrapping on Repeat All.
+    /// What track gapless handoff should stage after the current song (`Queue::gapless_next`).
     fn gapless_next(&self, repeat_one: bool) -> Option<&Track> {
-        let track = if repeat_one {
-            self.current()
-        } else if self.queue.fill.is_some() && self.queue.at_end() {
-            None
-        } else {
-            self.queue.upcoming()
-        }?;
-        (!self.current().is_some_and(|t| t.episode) && !track.episode && !(self.hide_explicit && track.explicit)).then_some(track)
+        self.queue.gapless_next(repeat_one, &self.hidden_tracks)
     }
 
     /// Stage the next track's decoder ahead of the current song's end for gapless handoff.
@@ -1172,6 +1166,8 @@ impl App {
             }
             return;
         };
+        // The staged song is never a hidden one (`gapless_next`, `sync_staged`): the queue
+        // steps onto what the audio now plays.
         if !staged.repeat_one && !self.queue.advance() {
             self.note_where_left();
             self.left_from = None;
@@ -1262,10 +1258,10 @@ impl App {
         hidden
     }
 
-    /// Repeat One replays the song, unless it's an explicit one left to finish when those
-    /// were hidden.
+    /// Repeat One replays the song, unless it's hidden, or an explicit one left to finish
+    /// when those were hidden (`Queue::repeats_one`).
     pub(super) fn repeats_one(&self) -> bool {
-        self.queue.repeat == Repeat::One && !self.current().is_some_and(|t| self.hide_explicit && t.explicit)
+        self.queue.repeats_one(&self.hidden_tracks)
     }
 
     /// Applies Settings › Playback › Find speakers on your network: on, speakers are looked
@@ -1385,6 +1381,11 @@ impl App {
         }
     }
 
+    /// Advance the queue past hidden songs (`Queue::advance_past`).
+    fn advance_skipping_hidden(&mut self) -> bool {
+        self.queue.advance_past(&self.hidden_tracks)
+    }
+
     pub(super) fn next(&mut self) {
         // A phone is steered: the skip goes there, this computer's queue waits aside.
         if self.steered().is_some() {
@@ -1404,7 +1405,7 @@ impl App {
         if self.jam.locked() {
             return self.toast("Only the host can change the party");
         }
-        if !self.queue.advance() {
+        if !self.advance_skipping_hidden() {
             return;
         }
         self.play_current();
@@ -1432,7 +1433,7 @@ impl App {
             self.seek_to(Duration::ZERO);
             return;
         }
-        if self.queue.back() {
+        if self.queue.back_past(&self.hidden_tracks) {
             self.play_current();
         }
     }

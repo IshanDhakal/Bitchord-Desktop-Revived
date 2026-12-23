@@ -2285,7 +2285,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                 }
                 let remove = own(i).map(widgets::PlaylistRemove::Queued);
                 let queue_remove = (!current && drag.is_none() && !picking).then_some(i);
-                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, queue_remove, selected: picking.then(|| picks.contains(&i)), ..rows.opts(liked, t, None, false) };
+                let o = widgets::RowOpts { current, hide_duration_hover: !current, remove, queue_remove, selected: picking.then(|| picks.contains(&i)), hidden: app.hidden_tracks.contains(&t.id), ..rows.opts(liked, t, None, false) };
                 let resp = widgets::track_row(ui, t, &o, acts);
                 if resp.clicked() {
                     if picking || mods.command || mods.shift {

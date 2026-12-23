@@ -27,7 +27,7 @@ pub const KEYS: &[&str] = &[
     "jiosaavn", "jiosaavn_quality", "addons_on", "youtube_on", "source_priority", "prefer_atmos",
     "hires_source", "hires_disabled", "signature_api",
     // Content
-    "hide_search_videos", "hide_explicit", "podcasts", "comments", "restricted_mode", "hidden_home_sections",
+    "hide_search_videos", "hide_explicit", "podcasts", "comments", "restricted_mode", "hidden_home_sections", "hidden_tracks",
     "language",
     // Likes and dislikes
     "ratings_player_button", "ratings_list_icons", "ratings_confirm_unlike", "ratings_unlike_notices",
@@ -68,7 +68,7 @@ fn fits(k: &str, v: &str) -> bool {
     let number = |v: &str| v.parse::<f64>().is_ok_and(f64::is_finite);
     match k {
         "eq_gains" => v.split(',').all(number),
-        "hidden_home_sections" | "discord" => serde_json::from_str::<serde_json::Value>(v).is_ok(),
+        "hidden_home_sections" | "hidden_tracks" | "discord" => serde_json::from_str::<serde_json::Value>(v).is_ok(),
         // Lists the fork writes one a line: the sources' order, the hi-res addons.
         "source_priority" | "hires_source" | "hires_disabled" => v.split('\n').all(|l| l.len() <= MAX_TEXT && !l.chars().any(char::is_control)),
         _ if NUMBERS.contains(&k) => number(v),
@@ -320,7 +320,7 @@ mod tests {
         for k in NUMBERS.iter().chain(TEXT) {
             assert!(KEYS.contains(k), "{k}");
         }
-        let special = ["eq_gains", "hidden_home_sections", "discord", "source_priority", "hires_source", "hires_disabled"];
+        let special = ["eq_gains", "hidden_home_sections", "hidden_tracks", "discord", "source_priority", "hires_source", "hires_disabled"];
         for k in KEYS.iter().filter(|k| !NUMBERS.contains(k) && !TEXT.contains(k) && !special.contains(k)) {
             let flag = [format!("\"{k}\", b("), format!("\"{k}\", if self."), format!("(\"{k}\", self.")];
             assert!(flag.iter().any(|f| sources.contains(f.as_str())), "{k} isn't saved as 1 or 0");

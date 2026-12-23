@@ -1378,6 +1378,11 @@ pub enum PlaylistRemove {
     Queued(std::sync::Arc<super::queue::Row>),
 }
 
+/// Whether the song `id` is hidden from its menu (Hide song): the queue skips it.
+pub fn song_hidden(ctx: &egui::Context, id: &str) -> bool {
+    ctx.data(|d| d.get_temp::<std::sync::Arc<std::collections::HashSet<String>>>(egui::Id::unique("hidden-tracks"))).is_some_and(|h| h.contains(id))
+}
+
 /// `remove`: the song's row in your own playlist, when it's yours and the song can come out.
 /// `album`: a song card's album, from its menu, where the card's own text doesn't name it.
 /// `queued`: where the song is in the queue, for a row of the queue's own.
@@ -1460,6 +1465,10 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<&Playlis
             acts.push(Action::Like(t.clone(), !liked));
         }
         ui.separator();
+    }
+    let hidden = song_hidden(ui.ctx(), &t.id);
+    if menu_action(ui, Some(if hidden { icon::LIST_PLUS } else { icon::LIST_MINUS }), if hidden { tr!("ui-unhide-song") } else { tr!("ui-hide-song") }) {
+        acts.push(Action::Hide(t.id.clone(), !hidden));
     }
     if menu_action(ui, Some(icon::LIST_PLUS), tr!("ui-add-playlist")) {
         acts.push(Action::AddToPlaylist(vec![t.clone()]));
@@ -1725,6 +1734,8 @@ pub struct RowOpts {
     pub hide_duration_hover: bool,
     /// The song playing, in another list than the queue's: a click plays it again from this one, so on hover it shows play, not the bars.
     pub replays: bool,
+    /// A hidden song (its menu's Hide song): the queue skips it, and its row reads faded.
+    pub hidden: bool,
 }
 
 /// A song row's height (the queue's drag maths borrows it too).
@@ -1798,6 +1809,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         let img = Rect::from_min_size(pos2(x, cy - 20.0), Vec2::splat(40.0));
         let tr = theme::thumb_radius();
         paint_cover(ui, img, &t.thumbs, tr, 1.0);
+        if o.hidden {
+            ui.painter().rect_filled(img, tr, theme::panel(1.0 - opacity));
+        }
         if o.pick {
             let play = named(ui.interact(img, base.id.with("cover"), Sense::click()), "Play").on_hover_text("Play").on_hover_cursor(egui::CursorIcon::PointingHand);
             if play.clicked() {
@@ -1827,7 +1841,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         _ => (avail, None, None),
     };
     let plays = t.plays.map(|n| tr!("status-plays", count = n, shown = crate::i18n::count(n)));
-    let title_col = if o.current { o.accent } else { theme::text() };
+    // A hidden song reads faded: its cover under a scrim, its texts dimmed to 45%.
+    let opacity = if o.hidden { 0.45 } else { 1.0 };
+    let title_col = if o.current { o.accent } else if o.hidden { theme::with_alpha(theme::text_dim(), opacity) } else { theme::text() };
     // The fork's rank rows (Mochy's Most played) keep the numbered-rows look: name only.
     let artists = if o.album_artists || o.rank { String::new() } else { t.artist_line() };
     let sub = match (&plays, plays_x) {
@@ -1846,22 +1862,22 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let mark_w = if marked { DOWNLOAD_MARK_W } else { 0.0 };
     let (title_x, title_room) = if sub.is_none() { (x + mark_w, title_w - mark_w) } else { (x, title_w) };
     if marked {
-        download_mark(ui, x, if sub.is_some() { cy + 10.0 } else { cy }, 1.0);
+        download_mark(ui, x, if sub.is_some() { cy + 10.0 } else { cy }, opacity);
     }
     title_at(ui, pos2(title_x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_room);
     if let Some(sub) = &sub {
         // Left out, the artists aren't linked either: "M" would find the M of "1M plays".
         let links = if o.album_artists { &[][..] } else { &t.artists[..] };
-        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, links, theme::regular(13.0), theme::text_dim(), title_w - mark_w, acts);
+        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, links, theme::regular(13.0), theme::with_alpha(theme::text_dim(), opacity), title_w - mark_w, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
-        ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), theme::text_dim());
+        ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), theme::with_alpha(theme::text_dim(), opacity));
     }
     if let (Some(ax), Some(album)) = (album_x, &t.album) {
         let w = plays_x.unwrap_or(right - dur_w - rating_w) - ax - 10.0;
-        let g = galley(ui, &album.name, theme::regular(13.5), theme::text_dim(), w);
+        let g = galley(ui, &album.name, theme::regular(13.5), theme::with_alpha(theme::text_dim(), opacity), w);
         let ar = Rect::from_min_size(pos2(ax, cy - 9.0), g.size());
-        ui.painter().galley(ar.min, g.clone(), theme::text_dim());
+        ui.painter().galley(ar.min, g.clone(), theme::with_alpha(theme::text_dim(), opacity));
         // Album name opens the album, like the artist names.
         if let Some(id) = &album.id {
             let r = named(ui.interact(ar, resp.id.with("album"), Sense::click()), &album.name);
@@ -3027,5 +3043,24 @@ mod wiki_credit_tests {
         // Nor is a line cut off before its address closed.
         let cut = "Bio\nFrom Wikipedia (https://en.wikipedia.org/wiki/Sh";
         assert_eq!(split_credit(cut), (cut, Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod hidden_song_tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use super::song_hidden;
+
+    /// Every song menu (cards, lists, now playing) reads the same hidden songs: a hidden song's
+    /// menu offers Unhide, not Hide again (which would have unhidden it).
+    #[test]
+    fn song_menus_know_which_songs_are_hidden() {
+        let ctx = egui::Context::default();
+        assert!(!song_hidden(&ctx, "a"));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("hidden-tracks"), Arc::new(HashSet::from(["a".to_owned()]))));
+        assert!(song_hidden(&ctx, "a"));
+        assert!(!song_hidden(&ctx, "b"));
     }
 }

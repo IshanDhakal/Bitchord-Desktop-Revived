@@ -173,6 +173,7 @@ impl Rows {
             queue_remove: None,
             hide_duration_hover: false,
             album_artists: false,
+            hidden: false,
             replays: self.replays && self.current.is(&t.id),
         }
     }
