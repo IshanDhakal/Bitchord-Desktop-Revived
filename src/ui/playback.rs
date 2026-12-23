@@ -1381,7 +1381,10 @@ impl App {
     /// Settings › Music videos › Show music videos on Home: re-fetch Home with or without
     /// music videos, and strip any already shown when turned off.
     pub(super) fn set_home_videos(&mut self) {
-        // Its next page would be the old feed's: the new Home brings its own.
+        // Its next page would be the old feed's: the new Home brings its own, and a next
+        // page already asked of the old one is retired with the generation, so it can't
+        // land on the new feed once the switch is back where it was.
+        self.home_gen = self.home_gen.wrapping_add(1);
         if let Some(h) = &mut self.home {
             h.continuation = None;
         }

@@ -339,13 +339,15 @@ impl App {
             // Parsed before Show music videos on Home changed: it would bring back what the
             // switch took away (or the other way round), and be cached under the new setting.
             Resp::Home(page) if home_is_stale(&page, self.home_videos) => {}
-            Resp::HomeMore(page) if home_is_stale(&page, self.home_videos) => {
+            // Asked of an older feed (the switch flipped or a fresh Home arrived since):
+            // its shelves and continuation belong to one no longer shown.
+            Resp::HomeMore { page, generation } if generation != self.home_gen || home_is_stale(&page, self.home_videos) => {
                 if let Some(h) = &mut self.home {
                     h.loading_more = None;
                 }
             }
             Resp::Home(page) => self.on_home(page),
-            Resp::HomeMore(page) => {
+            Resp::HomeMore { page, .. } => {
                 if let Some(h) = &mut self.home {
                     h.shelves.extend(drop_banned_shelves(page.shelves, &self.listening.banned));
                     h.continuation = page.continuation;
@@ -1272,6 +1274,8 @@ impl App {
         // The listener's bans reach the feed's own shelves (Mochy filters its home
         // feed the same way); what lands here is what shows and what the cache keeps.
         let page = HomePage { shelves: drop_banned_shelves(page.shelves, &self.listening.banned), ..page };
+        // A new feed: next pages asked of the old one no longer belong here.
+        self.home_gen = self.home_gen.wrapping_add(1);
         // Until the account menu answers (Req::Account).
         if self.account_avatar.is_none() {
             self.account_avatar = page.shelves.iter().find(|s| s.title == "Listen again").and_then(|s| s.strap_thumb.clone());

@@ -122,7 +122,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
                 && let Some(token) = h.continuation.clone()
             {
                 h.loading_more = Some(now);
-                app.backend.request(crate::backend::Req::HomeMore(token, app.home_videos));
+                app.backend.request(crate::backend::Req::HomeMore(token, app.home_videos, app.home_gen));
             }
         }
     }

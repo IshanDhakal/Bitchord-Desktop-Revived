@@ -28,8 +28,10 @@ pub enum Req {
     /// Home feed, optionally filtered by a mood chip's params, and whether music videos are
     /// kept in (Show music videos on Home, as it is when asked).
     Home(Option<String>, bool),
-    /// Home's next page, with the same switch.
-    HomeMore(String, bool),
+    /// Home's next page, with the same switch. `generation` is the feed the token belongs to
+    /// (advanced whenever Home is re-fetched or the switch flips), so an answer from an
+    /// older feed is told from the current one's.
+    HomeMore(String, bool, u64),
     MoreQuickPicks(String),
     /// The account's history and its fifty newest likes, to start the local taste
     /// from on a first run (see `crate::listening`).
@@ -547,7 +549,8 @@ pub struct Discovery {
 pub enum Resp {
     ForListening(Option<String>, Box<Resp>),
     Home(ytm::HomePage),
-    HomeMore(ytm::HomePage),
+    /// `generation` echoes the request's feed, an older one's answer than the Home shown now.
+    HomeMore { generation: u64, page: ytm::HomePage },
     QuickPicksMore { seed: String, tracks: Vec<Track> },
     Explore(Explore),
     Mood(ytm::MoodPage),
@@ -711,7 +714,7 @@ impl Resp {
         matches!(
             self,
             Resp::Home(_)
-                | Resp::HomeMore(_)
+                | Resp::HomeMore { .. }
                 | Resp::QuickPicksMore { .. }
                 | Resp::Suggest { .. }
                 | Resp::Library(_)
@@ -1761,7 +1764,7 @@ impl Backend {
         let res: anyhow::Result<Option<Resp>> = async {
             Ok(Some(match req {
                 Req::Home(params, videos) => Resp::Home(ytm::home(api, params.as_deref(), me, videos).await?),
-                Req::HomeMore(token, videos) => Resp::HomeMore(ytm::home_more(api, &token, me, videos).await?),
+                Req::HomeMore(token, videos, generation) => Resp::HomeMore { generation, page: ytm::home_more(api, &token, me, videos).await? },
                 Req::MoreQuickPicks(seed) => {
                     let tracks = ytm::radio(api, &seed, me, 0).await?;
                     Resp::QuickPicksMore { seed, tracks }

@@ -698,6 +698,9 @@ pub struct App {
     // page data
     home: Option<HomeState>,
     home_loading: bool,
+    /// The Home feed's generation, advanced whenever a fresh Home arrives or the music
+    /// videos switch flips: a next page asked of an older feed is answered past its time.
+    home_gen: u64,
     /// The Home last asked for is a mood's, not the plain feed (kept for the next launch).
     home_mood: bool,
     /// Home's recommendation rows, grown from the listening history.
@@ -1620,6 +1623,7 @@ impl App {
             suggest_due: None,
             home: None,
             home_loading: true,
+            home_gen: 0,
             home_mood: false,
             reco: Default::default(),
             reco_asked: None,
