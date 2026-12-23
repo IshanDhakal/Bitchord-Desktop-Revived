@@ -2974,6 +2974,8 @@ impl eframe::App for App {
         }
         self.mini.tick(ctx, now, self.fullscreen);
         self.mini.snap_after_swipe(ctx, frame, now);
+        #[cfg(target_os = "macos")]
+        self.mini.sync_spaces(frame);
         recognize::tick(self, ctx);
         self.tray_window(ctx, frame);
         crate::tray::finish_interaction();
