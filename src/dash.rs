@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::video::{be32, be64};
 use filmcraft_ac3::{Decoder, parse_header};
 use futures_util::StreamExt;
 use symphonia::core::audio::SampleBuffer;
@@ -20,8 +21,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rendition bigger than this isn't a song; don't hold it in memory.
 const MAX_BYTES: usize = 96 * 1024 * 1024;
 /// Encoded bytes demuxed into memory for one Dolby track. Streaming direct
-/// renditions are already capped at MAX_BYTES; a larger local file uses the
-/// no-copy mdat scan instead, which stays under the PCM budget.
+/// renditions are already capped at MAX_BYTES; a larger local file extracts
+/// only its table-referenced sample bytes within this bound, or keeps the
+/// no-copy mdat scan when its tables are unsupported.
 const MAX_DEMUX_BYTES: usize = MAX_BYTES;
 /// Segments fetched at once from a CDN: the file is spread wide and six lanes
 /// fill it fast.
@@ -599,10 +601,19 @@ pub(crate) fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Res
 }
 
 /// The same decode for a local file: every PCM append is checked against
-/// `pcm_limit` before growth, and the demux copy shares the bound. Streaming
-/// callers keep the old `decode_dolby_track` entry point and its limits.
+/// `pcm_limit` before growth, and the demux copy or bounded sample-table
+/// extraction shares the bound. Streaming callers keep the old
+/// `decode_dolby_track` entry point and its limits.
 pub(crate) fn decode_dolby_track_with_limit(bytes: &[u8], bitrate_kbps: u32, pcm_limit: usize) -> anyhow::Result<Audio> {
-    let Some((tracks, payloads)) = demux_track_payloads(bytes, pcm_limit.min(MAX_DEMUX_BYTES)) else {
+    let limit = pcm_limit.min(MAX_DEMUX_BYTES);
+    let staged = match demux_track_payloads(bytes, limit) {
+        Some(staged) => Some(staged),
+        // Past the staging bound, follow the sample tables directly instead of
+        // losing track boundaries to the whole-mdat scan.
+        None if bytes.len() > limit => sample_table_track_payloads(bytes, limit),
+        None => None,
+    };
+    let Some((tracks, payloads)) = staged else {
         log::debug!("Dolby MP4: not demuxable, scanning every mdat");
         return decode_dolby_with_limit(bytes, bitrate_kbps, pcm_limit);
     };
@@ -628,8 +639,8 @@ type TrackPayloads = HashMap<u32, (Vec<u8>, Vec<usize>)>;
 /// Every track's packet payloads out of an MP4, read through the same demuxer the
 /// FLAC path uses. `None` when the file doesn't demux.
 fn demux_track_payloads(bytes: &[u8], limit: usize) -> Option<(Vec<u32>, TrackPayloads)> {
-    // Staging copies the whole file, so a file past the bound falls back to the
-    // zero-copy mdat scan before paying for that copy.
+    // Staging copies the whole file, so a file past the bound returns before
+    // paying for that copy; the caller follows its sample table or mdat scan.
     if bytes.len() > limit { return None; }
     // A trait-object source must own its bytes, so the file is staged once for
     // the demuxer; the packets it hands out are that copy's only product.
@@ -662,17 +673,165 @@ fn demux_track_payloads(bytes: &[u8], limit: usize) -> Option<(Vec<u32>, TrackPa
 /// parameters empty, so there is no track type to ask — the frames themselves are
 /// the track's credentials.
 fn select_dolby_track(tracks: &[u32], payloads: &TrackPayloads) -> Option<u32> {
-    tracks.iter().copied().find(|&track| {
-        payloads.get(&track).is_some_and(|(buf, lens)| {
-            let mut start = 0usize;
-            lens.iter().any(|&len| {
-                let Some(payload) = start.checked_add(len).and_then(|end| buf.get(start..end)) else { return false };
-                let found = has_primary_syncframe(payload);
-                start += len;
-                found
-            })
-        })
+    tracks.iter().copied().find(|&track| payloads.get(&track).is_some_and(has_primary_payloads))
+}
+
+fn has_primary_payloads((buf, lens): &(Vec<u8>, Vec<usize>)) -> bool {
+    let mut start = 0usize;
+    lens.iter().any(|&len| {
+        let Some(payload) = start.checked_add(len).and_then(|end| buf.get(start..end)) else { return false };
+        let found = has_primary_syncframe(payload);
+        start += len;
+        found
     })
+}
+
+/// One box starting at `at`: kind, body and the offset just past it.
+fn box_at(bytes: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
+    let size = u64::from(be32(bytes, at)?);
+    let left = (bytes.len() - at) as u64;
+    let (header, end) = match size {
+        0 => (8u64, left),
+        1 => (16, be64(bytes, at + 8)?),
+        n => (8, n),
+    };
+    if header > end || end > left { return None; }
+    let kind = bytes.get(at + 4..at + 8)?;
+    let body_start = at + header as usize;
+    let end = at + end as usize;
+    Some((kind, &bytes[body_start..end], end))
+}
+
+/// The unique box of `kind` in `boxes`, matching the complete-box walk the
+/// local-file validation uses.
+fn unique_box<'a>(mut boxes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut found = None;
+    while !boxes.is_empty() {
+        let (found_kind, body, end) = box_at(boxes, 0)?;
+        if found_kind == kind && found.replace(body).is_some() { return None; }
+        boxes = &boxes[end..];
+    }
+    found
+}
+
+/// One audio track's referenced sample bytes copied out in sample order within
+/// `limit`. `None` for tables this minimal sample-table reader does not cover,
+/// or when the referenced bytes exceed the bound.
+fn sample_table_track(body: &[u8], bytes: &[u8], limit: usize) -> Option<(Vec<u8>, Vec<usize>)> {
+    let mdia = unique_box(body, b"mdia")?;
+    if unique_box(mdia, b"hdlr")?.get(8..12)? != b"soun" { return Some((Vec::new(), Vec::new())); }
+    let minf = unique_box(mdia, b"minf")?;
+    let stbl = unique_box(minf, b"stbl")?;
+    let stsz = unique_box(stbl, b"stsz")?;
+    let fixed_size = be32(stsz, 4)?;
+    let sample_count = be32(stsz, 8)?;
+    let sizes = if fixed_size == 0 {
+        let len = (sample_count as usize).checked_mul(4)?;
+        stsz.get(12..12usize.checked_add(len)?)?
+    } else {
+        &[][..]
+    };
+    let stsc = unique_box(stbl, b"stsc")?;
+    let stsc_count = be32(stsc, 4)?;
+    let stsc_len = (stsc_count as usize).checked_mul(12)?;
+    let stsc_entries = stsc.get(8..8usize.checked_add(stsc_len)?)?;
+    let mut previous = 0;
+    for i in 0..stsc_count as usize {
+        let first_chunk = be32(stsc_entries, i * 12)?;
+        let per_chunk = be32(stsc_entries, i * 12 + 4)?;
+        if first_chunk == 0 || per_chunk == 0 || (i > 0 && first_chunk < previous) { return None; }
+        previous = first_chunk;
+    }
+    let (offsets, stride, chunk_count) = match unique_box(stbl, b"stco") {
+        Some(stco) => {
+            let count = be32(stco, 4)?;
+            let len = (count as usize).checked_mul(4)?;
+            (stco.get(8..8usize.checked_add(len)?)?, 4usize, count)
+        }
+        None => {
+            let co64 = unique_box(stbl, b"co64")?;
+            let count = be32(co64, 4)?;
+            let len = (count as usize).checked_mul(8)?;
+            (co64.get(8..8usize.checked_add(len)?)?, 8usize, count)
+        }
+    };
+    if sample_count == 0 { return Some((Vec::new(), Vec::new())); }
+    if stsc_count == 0 { return None; }
+    let mut buf = Vec::new();
+    let mut lens = Vec::new();
+    let mut sample = 0u32;
+    let mut entry = 0usize;
+    let mut first_chunk = be32(stsc_entries, 0)?;
+    let mut per_chunk = be32(stsc_entries, 4)?;
+    for chunk in 0..chunk_count {
+        let number = chunk + 1;
+        while entry + 1 < stsc_count as usize && be32(stsc_entries, (entry + 1) * 12)? <= number {
+            entry += 1;
+            first_chunk = be32(stsc_entries, entry * 12)?;
+            per_chunk = be32(stsc_entries, entry * 12 + 4)?;
+        }
+        if number < first_chunk { continue; }
+        let chunk_offset = if stride == 4 { u64::from(be32(offsets, chunk as usize * 4)?) } else { be64(offsets, chunk as usize * 8)? };
+        let mut within = 0u64;
+        for _ in 0..per_chunk {
+            if sample >= sample_count { break; }
+            let size = if fixed_size > 0 { fixed_size } else { be32(sizes, sample as usize * 4)? };
+            if size == 0 {
+                sample += 1;
+                continue;
+            }
+            let start = usize::try_from(chunk_offset.checked_add(within)?).ok()?;
+            let end = start.checked_add(size as usize)?;
+            let data = bytes.get(start..end)?;
+            let total = buf.len().checked_add(data.len())?;
+            if total > limit { return None; }
+            buf.extend_from_slice(data);
+            lens.push(data.len());
+            within += u64::from(size);
+            sample += 1;
+        }
+        if sample >= sample_count { break; }
+    }
+    (sample == sample_count).then_some((buf, lens))
+}
+
+/// A bounded fallback for a non-fragmented MP4 past the staging bound: read
+/// each audio track's sample table in place and copy only the first track with
+/// a primary syncframe, preserving its sample boundaries without staging the
+/// whole file. Fragmented or unsupported tables keep the zero-copy mdat scan.
+fn sample_table_track_payloads(bytes: &[u8], limit: usize) -> Option<(Vec<u32>, TrackPayloads)> {
+    let mut rest = bytes;
+    let mut moov = None;
+    let mut fragmented = false;
+    while !rest.is_empty() {
+        let (kind, body, end) = box_at(rest, 0)?;
+        match kind {
+            b"moov" => if moov.replace(body).is_some() { return None; },
+            b"moof" => fragmented = true,
+            _ => {}
+        }
+        rest = &rest[end..];
+    }
+    if fragmented { return None; }
+    let moov = moov?;
+    let mut rest = moov;
+    let mut tracks = Vec::new();
+    let mut selected = None;
+    while !rest.is_empty() {
+        let (kind, body, end) = box_at(rest, 0)?;
+        if kind == b"trak" {
+            let track = tracks.len() as u32;
+            tracks.push(track);
+            if selected.is_none() {
+                let payload = sample_table_track(body, bytes, limit)?;
+                if has_primary_payloads(&payload) { selected = Some((track, payload)); }
+            }
+        }
+        rest = &rest[end..];
+    }
+    let mut payloads = HashMap::new();
+    if let Some((track, payload)) = selected { payloads.insert(track, payload); }
+    Some((tracks, payloads))
 }
 
 /// A seekable view over the init segment and media fragments. Symphonia's MP4
@@ -1227,6 +1386,29 @@ mod tests {
         assert_eq!(err.to_string(), "decoded Dolby PCM exceeds the 1024-byte budget");
         let fallback = decode_dolby_track_with_limit(&padded, 0, limit).unwrap();
         assert_eq!(fallback.pcm.len(), 2 * frame_pcm);
+    }
+
+    #[test]
+    fn an_unreferenced_mdat_frame_is_not_decoded_past_the_staging_bound() {
+        let frame = test_dolby_frame();
+        let frame_pcm = 256 * 4;
+        let mut mp4 = test_dolby_mp4(&[&frame]);
+        // Add a complete frame after the referenced sample and keep it inside mdat.
+        let mdat = mp4.len() - frame.len() - 8;
+        let size = u32::from_be_bytes(mp4[mdat..mdat + 4].try_into().unwrap());
+        mp4[mdat..mdat + 4].copy_from_slice(&(size + frame.len() as u32).to_be_bytes());
+        mp4.extend_from_slice(&frame);
+        let mut padded = mp4.clone();
+        padded.extend(test_box(b"free", &vec![0u8; 2048]));
+        assert!(padded.len() > 2 * frame_pcm);
+        assert!(demux_track_payloads(&padded, frame_pcm).is_none(), "the file must skip the whole-file staging copy");
+        assert!(demux_track_payloads(&mp4, mp4.len()).is_some(), "the sample table demuxes the referenced frame alone");
+        let audio = decode_dolby_track_with_limit(&padded, 0, frame_pcm).unwrap();
+        assert_eq!(audio.pcm.len(), frame_pcm);
+        assert_eq!(audio.duration_ms, 256 * 1000 / 48_000);
+        let roomy = decode_dolby_track_with_limit(&padded, 0, 2 * frame_pcm).unwrap();
+        assert_eq!(roomy.pcm.len(), frame_pcm);
+        assert_eq!(roomy.duration_ms, 256 * 1000 / 48_000);
     }
 
     #[test]
