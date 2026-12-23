@@ -57,7 +57,6 @@ dialog-lyrics-lines =
         [one] { $count } line
        *[other] { $count } lines
     }
-lyrics-source-local-file = Local file
 
 dialog-export-playlist = Export playlist
 dialog-export-csv = Save as CSV…

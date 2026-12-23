@@ -132,6 +132,8 @@ impl Provider {
             Provider::YoutubePlain => "youtube-music",
             Provider::LrclibPlain => "lrclib-plain",
             Provider::GeniusPlain => "genius-plain",
+            Provider::LocalSynced => "local-synced",
+            Provider::LocalPlain => "local-plain",
         }
     }
 
