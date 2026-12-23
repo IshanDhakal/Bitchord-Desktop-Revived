@@ -663,6 +663,18 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
     let mut playing = app.jam.intent.unwrap_or(head.playing);
     let target = Duration::from_millis(head.ms);
 
+    // Whether the room's move crossfades: read from the outgoing song before the song
+    // change below clears `loaded`, or the transition this should blend over reads as a
+    // start from nothing and the player is stopped outright. Joining or resuming cuts
+    // over (`resume_at`), and a song not near its end doesn't blend either.
+    let fading_out = app.jam.follows()
+        && app.transition.blend_secs() > 0
+        && app.jam.loaded.is_some()
+        && app.resume_at.is_none()
+        && !app.buffering
+        && app.playing()
+        && fades_in(app.audio.status.duration().map(|d| d.saturating_sub(app.audio.status.position())), app.transition.blend_skips);
+
     // 1. The room's song.
     if app.current_id() != Some(head.vid.as_str()) {
         if app.jam.unannounced(app.current_id()) {
@@ -739,15 +751,6 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
 
     // 2. Play it, or hold it paused at the room's position.
     let started = app.jam.loaded.as_deref() == Some(head.vid.as_str());
-    // The room moved on while our song was still playing: crossfade into the next one,
-    // as the host's app did. Joining or resuming cuts over.
-    let fade = app.jam.follows()
-        && app.transition.blend_secs() > 0
-        && app.jam.loaded.is_some()
-        && app.resume_at.is_none()
-        && !app.buffering
-        && app.playing()
-        && fades_in(app.audio.status.duration().map(|d| d.saturating_sub(app.audio.status.position())), app.transition.blend_skips);
     if playing {
         if !started || app.resume_at.is_some() {
             app.jam.fade_wait = None;
@@ -756,10 +759,10 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
             app.jam.reported = Some(head.vid.clone());
             app.jam.loaded = Some(head.vid.clone());
             app.jam.load_started = Some(Instant::now());
-            app.jam.fading = fade.then(|| Instant::now() + Duration::from_secs(app.transition.blend_secs() as u64));
+            app.jam.fading = fading_out.then(|| Instant::now() + Duration::from_secs(app.transition.blend_secs() as u64));
             // The handoff flag stands in for the natural one the host's app raises when
             // its own song ends: the play below crossfades out of ours (see `start_current`).
-            let was = std::mem::replace(&mut app.handoff, fade.then(|| crate::audio::Blend { ms: app.transition.blend_secs() * 1000, automix: false }));
+            let was = std::mem::replace(&mut app.handoff, fading_out.then(|| crate::audio::Blend { ms: app.transition.blend_secs() * 1000, automix: false }));
             app.play_current_at(target + Duration::from_millis(app.jam.load_ms), report);
             app.handoff = was;
             return;
@@ -782,9 +785,11 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
             log::debug!("jam: the room plays (seq {}), so do we", party.seq);
             app.audio.send(AudioCmd::Resume);
         }
-    } else if fade && app.jam.fade_wait.get_or_insert_with(Instant::now).elapsed() < FADE_WAIT {
+    } else if fading_out && !started && app.jam.fade_wait.get_or_insert_with(Instant::now).elapsed() < FADE_WAIT {
         // The room's next song is still loading: ours plays on until it starts, as the
-        // host's does, to be faded out of then. Not ours to line up with meanwhile: the
+        // host's does, to be faded out of then. Only a room that moved on — a pause of the
+        // song already playing here is the pause handler's, not this wait's, or the guest
+        // keeps playing through it. Not ours to line up with meanwhile: the
         // drift below would jump us onto the new song ahead of its time.
         return;
     } else if !started {
