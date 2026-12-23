@@ -190,9 +190,15 @@ pub fn sync_shortcuts(id: &'static str, data_dir: &Path) {
         .ok();
 }
 
-/// Where the shortcuts' icon file lives: next to the settings, so updates keep it.
+/// The shortcuts' icon file. The installer puts the icons in `icons` beside the exe, where
+/// every user can read them, and gives the shortcuts it makes the chosen one, so an update
+/// keeps it: that one when it's there. Else (a portable copy) one next to the settings.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn icon_file(v: &Variant, data_dir: &Path) -> anyhow::Result<PathBuf> {
+fn icon_file(v: &Variant, exe: &Path, data_dir: &Path) -> anyhow::Result<PathBuf> {
+    let installed = exe.with_file_name("icons").join(format!("{}.ico", v.id));
+    if std::fs::read(&installed).ok().as_deref() == Some(v.ico) {
+        return Ok(installed);
+    }
     let dir = data_dir.join("icons");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.ico", v.id));
@@ -218,7 +224,7 @@ mod shortcuts {
     /// How many shortcuts were changed or created.
     pub fn sync(v: &Variant, data_dir: &Path) -> anyhow::Result<usize> {
         let exe = std::env::current_exe()?;
-        let icon = if v.id == super::CLASSIC { exe.clone() } else { super::icon_file(v, data_dir)? };
+        let icon = if v.id == super::CLASSIC { exe.clone() } else { super::icon_file(v, &exe, data_dir)? };
         // SAFETY: COM on this thread only, for the shell link objects below.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_err() {
@@ -659,6 +665,32 @@ mod tests {
         assert_eq!(w(50), 64);
         assert_eq!(w(300), 256);
         assert_eq!(get("nonsense").id, CLASSIC);
+    }
+
+    #[test]
+    fn the_installer_knows_every_icon() {
+        let ids: Vec<_> = ALL.iter().filter(|v| v.id != CLASSIC).map(|v| v.id).collect();
+        let list = format!("IconVariants = ',{},';", ids.join(","));
+        assert!(include_str!("../installer/bitchord.iss").contains(&list), "installer/bitchord.iss should have {list}");
+    }
+
+    #[test]
+    fn shortcuts_use_the_installers_icon_when_it_is_the_same() {
+        let dir = std::env::temp_dir().join(format!("bitchord-appicon-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (app, data) = (dir.join("app"), dir.join("data"));
+        let (exe, v) = (app.join("bitchord.exe"), get("wave"));
+        // A portable copy: one in the data folder.
+        assert_eq!(icon_file(v, &exe, &data).unwrap(), data.join("icons").join("wave.ico"));
+        // The installer's, once it's there.
+        let installed = app.join("icons").join("wave.ico");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, v.ico).unwrap();
+        assert_eq!(icon_file(v, &exe, &data).unwrap(), installed);
+        // Not one from another version of the icon.
+        std::fs::write(&installed, b"older").unwrap();
+        assert_eq!(icon_file(v, &exe, &data).unwrap(), data.join("icons").join("wave.ico"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

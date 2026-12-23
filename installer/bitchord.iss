@@ -76,15 +76,18 @@ Name: "cleandata"; Description: "Remove the existing BitChord data before instal
 Source: "{#BinDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+; Settings › App icon's icons, where every user can read them, for the shortcuts below.
+Source: "..\assets\icon\variants\*.ico"; DestDir: "{app}\icons"; Flags: ignoreversion
 
 [Dirs]
 ; Inno processes [Dirs] after closing applications and before replacing files.
 Name: "{app}"; BeforeInstall: WipePreviousInstall
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
+; With the app icon picked in Settings, so an update doesn't put the classic one back.
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{code:ShortcutIcon}"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{code:ShortcutIcon}"; Tasks: desktopicon
 
 [Registry]
 ; bitchord:// links (jam and party invites). HKA is HKCU for per-user installs, HKLM
@@ -114,6 +117,8 @@ const
   // treated the two apps as one program. Ours is a new one; an old install under
   // the shared ID is uninstalled here so it doesn't linger beside the new entry.
   LegacyAppId = '{6E0B7C4A-2D1F-4C8E-9B3A-7F5D1E2A9C40}';
+  // Settings › App icon's icons but Classic, as named in appicon.rs (a test checks).
+  IconVariants = ',official,smilering,gear,wave,vinyl,lyrics,duet,kawarp,fluent,';
 
 var
   // Where a previous BitChord install lives, from its uninstall key's
@@ -194,6 +199,26 @@ begin
   if RegQueryStringValue(root, path, 'InstallLocation', location) and
      NormalizeInstallDir(location) then
     Result := location;
+end;
+
+// The icon for the app's shortcuts: the one picked in Settings › App icon (the app saves its
+// name in its data folder) when it's one of IconVariants and in {app}\icons, else the exe's
+// own, the classic one. The app points its shortcuts at the same file (appicon.rs).
+function ShortcutIcon(Param: String): String;
+var
+  Saved: AnsiString;
+  Id, Ico: String;
+begin
+  Result := ExpandConstant('{app}\{#AppExe}');
+  if not LoadStringFromFile(ExpandConstant('{userappdata}\bitchord\data\app_icon'), Saved) then
+    Exit;
+  Id := Trim(String(Saved));
+  // Only a name from the list: never a path, nor an icon an older version left behind.
+  if (Id = '') or (Pos(',', Id) > 0) or (Pos(',' + Id + ',', IconVariants) = 0) then
+    Exit;
+  Ico := ExpandConstant('{app}\icons\') + Id + '.ico';
+  if FileExists(Ico) then
+    Result := Ico;
 end;
 
 // HKEY_AUTO uses the selected install mode's root and default registry view,
