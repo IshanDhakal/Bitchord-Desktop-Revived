@@ -56,7 +56,10 @@ settings-resume-on-open-desc = Continuă ultima piesă de unde ai rămas, inclus
 settings-gapless-playback = Redare fără pauze
 settings-crossfade-bass-swap = Schimb de bas
 settings-skip-silence = Omite liniștea de la final
+settings-double-click-play = Dublu clic pentru a reda o piesă
+settings-double-click-play-desc = Un singur clic selectează piesa din listă. Dă dublu clic ca să o redai.
 settings-hide-explicit-songs = Ascunde piesele cu conținut explicit
+settings-playlist-suggestions = Piese sugerate în playlisturi
 settings-show-podcasts = Arată podcasturile
 settings-show-comments = Arată comentariile
 settings-use-youtubes-restricted-mode = Folosește Modul restricționat YouTube
@@ -76,6 +79,11 @@ settings-logarithmic-volume = Volum logaritmic
 settings-volume-step = Pas de volum
 settings-volume-step-desc = Cât se modifică volumul la fiecare pas al rotiței mouse-ului sau la apăsarea comenzilor de volum.
 settings-output-device = Redă pe
+settings-pinned-devices = Dispozitive fixate
+settings-pinned-devices-desc = Fixează două plăci de sunet ca să poți comuta redarea între ele de la tastatură. Alege combinația de taste în Setări > Comenzi rapide de la tastatură.
+settings-pin-a = Dispozitivul A
+settings-pin-b = Dispozitivul B
+settings-pin-none = Niciun dispozitiv fixat
 settings-this-computer = Acest computer
 settings-on-your-network = În rețeaua ta
 settings-windows-default = Implicit în Windows
@@ -112,11 +120,14 @@ settings-hide-videos-in-search = Ascunde videoclipurile din căutări
 settings-hide-videos-in-search-desc = Arată doar piese, albume, artiști și playlisturi în rezultatele căutării.
 settings-home-music-videos = Arată videoclipuri muzicale pe pagina principală
 settings-home-music-videos-desc = Include videoclipurile și secțiunile cu videoclipuri muzicale pe pagina principală.
+settings-widescreen-home-videos = Miniaturi panoramice pe pagina principală
+settings-widescreen-home-videos-desc = Pe pagina principală, miniaturile videoclipurilor muzicale apar în format 16:9 în loc de format pătrat.
 settings-skip-non-music-parts = Omite secvențele fără muzică
 
 ## Lyrics
 
 settings-romanization = Transliterare în alfabetul latin
+settings-roman-only = Doar versuri transliterate
 settings-translation = Traducere
 settings-translate-into = Tradu în
 settings-skip-translation = Nu traduce din aceste limbi
@@ -151,6 +162,8 @@ settings-higher = Mai sus
 ## Appearance
 
 settings-mode = Mod
+settings-artist-column = Coloană pentru artiști în listele de piese
+settings-artist-column-desc = În listele de piese suficient de late, artiștii apar într-o coloană separată în loc să apară sub titlu.
 settings-animated-background = Fundal animat
 settings-rubber-band-scrolling = Derulare elastică
 settings-rubber-band-scrolling-desc = Pagina trece puțin de marginea de sus sau de jos și revine. Dacă dezactivezi opțiunea, se oprește la margine.
@@ -275,6 +288,7 @@ settings-ctrl = Ctrl
 settings-shortcut-open-settings = Deschide setările
 settings-search = Caută
 settings-shift = Shift
+settings-shortcut-device = Comută între cele două dispozitive de ieșire fixate
 settings-lyrics-and-now-playing = Versuri și ecranul de redare
 
 ## Updates
