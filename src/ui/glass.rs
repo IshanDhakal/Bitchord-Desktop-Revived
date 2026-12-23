@@ -344,7 +344,9 @@ pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> O
         s.closing = Some(now);
     }
     if let Some(t0) = state.as_ref().and_then(|s| s.closing) {
-        let acting = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
+        // A trigger the keyboard closed can keep the focus, and its Enter or Space
+        // during the collapse would queue a reopen the show below has to deliver.
+        let acting = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_click() || i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
         if !open && now - t0 < (0.31 * k) as f64 && !acting {
             // closing: the card collapses into its trigger until the window is up
             if let Some(s) = state.clone() {
