@@ -628,6 +628,9 @@ type TrackPayloads = HashMap<u32, (Vec<u8>, Vec<usize>)>;
 /// Every track's packet payloads out of an MP4, read through the same demuxer the
 /// FLAC path uses. `None` when the file doesn't demux.
 fn demux_track_payloads(bytes: &[u8], limit: usize) -> Option<(Vec<u32>, TrackPayloads)> {
+    // Staging copies the whole file, so a file past the bound falls back to the
+    // zero-copy mdat scan before paying for that copy.
+    if bytes.len() > limit { return None; }
     // A trait-object source must own its bytes, so the file is staged once for
     // the demuxer; the packets it hands out are that copy's only product.
     let whole = bytes::Bytes::copy_from_slice(bytes);
@@ -1204,6 +1207,26 @@ mod tests {
         // Streaming callers keep the existing unbounded behavior.
         let full = decode_dolby_track(&two, 0).unwrap();
         assert_eq!(full.pcm.len(), 2 * frame_pcm);
+    }
+
+    #[test]
+    fn demux_staging_stops_at_the_bound_before_copying() {
+        let frame = test_dolby_frame();
+        let frame_pcm = 256 * 4;
+        let two = test_dolby_mp4(&[&frame, &frame]);
+        let mut padded = two.clone();
+        padded.extend(test_box(b"free", &vec![0u8; 2048]));
+        let limit = 2048;
+        assert!(limit >= 2 * frame.len() && limit < padded.len());
+        assert!(demux_track_payloads(&padded, limit).is_none(), "a file larger than the bound must skip the whole-file staging copy");
+        assert!(demux_track_payloads(&padded, padded.len()).is_some(), "within the bound the demux path still runs");
+        let err = match decode_dolby_track_with_limit(&padded, 0, frame_pcm) {
+            Err(err) => err,
+            Ok(_) => panic!("two frames must exceed the one-frame budget"),
+        };
+        assert_eq!(err.to_string(), "decoded Dolby PCM exceeds the 1024-byte budget");
+        let fallback = decode_dolby_track_with_limit(&padded, 0, limit).unwrap();
+        assert_eq!(fallback.pcm.len(), 2 * frame_pcm);
     }
 
     #[test]
