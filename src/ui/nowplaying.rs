@@ -1367,9 +1367,11 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if gesture.activate {
         app.actions.push(Action::Like(heard.clone(), !liked));
     }
-    // The song's options, beside the star.
+    // The song's options, beside the star. The lyrics settings keep their place in it
+    // even when the answer came back empty — the Search lyrics row inside them is the
+    // recovery for a song nobody has lyrics for (the panel itself is closed then).
     let options = Rect::from_center_size(pos2(art.right() - 15.0, info_y + 14.0), Vec2::splat(34.0));
-    options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && !no_lyrics, false);
+    options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && (!no_lyrics || app.lyrics.is_some()), false);
 
     // Seek: a 4 px line that grows under the pointer, its times below.
     let status = app.audio.status.clone();
@@ -1735,7 +1737,9 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         lyrics.provider.key().hash(&mut h);
         look.hash(&mut h);
         app.show_roman.hash(&mut h);
-        app.show_trans.hash(&mut h);
+        // The effective flag, not the setting: a language added to (or taken out of) the
+        // skip list changes what's decorated while the setting stands still.
+        translate.hash(&mut h);
         app.roman_only.hash(&mut h);
         app.lyric_prefs.target.hash(&mut h);
         app.lyrics_extras
