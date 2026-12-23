@@ -229,7 +229,7 @@ pub use widgets::{
 
 /// Compiles the examples of the design guide.
 #[cfg(doctest)]
-#[doc = include_str!("../../../docs/DESIGN.md")]
+#[doc = include_str!("../docs/DESIGN.md")]
 struct DesignGuide;
 
 /// Ergonomic extension methods on [`egui::Context`] for managing [`PrismTheme`] and GPU blur backends.
