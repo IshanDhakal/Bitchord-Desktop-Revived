@@ -3395,6 +3395,7 @@ impl eframe::App for App {
             storage.set_string("disable_blur", b(self.disable_blur));
         }
         storage.set_string("animated_covers", b(self.animated_covers));
+        storage.set_string("spotify_canvas", b(self.spotify_canvas));
         storage.set_string("signature_api", self.signature_api.clone());
         let hires_source = dedupe_hires(self.hires_sources.iter().map(String::as_str)).join("\n");
         let hires_disabled: Vec<&str> = self.hires_sources.iter().enumerate().filter(|(i, _)| !self.hires_enabled.get(*i).copied().unwrap_or(true)).map(|(_, s)| s.trim()).filter(|s| !s.is_empty()).collect();
