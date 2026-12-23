@@ -22,9 +22,11 @@ use crate::stream::{self, Shared, UpgradeMode};
 use crate::{hires, innertube, jsc, providers, webmusic, ytdlp, ytm, ytmapi};
 
 pub enum Req {
-    /// Home feed, optionally filtered by a mood chip's params.
-    Home(Option<String>),
-    HomeMore(String),
+    /// Home feed, optionally filtered by a mood chip's params, and whether music videos are
+    /// kept in (Show music videos on Home, as it is when asked).
+    Home(Option<String>, bool),
+    /// Home's next page, with the same switch.
+    HomeMore(String, bool),
     MoreQuickPicks(String),
     /// The account's history and its fifty newest likes, to start the local taste
     /// from on a first run (see `crate::listening`).
@@ -209,7 +211,7 @@ pub enum Req {
 impl Req {
     fn name(&self) -> &'static str {
         match self {
-            Req::Home(_) | Req::HomeMore(_) => "Loading home",
+            Req::Home(..) | Req::HomeMore(..) => "Loading home",
             Req::MoreQuickPicks(_) => "Loading more picks",
             Req::SeedTaste => "Loading your taste",
             Req::BecauseYouLike { .. } => "Growing your song rows",
@@ -276,7 +278,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::SongAlbum(_) | Req::AutoRadio { .. } | Req::Lyrics { .. } | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::SongAlbum(_) | Req::AutoRadio { .. } | Req::Lyrics { .. } | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
     }
 }
 
@@ -1737,8 +1739,8 @@ impl Backend {
         let (what, quiet) = (req.name(), req.quiet());
         let res: anyhow::Result<Option<Resp>> = async {
             Ok(Some(match req {
-                Req::Home(params) => Resp::Home(ytm::home(api, params.as_deref(), me).await?),
-                Req::HomeMore(token) => Resp::HomeMore(ytm::home_more(api, &token, me).await?),
+                Req::Home(params, videos) => Resp::Home(ytm::home(api, params.as_deref(), me, videos).await?),
+                Req::HomeMore(token, videos) => Resp::HomeMore(ytm::home_more(api, &token, me, videos).await?),
                 Req::MoreQuickPicks(seed) => {
                     let tracks = ytm::radio(api, &seed, me, 0).await?;
                     Resp::QuickPicksMore { seed, tracks }

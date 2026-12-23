@@ -858,6 +858,8 @@ pub struct App {
     ambient_light: bool,
     glow: Option<nowplaying::Glow>,
     hide_search_videos: bool,
+    /// Show music videos and video shelves in the Home feed.
+    home_videos: bool,
     /// Leave explicit songs out of lists and the queue.
     hide_explicit: bool,
     /// Podcast shows and episodes on Home, in search and in the library.
@@ -1404,6 +1406,7 @@ impl App {
         backend.set_hide_explicit(hide_explicit, restricted_mode);
         let show_podcasts = get("podcasts").is_some_and(|v| v == "1");
         let show_comments = get("comments").is_some_and(|v| v == "1");
+        let home_videos = get("home_videos").is_some_and(|v| v == "1");
         crate::ytm::set_podcasts(show_podcasts);
         // Before any request: a song started at launch must see the addon sources too.
         // They live in their own atomically-written file (see `sources`), which says
@@ -1458,7 +1461,7 @@ impl App {
         backend.set_saavn_quality(jiosaavn_quality);
         backend.set_sources(&source_cfg);
         // Load 1, which Home waits for (`home_load`).
-        backend.request_load(Req::Home(None), 1);
+        backend.request_load(Req::Home(None, home_videos), 1);
         if logged_in {
             backend.request(Req::Library);
             backend.request(Req::Account);
@@ -1641,6 +1644,7 @@ impl App {
             ambient_light: get("ambient_light").is_some_and(|v| v == "1"),
             glow: None,
             hide_search_videos: get("hide_search_videos").is_some_and(|v| v == "1"),
+            home_videos,
             hide_explicit,
             show_podcasts,
             show_comments,
@@ -1987,7 +1991,7 @@ impl App {
         if let Some(c) = std::fs::read(app.backend.data_dir().join(HOME_CACHE))
             .ok()
             .and_then(|b| serde_json::from_slice::<HomeCache>(&b).ok())
-            .filter(|c| c.logged_in == app.logged_in && !c.shelves.is_empty())
+            .filter(|c| c.logged_in == app.logged_in && c.videos == app.home_videos && !c.shelves.is_empty())
         {
             let shelves = responses::drop_banned_shelves(c.shelves, &app.listening.banned);
             if !shelves.is_empty() {
@@ -2154,7 +2158,7 @@ impl App {
             Page::Home if !self.home_loading => {
                 self.home_loading = true;
                 self.home_mood = false;
-                Some(Req::Home(None))
+                Some(Req::Home(None, self.home_videos))
             }
             Page::New => Some(Req::Explore(self.preferred_artist_ids())),
             // Explore's own list: asked for only when opened without it (a restart, a link).
@@ -2225,7 +2229,7 @@ impl App {
         // playlist's says so with its own load number (`Resp::CollectionMore`).
         self.page_load = self.next_load();
         match req {
-            Some(Req::Home(params)) => self.request_home(params),
+            Some(Req::Home(params, _)) => self.request_home(params),
             Some(Req::Library) => {
                 self.library_requested = std::time::Instant::now();
                 self.backend.request_load(Req::Library, self.page_load);
@@ -2259,7 +2263,7 @@ impl App {
     /// Ask for Home (`params`: a mood's): Home waits for this one now.
     pub(super) fn request_home(&mut self, params: Option<String>) {
         self.home_load = self.next_load();
-        self.backend.request_load(Req::Home(params), self.home_load);
+        self.backend.request_load(Req::Home(params, self.home_videos), self.home_load);
     }
 
     /// The album or playlist the page shows (the Library's liked songs are Liked Music).
@@ -3611,6 +3615,7 @@ impl eframe::App for App {
         storage.set_string("video_fill", b(self.video_fill));
         storage.set_string("ambient_light", b(self.ambient_light));
         storage.set_string("hide_search_videos", b(self.hide_search_videos));
+        storage.set_string("home_videos", b(self.home_videos));
         storage.set_string("hide_explicit", b(self.hide_explicit));
         self.rating_settings.save(storage);
         storage.set_string("list_sorts", serde_json::to_string(&self.sorts.sorts).unwrap_or_default());
@@ -3841,6 +3846,10 @@ const VIDEO_QUALITIES: [u32; 4] = [1080, 720, 480, 360];
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct HomeCache {
     pub logged_in: bool,
+    /// Parsed with music videos kept in (Show music videos on Home): a cache of the
+    /// other setting isn't shown.
+    #[serde(default)]
+    pub videos: bool,
     pub chips: Vec<crate::model::Chip>,
     pub shelves: Vec<crate::model::Shelf>,
 }

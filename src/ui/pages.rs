@@ -117,7 +117,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
                 && let Some(token) = h.continuation.clone()
             {
                 h.loading_more = Some(now);
-                app.backend.request(crate::backend::Req::HomeMore(token));
+                app.backend.request(crate::backend::Req::HomeMore(token, app.home_videos));
             }
         }
     }
@@ -3288,6 +3288,12 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         divider(ui);
         setting_row(ui, tr!("settings-hide-videos-in-search"), Some(tr!("settings-hide-videos-in-search-desc")), |ui| {
             toggle(ui, &mut app.hide_search_videos, tr!("settings-hide-videos-in-search"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-home-music-videos"), Some(tr!("settings-home-music-videos-desc")), |ui| {
+            if toggle(ui, &mut app.home_videos, tr!("settings-home-music-videos")).changed() {
+                app.set_home_videos();
+            }
         });
         divider(ui);
         setting_row(ui, tr!("settings-show-comments"), Some("A Comments tab in now playing, beside Up next and Lyrics: what people say about the song, Top or Newest, with replies. Signed in, you can comment, reply and like too."), |ui| {
