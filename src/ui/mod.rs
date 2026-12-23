@@ -727,6 +727,8 @@ pub struct App {
     downloads_seen: usize,
     /// Albums, playlists and selections downloading now.
     download_runs: Vec<crate::backend::DownloadRun>,
+    /// The runs' veil fractions, reused by every frame and rebuilt only when they move.
+    download_progress_snapshot: Arc<Vec<(String, f32)>>,
     /// Whether a collection's songs are all downloaded, by its id, as its page last
     /// found (with how many songs it had then); cleared when a download finishes.
     all_downloaded: HashMap<String, (u64, bool)>,
@@ -1529,6 +1531,7 @@ impl App {
             downloads: None,
             downloads_seen: 0,
             download_runs: Vec::new(),
+            download_progress_snapshot: Arc::new(Vec::new()),
             all_downloaded: HashMap::new(),
             picked_uploads: Default::default(),
             settings_file: Default::default(),
@@ -3020,7 +3023,7 @@ impl eframe::App for App {
         if self.window_hidden {
             self.visualizer.hide();
             if self.playing() || self.buffering {
-                ctx.request_repaint_after(Duration::from_millis(250));
+                ctx.request_repaint_after(Duration::from_millis(1000));
             } else {
                 // Fully idle and hidden, nothing else schedules a repaint: keep a
                 // slow heartbeat going anyway, so a show request (from the tray, or
@@ -3061,7 +3064,12 @@ impl eframe::App for App {
         // buffering polls at 4 fps. Each egui frame re-lays-out the UI, so frame rate is
         // the main CPU cost.
         let playing = self.playing();
-        if self.np_open && playing && !self.mini.busy() {
+        let np = nowplaying::open_progress(ctx, self.np_open && self.current().is_some());
+        let np_transition = (self.np_open && np < 1.0) || (!self.np_open && np > 0.0);
+        if np_transition {
+            // The sheet's own flight, paused included: 33 ms until it lands either way.
+            pace::repaint_after(ctx, Duration::from_millis(33));
+        } else if self.np_open && playing && !self.mini.busy() {
             // Blur off halves the rate — but the record's spin and a moving cover
             // read as stutter at half of it, so they keep the full one.
             let spinning = !self.reduce_motion && self.look().cover.shape == crate::preset::Shape::Record;
@@ -3072,8 +3080,9 @@ impl eframe::App for App {
                 Duration::from_millis(33)
             };
             pace::repaint_after(ctx, wait);
-        } else if playing && widgets::equalizer_shown(ctx) {
-            // The playing row's bars need a steady, full rate to read as smooth.
+        } else if playing && !self.np_open && !self.mini.busy() && widgets::equalizer_shown(ctx) {
+            // The playing row's bars need a steady, full rate to read as smooth, and only
+            // while the page they sit on is drawn, not under the sheet or the mini player.
             pace::repaint_after(ctx, Duration::from_millis(16));
         } else if playing {
             // The progress line and the time glide with the extrapolated position
@@ -3144,9 +3153,6 @@ impl eframe::App for App {
         }
         let accent = self.accent_color();
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("accent"), accent));
-        // How far each album or playlist being downloaded has got, for its cover's veil.
-        let progress: Arc<Vec<(String, f32)>> = Arc::new(self.download_runs.iter().filter(|r| !r.title.is_empty()).map(|r| (r.key.clone(), r.done as f32 / r.total.max(1) as f32)).collect());
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("download-progress"), progress));
         let app_style = &look.app;
         // Once now playing has slid all the way up it hides everything but the player
         // bar, so the pages and the full-screen background under it aren't drawn.
@@ -3216,6 +3222,20 @@ impl eframe::App for App {
             return;
         }
         shell::background(self, ui, screen, now, covered.then_some(bar_strip));
+        // The veil's fractions are consumed by page widgets. The snapshot is rebuilt only
+        // when a run moved, and published only while the pages under the sheet are drawn,
+        // so a covered page neither rebuilds the list nor refreshes the temp it can't show.
+        if !covered {
+            let progress_matches = self.download_progress_snapshot.len()
+                == self.download_runs.iter().filter(|r| !r.title.is_empty()).count()
+                && self.download_progress_snapshot.iter().zip(self.download_runs.iter().filter(|r| !r.title.is_empty()))
+                    .all(|((key, done), run)| key == &run.key && *done == run.done as f32 / run.total.max(1) as f32);
+            if !progress_matches {
+                self.download_progress_snapshot = Arc::new(self.download_runs.iter().filter(|r| !r.title.is_empty())
+                    .map(|r| (r.key.clone(), r.done as f32 / r.total.max(1) as f32)).collect());
+            }
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("download-progress"), Arc::clone(&self.download_progress_snapshot)));
+        }
         if !self.fullscreen && !covered {
             // The top of the window, down to the search box's row: what's on it comes after.
             titlebar::drag_area(ui, egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), titlebar::HEIGHT)), "main");
