@@ -2137,9 +2137,28 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                     let order = super::collections::pinned_first(pinned, &lib.playlists, app.sorts.cards("playlists", &lib.playlists));
                     grid(ui, &lib.playlists, &order, Some(pinned), &mut app.actions)
                 }
-                LibTab::Albums => grid(ui, &lib.albums, &app.sorts.cards("albums", &lib.albums), None, &mut app.actions),
-                LibTab::Artists => grid(ui, &lib.artists, &app.sorts.cards("artists", &lib.artists), None, &mut app.actions),
-                LibTab::Podcasts => grid(ui, &lib.podcasts, &app.sorts.cards("podcasts", &lib.podcasts), None, &mut app.actions),
+                LibTab::Albums => {
+                    // A part that didn't load is empty only for now, so it gets no message.
+                    if lib.albums.is_empty() && !lib.albums_failed {
+                        ui.add_space(20.0);
+                        ui.label(RichText::new(tr!("nav-empty")).color(theme::text_dim()));
+                    }
+                    grid(ui, &lib.albums, &app.sorts.cards("albums", &lib.albums), None, &mut app.actions)
+                }
+                LibTab::Artists => {
+                    if lib.artists.is_empty() && !lib.artists_failed {
+                        ui.add_space(20.0);
+                        ui.label(RichText::new(tr!("nav-empty")).color(theme::text_dim()));
+                    }
+                    grid(ui, &lib.artists, &app.sorts.cards("artists", &lib.artists), None, &mut app.actions)
+                }
+                LibTab::Podcasts => {
+                    if lib.podcasts.is_empty() {
+                        ui.add_space(20.0);
+                        ui.label(RichText::new(tr!("nav-empty")).color(theme::text_dim()));
+                    }
+                    grid(ui, &lib.podcasts, &app.sorts.cards("podcasts", &lib.podcasts), None, &mut app.actions)
+                }
                 LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads => unreachable!(),
             }
         }
