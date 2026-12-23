@@ -67,7 +67,8 @@ impl Output {
             return current.and_then(|s| s.native.as_ref()).is_some_and(|s| s.active.load(Ordering::Acquire));
         }
         self.exclusive.as_ref().is_some_and(|s| s.encoded.is_some()
-            || (s.info.display_audio && status.bit_perfect() && status.volume_locked()
+            || (s.info.display_audio && status.receiver_route(self.device.as_deref())
+                && status.bit_perfect() && status.volume_locked()
                 && next.native.as_ref().is_some_and(|song| song.can_bitstream())))
     }
 
@@ -295,6 +296,7 @@ impl Playback {
         // and no effects, mixing, fade or mute. Lend bit-perfect and the volume
         // lock for that path only; the saved preferences never change.
         let (opted_in, display, ddplus) = status.receiver_gate(output.device.as_deref());
+        let switch_on = spatial::receiver_switch_on(opted_in, display, ddplus);
         let unity = slider_unity(&status.volume.lock().unwrap());
         let shared_ref = shared.map(Arc::as_ref);
         let normalization_clear = super::user_norm_db(status, shared_ref).is_none()
@@ -355,11 +357,17 @@ impl Playback {
             changed = true;
         }
         let direct = current != 0 && self.drained_output.take() == Some(output.generation);
+        let route_gate = spatial::PassthroughConditions {
+            switch_on,
+            display_audio: output.exclusive.as_ref().is_some_and(|s| s.info.display_audio),
+            receiver_want,
+            direct,
+            encoded: output.encoded(),
+        };
         let pass = source.filter(|song| {
             !native_blocks && !self.native.has_worker()
                 && song.can_bitstream() && output.mixer_rate == 48_000 && output.mixer_channels == 2
-                && (direct || output.exclusive.as_ref().is_some_and(|s| s.info.display_audio)
-                    || receiver_want)
+                && spatial::passthrough_route_allowed(&route_gate)
                 && !status.master_muted.load(Ordering::Acquire) && !sleeping
                 && self.passthrough_allowed(song.id, output.generation, output.encoded(), queued.is_some())
                 && crate::native_atmos::can_pass(status.bit_perfect(), status.volume_locked(),

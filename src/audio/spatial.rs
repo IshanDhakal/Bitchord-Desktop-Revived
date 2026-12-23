@@ -116,6 +116,35 @@ pub fn receiver_override_wanted(c: &ReceiverConditions) -> bool {
         && !c.queued && !c.settling && !c.mixing && (c.encoded || c.candidate)
 }
 
+/// Inputs to the DD+ passthrough route gate for one sync tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassthroughConditions {
+    /// The listener enabled the per-display DD+ switch for this endpoint.
+    pub switch_on: bool,
+    /// The open Exclusive stream is on a display endpoint.
+    pub display_audio: bool,
+    /// The receiver override is lending bit-perfect mode and the volume lock.
+    pub receiver_want: bool,
+    /// The next song continues directly after a drained encoded song.
+    pub direct: bool,
+    /// An encoded stream is already open and draining.
+    pub encoded: bool,
+}
+
+/// The per-display DD+ switch only counts on an opted-in display endpoint
+/// that reports DD+ support.
+pub fn receiver_switch_on(opted_in: bool, display: bool, ddplus: bool) -> bool {
+    opted_in && display && ddplus
+}
+
+/// Whether this tick may enter or keep the DD+ passthrough branch. The
+/// per-display switch also vetoes an exclusive display's manual
+/// bit-perfect/volume-lock path; an encoded stream that is already draining
+/// and the direct continuation after a drained song stay with the renderer.
+pub fn passthrough_route_allowed(c: &PassthroughConditions) -> bool {
+    c.direct || c.receiver_want || (c.display_audio && (c.switch_on || c.encoded))
+}
+
 pub fn raw_device_id(id: &str) -> &str {
     id.strip_prefix("wasapi:").unwrap_or(id)
 }
@@ -363,7 +392,7 @@ impl super::AudioStatus {
 
     pub(super) fn receiver_route(&self, device: Option<&str>) -> bool {
         let (opted_in, display, ddplus) = self.receiver_gate(device);
-        opted_in && display && ddplus
+        receiver_switch_on(opted_in, display, ddplus)
     }
 
     pub(super) fn set_receiver_endpoints(&self, ids: Vec<String>) -> bool {
@@ -595,6 +624,33 @@ mod tests {
         ] {
             assert!(!receiver_override_wanted(&blocked), "{blocked:?}");
         }
+    }
+
+    #[test]
+    fn display_manual_passthrough_requires_per_display_switch() {
+        let manual = PassthroughConditions { display_audio: true, ..Default::default() };
+        assert!(!passthrough_route_allowed(&manual), "manual bit-perfect on a display must not bypass the switch");
+        assert!(passthrough_route_allowed(&PassthroughConditions { switch_on: true, ..manual }));
+        // The receiver override already requires the switch; it does not depend on this flag twice.
+        assert!(passthrough_route_allowed(&PassthroughConditions { receiver_want: true, ..Default::default() }));
+        // Shared PCM never takes the display bitstream from these flags.
+        assert!(!passthrough_route_allowed(&PassthroughConditions { switch_on: true, ..Default::default() }));
+        assert!(receiver_switch_on(true, true, true));
+        assert!(!receiver_switch_on(false, true, true));
+        assert!(!receiver_switch_on(true, false, true));
+        assert!(!receiver_switch_on(true, true, false));
+        // Manual exclusive bit-perfect still selects the display's immersive route for PCM.
+        let hdmi = info("wasapi:c", None, 2, true, true, 48_000, 0);
+        assert!(route_immersive(RouteKind::Exclusive, &hdmi, false, true));
+        assert!(!route_immersive(RouteKind::Exclusive, &hdmi, false, false));
+    }
+
+    #[test]
+    fn draining_and_direct_continuation_survive_switch_off() {
+        let off = PassthroughConditions { switch_on: false, display_audio: true, ..Default::default() };
+        assert!(passthrough_route_allowed(&PassthroughConditions { encoded: true, ..off }));
+        assert!(passthrough_route_allowed(&PassthroughConditions { direct: true, ..off }));
+        assert!(!passthrough_route_allowed(&off));
     }
 
     #[test]
