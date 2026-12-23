@@ -1489,12 +1489,15 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             }
             if let Some(d) = c.description.as_deref().filter(|d| !d.trim().is_empty()) {
                 ui.add_space(6.0);
+                // Without Wikipedia's credit line, which shows under it with its links.
+                let (body, credit) = widgets::split_credit(d.trim());
                 let trimmed = d.trim();
-                let g = widgets::galley_wrapped(ui, trimmed, theme::regular(13.5), theme::text_dim(), ui.available_width(), 2);
+                let g = widgets::galley_wrapped(ui, body, theme::regular(13.5), theme::text_dim(), ui.available_width(), 2);
                 let resp = ui.label(g.clone());
-                if widgets::is_elided(&g, trimmed) {
+                if widgets::is_elided(&g, body) {
                     resp.on_hover_text(trimmed);
                 }
+                widgets::credit_line(ui, &credit);
             }
             ui.add_space(16.0);
             let target = if is_album { Target::Album(id.to_owned()) } else { Target::Playlist(id.to_owned()) };
@@ -1960,8 +1963,11 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         && bleed.width() >= 640.0
     {
         let aw = (bleed.width() * 0.26).clamp(220.0, 340.0);
-        let full = widgets::galley_wrapped(ui, d.trim(), theme::regular(14.0), theme::with_alpha(Color32::WHITE, 0.88), aw, usize::MAX);
-        let g = widgets::galley_wrapped(ui, d.trim(), theme::regular(14.0), theme::with_alpha(Color32::WHITE, 0.88), aw, 4);
+        // Without Wikipedia's credit line, whose addresses opening the card would cut
+        // mid-way; the dialog the card opens shows it with its links.
+        let (about, _) = widgets::split_credit(d.trim());
+        let full = widgets::galley_wrapped(ui, about, theme::regular(14.0), theme::with_alpha(Color32::WHITE, 0.88), aw, usize::MAX);
+        let g = widgets::galley_wrapped(ui, about, theme::regular(14.0), theme::with_alpha(Color32::WHITE, 0.88), aw, 4);
         let g_size = g.size().y;
         // "More" only says something when rows were actually cut.
         let cut = full.size().y > g_size + 1.0;

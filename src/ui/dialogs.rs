@@ -1080,8 +1080,11 @@ fn artist_about(ctx: &egui::Context, name: &str, description: &str, avatar: Opti
             }
             ui.add_space(16.0);
             egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
-                let g = widgets::galley_wrapped(ui, description, theme::regular(14.0), theme::text_dim(), ui.available_width(), usize::MAX);
+                // Wikipedia's credit is a line of its own under the text, with its links.
+                let (body, credit) = widgets::split_credit(description);
+                let g = widgets::galley_wrapped(ui, body, theme::regular(14.0), theme::text_dim(), ui.available_width(), usize::MAX);
                 ui.label(g);
+                widgets::credit_line(ui, &credit);
             });
         });
     });
