@@ -204,8 +204,8 @@ pub enum Account {
     /// The library couldn't be read — a transient failure. The credential itself
     /// still stands, so asks that need only the sign-in keep going.
     Failed(String),
-    /// The credential was rejected: it is deleted from the vault, and only a fresh
-    /// sign-in brings it back.
+    /// No usable credential — rejected by Spotify, deleted from the vault, or never
+    /// saved at all — with the reason, and only a fresh sign-in brings it back.
     Rejected(String),
 }
 
@@ -329,7 +329,9 @@ impl Transfer {
         match sp_dc {
             Some(c) => {
                 if let Err(e) = crate::vault::set(VAULT, &self.data_dir, c.as_bytes()) {
-                    *self.account.lock().unwrap() = Account::Failed(format!("Couldn't save the Spotify sign-in: {e}"));
+                    // nothing was saved, so there is no session to ask things of — the
+                    // reason is kept for the transfer page to say
+                    *self.account.lock().unwrap() = Account::Rejected(format!("Couldn't save the Spotify sign-in: {e}"));
                     return;
                 }
                 self.spotify_signed_in();
