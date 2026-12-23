@@ -836,7 +836,7 @@ fn chosen_font_for_text(key: &'static str, weight: crate::preset::Weight, size: 
 type Charmap<'a> = &'a dyn Fn(char) -> bool;
 
 /// Any letter in `text` that the font lacks and Inter has.
-fn lacks_letters(text: &str, has: Charmmap, inter: Charmap) -> bool {
+fn lacks_letters(text: &str, has: Charmap, inter: Charmap) -> bool {
     text.chars().any(|c| c.is_alphabetic() && !has(c) && inter(c))
 }
 
@@ -1669,7 +1669,7 @@ mod tests {
         use egui::epaint::text::{Fonts, MissingGlyphPolicy, TextOptions};
         use crate::preset::Weight;
 
-        let defs = font_definitions("jetbrainsnerd", None, &Fallbacks::default());
+        let defs = font_definitions("jetbrainsnerd", None, None, &Fallbacks::default());
         let mut fonts = Fonts::new(TextOptions::default(), defs).with_missing_glyph_policy(MissingGlyphPolicy::Panic);
         let mut fonts = fonts.with_pixels_per_point(1.0);
         let text = "Hindi · काफ़ी है ना";
