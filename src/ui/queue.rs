@@ -991,6 +991,18 @@ mod tests {
     }
 
     #[test]
+    fn queue_list_target_round_trip() {
+        use crate::model::Target;
+        for target in [Target::Album("AL1".into()), Target::Playlist("PL1".into()), Target::Artist("AR1".into())] {
+            let list = QueueList::of(&target).unwrap();
+            assert_eq!(list.target(), Some(target));
+        }
+        for list in [QueueList::History, QueueList::Uploads, QueueList::Downloads] {
+            assert_eq!(list.target(), None);
+        }
+    }
+
+    #[test]
     fn save_queue_takes_every_song_once_in_queue_order() {
         let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
         q.play_next(track("c"));

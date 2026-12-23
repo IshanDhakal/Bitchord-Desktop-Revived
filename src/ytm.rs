@@ -130,6 +130,11 @@ pub fn list_id(id: &str) -> &str {
     id.strip_prefix(SHOW_PREFIX).unwrap_or(id)
 }
 
+/// A podcast show's page: what an episode names where a song names its artist.
+pub fn is_show(id: &str) -> bool {
+    id.starts_with(SHOW_PREFIX)
+}
+
 const SHOW_PREFIX: &str = "MPSP";
 
 // ----------------------------------------------------------------------- search

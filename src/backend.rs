@@ -435,7 +435,7 @@ pub struct PlaylistSort {
 impl Collection {
     /// A podcast show: its page lists episodes.
     pub fn is_show(&self) -> bool {
-        ytm::list_id(&self.id) != self.id
+        ytm::is_show(&self.id)
     }
 
     /// "songs", or what this lists instead.
