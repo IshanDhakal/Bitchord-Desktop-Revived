@@ -1990,6 +1990,8 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     } else {
         let img = Rect::from_min_size(pos2(x, cy - 20.0), Vec2::splat(40.0));
         let tr = theme::thumb_radius();
+        // A hidden song reads faded: its cover under a scrim, its texts dimmed to 45%.
+        let opacity = if o.hidden { 0.45 } else { 1.0 };
         paint_cover(ui, img, &t.thumbs, tr, 1.0);
         if o.hidden {
             ui.painter().rect_filled(img, tr, theme::panel(1.0 - opacity));
@@ -2020,8 +2022,6 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     // plays column follows the track carrying a count: the fork's rows key it on `t.plays`.
     let RowColumns { title_w, artist_x, album_x, plays_x } = row_columns(x, avail, o.show_album, t.plays.is_some(), o.artist_col && !o.album_artists);
     let plays = t.plays.map(|n| tr!("status-plays", count = n, shown = crate::i18n::count(n)));
-    // A hidden song reads faded: its cover under a scrim, its texts dimmed to 45%.
-    let opacity = if o.hidden { 0.45 } else { 1.0 };
     let title_col = if o.current { o.accent } else if o.hidden { theme::with_alpha(theme::text_dim(), opacity) } else { theme::text() };
     // The fork's rank rows (Mochy's Most played) keep the numbered-rows look: name only.
     let artists = if o.album_artists || o.rank || artist_x.is_some() { String::new() } else { t.artist_line() };
