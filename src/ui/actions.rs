@@ -66,7 +66,7 @@ impl App {
                 self.queue_source = None;
                 self.queue_list = None;
                 // A radio still on its way was for the queue this replaces, even if its song is in it.
-                self.radio_pending = None;
+                self.radio_pending = false;
                 self.play_list(tracks, 0);
             }
             // In a locked party the only permitted list play is the room's current song:
