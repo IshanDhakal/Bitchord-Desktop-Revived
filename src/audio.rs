@@ -1708,6 +1708,20 @@ fn native_pending(status: &AudioStatus) -> bool {
     { let _ = status; false }
 }
 
+/// The command loop's base wait: the sleep timer's rise, playing position
+/// updates, a retiring native graph's teardown check, or idle.
+fn command_timeout(sleep_rise: bool, playing: bool, native_pending: bool) -> Duration {
+    if sleep_rise {
+        Duration::from_millis(10)
+    } else if playing {
+        Duration::from_millis(100)
+    } else if native_pending {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_secs(3600)
+    }
+}
+
 /// The players' share of the volume: the slider's, or nothing (full) while network
 /// speakers play or volume is locked at 100% for bit-perfect output.
 fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
@@ -3620,8 +3634,13 @@ fn run(
     let mut pure_from: Option<Instant> = None;
     let tempo_block_pad = |rate: u32| Duration::from_millis(30).max(Duration::from_secs_f64(1024.0 / rate.max(8_000) as f64));
     'commands: loop {
-        // Poll while playing so the position stays fresh and the end is noticed; idle otherwise.
-        let timeout = if sleep_rise.is_some() { Duration::from_millis(10) } else if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
+        // Poll while playing so the position stays fresh and the end is noticed,
+        // and while a native graph retires so its teardown is confirmed; idle otherwise.
+        let timeout = command_timeout(
+            sleep_rise.is_some(),
+            (current != 0 || !fading.is_empty()) && !player.is_paused(),
+            native_pending(&status),
+        );
         #[cfg(any(windows, target_os = "macos"))]
         let timeout = if !player.is_paused() && shared.as_ref().is_some_and(|s| s.native.is_some()) {
             timeout.min(Duration::from_millis(25))
@@ -6578,5 +6597,17 @@ mod tests {
         assert!(raw_unmuted.len() == want.len() && raw_unmuted.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "raw samples changed while unmuted: {raw_unmuted:?}");
         let processed_unmuted = read(false, false);
         assert!(processed_unmuted.iter().any(|&s| s != 0.0), "processed output stayed muted after teardown confirmation");
+    }
+
+    #[test]
+    fn command_timeout_checks_pending_native_teardown_while_idle() {
+        // A retiring native graph's flag clears from worker state that only the
+        // end-of-tick sync reads, so idle must not wait an hour to notice.
+        assert_eq!(command_timeout(false, false, true), Duration::from_millis(50));
+        assert_eq!(command_timeout(false, true, true), Duration::from_millis(100));
+        assert_eq!(command_timeout(true, false, true), Duration::from_millis(10));
+        assert_eq!(command_timeout(false, true, false), Duration::from_millis(100));
+        assert_eq!(command_timeout(true, false, false), Duration::from_millis(10));
+        assert_eq!(command_timeout(false, false, false), Duration::from_secs(3600));
     }
 }
