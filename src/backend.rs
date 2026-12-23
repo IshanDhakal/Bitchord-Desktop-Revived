@@ -709,9 +709,13 @@ pub const LIKE_WAIT: std::time::Duration = std::time::Duration::from_millis(1500
 
 /// Like or unlike one song; whether YouTube Music took it. Refusals are retried by the
 /// API (after its shared pause while the account is limited); one that hangs or fails is
-/// sent again, up to three times in all.
-async fn like_one(api: &ytmapi::Api, id: &str, like: bool) -> bool {
+/// sent again, up to three times in all. Nothing goes once the sign-in or channel isn't
+/// `epoch`'s, the one it was asked as.
+async fn like_one(api: &ytmapi::Api, id: &str, like: bool, epoch: u64) -> bool {
     for tries in 0..3 {
+        if api.epoch() != epoch {
+            return false;
+        }
         match tokio::time::timeout(LIKE_WAIT, ytm::set_like(api, id, like)).await {
             Ok(Ok(())) => return true,
             Ok(Err(e)) => log::debug!("like={like} {id}: {e:#}"),
@@ -750,7 +754,7 @@ pub async fn like_many(api: &ytmapi::Api, ids: Vec<String>, like: bool, mut prog
     let total = ids.len();
     let mut failed = Vec::new();
     for (i, id) in ids.iter().enumerate() {
-        let taken = like_one(api, id, like).await;
+        let taken = like_one(api, id, like, epoch).await;
         if !taken {
             failed.push(id.clone());
         }
@@ -786,7 +790,7 @@ pub async fn like_many(api: &ytmapi::Api, ids: Vec<String>, like: bool, mut prog
         }
         // The second go is paced either way.
         for id in &left {
-            like_one(api, id, like).await;
+            like_one(api, id, like, epoch).await;
             tokio::time::sleep(LIKE_GAP).await;
         }
     }
