@@ -4307,6 +4307,14 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, tr!("settings-lyrics-font"), Some(tr!("settings-lyrics-font-desc")), |ui| {
+            if let Some(name) = font_picker(ui, &theme::lyric_font_choice(), tr!("settings-lyrics-font"), tr!("settings-lyrics-font-app"), false) {
+                theme::set_lyric_font_choice(&name);
+                // Applied again next frame, which loads an installed font.
+                app.chrome_applied = None;
+            }
+        });
+        divider(ui);
         setting_row(ui, tr!("settings-lyrics-full-frame-rate"), Some("Synced lyrics animate as fast as your screen refreshes, such as 144 fps on a 144 Hz monitor, instead of 60. Smoother on fast screens, for more CPU and graphics work."), |ui| {
             if toggle(ui, &mut app.lyrics_full_rate, tr!("settings-lyrics-full-frame-rate")).changed() {
                 // A bundle (Settings › Appearance) set this too; a hand change isn't one.
@@ -4651,7 +4659,7 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         });
         divider(ui);
         setting_row(ui, tr!("settings-font"), Some("For the whole app and the lyrics. Any font installed on this computer works, e.g. one made for your language."), |ui| {
-            if let Some(name) = font_picker(ui) {
+            if let Some(name) = font_picker(ui, &theme::font_choice(), tr!("settings-font"), tr!("settings-themes-font"), true) {
                 theme::set_font_choice(&name);
                 app.chrome_applied = None;
             }
@@ -5144,11 +5152,11 @@ fn network(app: &mut App, ui: &mut Ui) {
     });
 }
 
-/// The font setting: the theme's own, a bundled face, or one installed on this PC.
-/// Returns the new choice ("" for the theme's).
-fn font_picker(ui: &mut Ui) -> Option<String> {
-    let current = theme::font_choice();
-    let btn = dropdown_button(ui, if current.is_empty() { tr!("settings-themes-font") } else { &current }, 220.0, tr!("settings-font"));
+/// A font setting: its default, a bundled face, or one installed on this PC.
+/// Returns the new choice ("" for `default`, the font it falls back to). `latin_only`
+/// leaves out installed fonts without Latin letters.
+fn font_picker(ui: &mut Ui, current: &str, label: &str, default: &str, latin_only: bool) -> Option<String> {
+    let btn = dropdown_button(ui, if current.is_empty() { default } else { current }, 220.0, label);
     let just_opened = btn.clicked();
     let mut picked = None;
     glass::popup(egui::Popup::menu(&btn), |ui| {
@@ -5167,7 +5175,7 @@ fn font_picker(ui: &mut Ui) -> Option<String> {
                     ui.close();
                 }
             };
-            row(ui, tr!("settings-themes-font"), "");
+            row(ui, default, "");
             for name in theme::BUNDLED_FONTS {
                 row(ui, name, name);
             }
@@ -5180,7 +5188,7 @@ fn font_picker(ui: &mut Ui) -> Option<String> {
             let ctx = ui.ctx().clone();
             match theme::installed_fonts(move || ctx.request_repaint()) {
                 Some(fonts) => {
-                    for f in fonts {
+                    for f in fonts.iter().filter(|f| f.latin || !latin_only) {
                         row(ui, &f.name, &f.name);
                     }
                 }

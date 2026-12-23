@@ -570,6 +570,8 @@ pub struct Mini {
     pill_lyric_key: u64,
     /// The full lyrics the pill shows, credits cleared, for that song and source.
     pill_lyric_lines: Option<crate::lyrics::Lyrics>,
+    /// Which of those lines sing their romanization in place of the lyric.
+    pill_lyric_romanized: Vec<bool>,
     /// The line being sung's block height, for the pill's one-line window.
     pill_lyric_h: f32,
     /// The pill has the line being sung to show right now.
@@ -666,6 +668,7 @@ impl Mini {
             pill_lyric_view: Default::default(),
             pill_lyric_key: 0,
             pill_lyric_lines: None,
+            pill_lyric_romanized: Vec::new(),
             pill_lyric_h: 0.0,
             pill_lyric_live: false,
             lyric_view: Default::default(),
@@ -2098,7 +2101,8 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         app.mini.pill_lyric_h = 0.0;
         // Keep the songwriters and Unison credit: the renderer appends them after the
         // last line, and the lyrics must carry their attribution here too.
-        app.mini.pill_lyric_lines = Some(romanized(lyrics, &roman));
+        let (lines, flags) = romanized(lyrics, &roman);
+        (app.mini.pill_lyric_lines, app.mini.pill_lyric_romanized) = (Some(lines), flags);
     }
     let full = app.mini.pill_lyric_lines.as_ref().expect("the pill's lyrics were cached above");
     let target_h = if app.mini.pill_lyric_h > 0.0 { (app.mini.pill_lyric_h + 12.0).min(area.height()) } else { area.height() };
@@ -2112,6 +2116,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         key,
         roman: Vec::new(),
         trans: Vec::new(),
+        romanized: &app.mini.pill_lyric_romanized,
         t,
         playing,
         now,
@@ -2150,10 +2155,12 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
 
 /// The lyrics with each line's romanization sung in its place: its own timing when it
 /// has one, else its words spread over the line's time (a line sung word by word) or
-/// swept across the line.
-fn romanized(lyrics: &crate::lyrics::Lyrics, roman: &[Option<super::karaoke::Roman<'_>>]) -> crate::lyrics::Lyrics {
+/// swept across the line. With it, which lines were swapped, to keep those in the app
+/// font rather than the lyrics font.
+fn romanized(lyrics: &crate::lyrics::Lyrics, roman: &[Option<super::karaoke::Roman<'_>>]) -> (crate::lyrics::Lyrics, Vec<bool>) {
     let mut out = lyrics.clone();
-    for (line, r) in out.lines.iter_mut().zip(roman) {
+    let mut swapped = vec![false; out.lines.len()];
+    for ((line, r), swapped) in out.lines.iter_mut().zip(roman).zip(&mut swapped) {
         match r {
             Some(super::karaoke::Roman::Timed(parts, text)) => (line.text, line.parts) = ((*text).to_owned(), parts.to_vec()),
             // A blank romanization keeps the lyric it would replace.
@@ -2163,10 +2170,11 @@ fn romanized(lyrics: &crate::lyrics::Lyrics, roman: &[Option<super::karaoke::Rom
                 let parts = if line.parts.is_empty() { Vec::new() } else { spread(text, line.start, line.dur) };
                 (line.text, line.parts) = ((*text).to_owned(), parts);
             }
-            Some(super::karaoke::Roman::Text(_)) | None => {}
+            Some(super::karaoke::Roman::Text(_)) | None => continue,
         }
+        *swapped = true;
     }
-    out
+    (out, swapped)
 }
 
 /// `text`'s words as parts sharing `dur` from `start` by their length. Spaces take no
@@ -2276,6 +2284,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         key,
         roman,
         trans,
+        romanized: &[],
         t,
         playing,
         now,
@@ -3069,7 +3078,9 @@ mod tests {
         let extras = crate::translate::Extras { roman: vec![None, Some("ai tai".into()), Some("hello".into())], trans: vec![] };
         let extras = ("v".to_owned(), Provider::BLyricsRich.key().to_owned(), "en".to_owned(), extras);
         let (roman, _) = super::super::nowplaying::decorations(true, false, "en", Some(&extras), "v", &lyrics);
-        let out = romanized(&lyrics, &roman);
+        let (out, swapped) = romanized(&lyrics, &roman);
+        // Those lines keep the app font, not the lyrics font.
+        assert_eq!(swapped, [true, true, false]);
         assert_eq!(out.lines[0].text, "kimi ni");
         assert_eq!(out.lines[0].parts, lyrics.lines[0].timed_roman);
         assert_eq!(out.lines[1].text, "ai tai");
@@ -3079,7 +3090,9 @@ mod tests {
         assert_eq!(out.lines[2], lyrics.lines[2]);
         // Switched off, the pill sings the lyrics as they are.
         let (roman, _) = super::super::nowplaying::decorations(false, false, "en", Some(&extras), "v", &lyrics);
-        assert_eq!(romanized(&lyrics, &roman).lines, lyrics.lines);
+        let (out, swapped) = romanized(&lyrics, &roman);
+        assert_eq!(out.lines, lyrics.lines);
+        assert_eq!(swapped, [false, false, false]);
     }
 
     #[test]

@@ -1738,7 +1738,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     };
     let glow_boost = if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 };
     let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false };
-    let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false, copy_menu: true };
+    let frame = karaoke::Frame { lyrics, key, roman, trans, romanized: &[], t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false, copy_menu: true };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
     let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None } } else { view.show(ui, frame) };
@@ -1802,7 +1802,7 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
         let style = &app.look().lyrics;
         let size = (32.0 * style.size.clamp(0.6, 1.6)).min(rect.width() / 12.5).max(18.0);
         for (i, l) in lyrics.lines.iter().enumerate() {
-            let font = theme::lyric_font_for(&style.font, style.weight, size, &l.text);
+            let font = theme::lyric_line_font_for(&style.font, style.weight, size, &l.text);
             let color = theme::with_alpha(Color32::WHITE, 0.85);
             let resp = if crate::bidi::has_rtl(&l.text) {
                 // Wrapped in reading order, each row in display order; RTL lines start on the right.

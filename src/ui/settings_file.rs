@@ -39,7 +39,7 @@ pub const KEYS: &[&str] = &[
     // Lyrics
     "show_roman", "show_trans", "lyrics_full_rate", "lyric_providers", "lyric_lang", "lyric_offset",
     "lyric_trim_word", "lyric_trim_line", "lyric_scale", "lyric_glow", "lyric_glow_strength",
-    "lyric_fx", "lyric_light", "lyric_look",
+    "lyric_fx", "lyric_light", "lyric_look", "lyric_font",
     // Window, mini player, tray
     "close_to_tray", "tray_click_plays", "song_notifications", "media_controls", "auto_mini_on_focus_loss", "mini_pinned",
     "mini_all_spaces", "mini_lyrics", "mini_lyrics_autohide", "mini_swipe_to_corner", "mini_transparent_lyrics", "mini_cover_bg",
@@ -57,7 +57,7 @@ const NUMBERS: &[&str] = &[
 /// The preferences saved as a word or a short line of text.
 const TEXT: &[&str] = &[
     "normalize", "reverb_room", "jiosaavn_quality", "language", "appearance", "theme", "font",
-    "lyric_providers", "lyric_lang", "lyric_look", "signature_api", "np_bg", "np_visualizer",
+    "lyric_providers", "lyric_lang", "lyric_look", "lyric_font", "signature_api", "np_bg", "np_visualizer",
     "visual_preset", "update_channel",
 ];
 /// No text preference comes close to this long.

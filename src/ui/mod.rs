@@ -1350,6 +1350,7 @@ impl App {
         // forced on a fresh install: the theme's own font shows until the listener
         // picks one.
         theme::set_font_choice(&dev_var("YTM_FONT").map(str::to_owned).or_else(|| get("font")).unwrap_or_default());
+        theme::set_lyric_font_choice(&get("lyric_font").unwrap_or_default());
         let discord_enabled = get("discord_enabled").is_none_or(|v| v == "1");
         let discord_prefs = get("discord")
             .and_then(|s| crate::discord::Prefs::from_saved(&s))
@@ -3622,6 +3623,7 @@ impl eframe::App for App {
         if dev_var("YTM_FONT").is_none() {
             storage.set_string("font", theme::font_choice());
         }
+        storage.set_string("lyric_font", theme::lyric_font_choice());
         storage.set_string("accent_controls", b(self.accent_controls));
         storage.set_string("dynamic_colours", b(self.dynamic_colours));
         storage.set_string("dynamic_playing", b(self.dynamic_playing));
