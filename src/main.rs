@@ -448,7 +448,13 @@ fn main() -> eframe::Result {
                     return Ok(());
                 }
             }
-            _ => {}
+            _ => log::error!("failed to start: {error}"),
+        }
+        log::logger().flush();
+        // Only when the window never came up: an error later on (a failed `swap_buffers`
+        // an hour in) isn't a start that failed.
+        if !started.get() {
+            show_startup_error(&error.to_string(), background);
         }
     }
     if run.is_ok() && RESTART.load(std::sync::atomic::Ordering::Relaxed) {
@@ -459,6 +465,55 @@ fn main() -> eframe::Result {
         }
     }
     run
+}
+
+fn should_show_startup_dialog(background: bool, display: bool) -> bool {
+    !background && display
+}
+
+fn has_display() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY", "YTM_WAYLAND_DISPLAY"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+fn startup_error_description(error: &str, log: Option<&std::path::Path>) -> String {
+    match log {
+        Some(path) => format!("{error}\n\n{}", tr!("window-startup-error-log", path = path.display().to_string())),
+        None => error.to_owned(),
+    }
+}
+
+fn show_startup_error(error: &str, background: bool) {
+    if !should_show_startup_dialog(background, has_display()) {
+        return;
+    }
+    // `run_native` may fail before its creation callback initializes localization.
+    i18n::init(None);
+    let log = log_file_path().filter(|path| path.exists());
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(tr!("window-startup-error-title"))
+        .set_description(startup_error_description(error, log.as_deref()))
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
+/// The file this run logs to, to point a failed start at: a `YTM_LOG` override, else the
+/// main log beside the settings. The fork writes that file in dev builds too, so there
+/// is one to point at whatever the build.
+fn log_file_path() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("YTM_LOG").filter(|p| !p.is_empty()) {
+        return Some(path.into());
+    }
+    Some(data_dir().join("bitchord.log"))
 }
 
 #[cfg(windows)]
@@ -607,7 +662,8 @@ pub(crate) fn guard_settings(dir: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{saved_on, use_x11};
+    use super::{saved_on, should_show_startup_dialog, startup_error_description, use_x11};
+    use std::path::Path;
 
     #[test]
     fn an_x11_window_on_wayland_only_when_wanted() {
@@ -626,5 +682,20 @@ mod tests {
         assert!(!saved_on(ron, "mini_x11"));
         assert!(saved_on("{\n    \"mini_x11\": \"1\",\n}", "mini_x11"));
         assert!(!saved_on("", "close_to_tray"));
+    }
+
+    #[test]
+    fn startup_dialog_skips_background_and_headless_launches() {
+        assert!(should_show_startup_dialog(false, true));
+        assert!(!should_show_startup_dialog(true, true));
+        assert!(!should_show_startup_dialog(false, false));
+    }
+
+    #[test]
+    fn startup_error_description_includes_log_path_only_when_present() {
+        assert_eq!(startup_error_description("OpenGL 2.0 required", None), "OpenGL 2.0 required");
+        let with_log = startup_error_description("OpenGL 2.0 required", Some(Path::new("/tmp/bitchord.log")));
+        assert!(with_log.contains("OpenGL 2.0 required"));
+        assert!(with_log.contains("/tmp/bitchord.log"));
     }
 }
