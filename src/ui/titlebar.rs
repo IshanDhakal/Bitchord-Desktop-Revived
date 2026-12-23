@@ -892,16 +892,20 @@ mod mac {
 mod frame {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, GetWindowRgnBox, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow};
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetWindowLongW, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WINDOWPOS,
-        WM_CHAR, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_STYLECHANGING, WM_SYSCHAR, WM_WINDOWPOSCHANGING, WS_CAPTION,
+        WM_CHAR, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_SETICON, WM_SETTEXT, WM_STYLECHANGING, WM_SYSCHAR, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_VISIBLE,
     };
 
     /// See `super::drop_caption`.
     static NO_CAPTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Windows' own messages to draw a title bar and a frame the old way (not in its headers).
+    const WM_NCUAHDRAWCAPTION: u32 = 0xAE;
+    const WM_NCUAHDRAWFRAME: u32 = 0xAF;
 
     pub fn init(hwnd: *mut std::ffi::c_void, no_caption: bool) {
         let hwnd = HWND(hwnd);
@@ -964,6 +968,33 @@ mod frame {
                 if msg == WM_NCPAINT {
                     clear_edge(hwnd);
                     return LRESULT(1);
+                }
+            }
+            // Clipped to a shape (the mini player's pill), the window's frame is no longer
+            // the desktop's to draw but Windows' own, which draws an old-style title bar
+            // over the app until its next frame: as the shape changes, on activation, and
+            // for a new title or icon. None of it is drawn, as for the frameless window above.
+            if matches!(msg, WM_NCACTIVATE | WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME | WM_SETTEXT | WM_SETICON) && GetWindowRgnBox(hwnd, &mut RECT::default()).0 != 0 {
+                match msg {
+                    WM_NCACTIVATE => {
+                        DefSubclassProc(hwnd, msg, wparam, LPARAM(-1));
+                        return LRESULT(1);
+                    }
+                    WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return LRESULT(0),
+                    // The title and the icon are still set: only while the window counts as
+                    // hidden does Windows not draw them.
+                    _ => {
+                        let style = GetWindowLongW(hwnd, GWL_STYLE);
+                        let visible = style & WS_VISIBLE.0 as i32 != 0;
+                        if visible {
+                            SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_VISIBLE.0 as i32));
+                        }
+                        let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                        if visible {
+                            SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) | WS_VISIBLE.0 as i32);
+                        }
+                        return result;
+                    }
                 }
             }
             if msg != WM_NCCALCSIZE || wparam.0 == 0 {
