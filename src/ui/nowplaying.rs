@@ -1997,6 +1997,15 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         {
             app.actions.push(Action::RemoveQueuedFromPlaylist(row));
         }
+        // The song's stream details, without a badge to click for them: a lossy
+        // word or a Shared fallback carries its own click, but a stream with no
+        // information at all draws none, a remote destination draws none, and a
+        // blend hides the one showing mid-flight — the ⋯ menu keeps the details
+        // themselves within reach.
+        menu_divider(ui);
+        submenu_row(ui, tr!("player-audio-details"), "", None, true, |ui| {
+            playing_details_menu(ui, app);
+        });
         // Quality toggle at the bottom: revert when hi-res is playing, upgrade when not.
         let hires_playing = app.audio_info.as_ref().is_some_and(|(_, i)| i.lossless() || i.atmos);
         // The upgrade button shows whenever an upgrade could come from somewhere —
@@ -2898,7 +2907,7 @@ enum QualityBadge<'a> {
     Output(&'static str),
 }
 
-fn quality_badge(audio_info: Option<&crate::hires::Info>, upgrading: bool, bit_perfect: bool, output: Option<&'static str>) -> QualityBadge<'_> {
+fn quality_badge<'a>(audio_info: Option<&'a crate::hires::Info>, upgrading: bool, bit_perfect: bool, output: Option<&'static str>) -> QualityBadge<'a> {
     if upgrading {
         QualityBadge::Upgrading
     } else if bit_perfect {
@@ -3013,7 +3022,7 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
             draw_lossless_wave(ui, pos2(x + WAVE_SIDE * WAVE_ASPECT / 2.0, at.y + h / 2.0), WAVE_SIDE, anim, now, mark);
             x += WAVE_SIDE * WAVE_ASPECT + BADGE_GAP;
             ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
-            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| playing_details_menu(ui, app));
             w
         }
         QualityBadge::BitPerfect => {
@@ -3270,7 +3279,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
             draw_lossless_wave(ui, center, WAVE_SIDE, anim, now, mark);
-            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| playing_details_menu(ui, app));
             return;
         }
         QualityBadge::BitPerfect => {
@@ -3488,10 +3497,11 @@ fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
     });
 }
 
-/// What an upgrading badge opens: the details of what plays now — the stream's
-/// when its information is in, the output's otherwise — so the click target stays
-/// through the upgrade rather than falling back to the ⋯ menu.
-fn upgrading_details_menu(ui: &mut Ui, app: &App) {
+/// The details of what plays now — the stream's when its information is in, the
+/// output's otherwise — so the click target never falls away: the upgrading
+/// badge's while the copy is prepared, the ⋯ menu's own row when no badge
+/// carries one.
+fn playing_details_menu(ui: &mut Ui, app: &App) {
     match app.audio_info.as_ref().map(|(_, i)| i) {
         Some(info) => audio_info_menu(ui, info, app),
         None => output_only_menu(ui, &app.audio.active_output(), app.audio.status.bit_perfect(), app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s)),
