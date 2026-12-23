@@ -3119,6 +3119,7 @@ impl eframe::App for App {
         self.sync_macos_menu(ctx);
         self.window_hidden = self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         self.trim_hidden(ctx);
+        comments::sweep_gifs();
         self.ask_lyrics(ctx);
         if let Some((slot, result)) = self.discord_artwork.take_import() {
             match result {
