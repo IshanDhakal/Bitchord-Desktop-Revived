@@ -1230,7 +1230,8 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
             continue;
         }
         let title = text(&header["title"]).unwrap_or_default();
-        // Release shelves list just the year; spell out the kind and artist like elsewhere.
+        // Release shelves list just the year; spell out the kind like elsewhere. Not the
+        // artist: the page is theirs, and the name would push the year off the card.
         // Singles (and EPs) keep their own shelf, so each gets its own Show all.
         let singles_shelf = title.starts_with("Single") || title.starts_with("EP");
         let kind = if singles_shelf { "Single" } else { "Album" };
@@ -1242,7 +1243,7 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
         for card in arr(&carousel["contents"]).iter().filter_map(|i| two_row(&i["musicTwoRowItemRenderer"])) {
             match card.target {
                 Target::Album(_) => {
-                    let subtitle = [kind, me.name.as_str(), card.subtitle.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" • ");
+                    let subtitle = [kind, card.subtitle.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" • ");
                     let links = if card.links.is_empty() { vec![me.clone()] } else { card.links.clone() };
                     sink.push(Card { subtitle, links, ..card });
                 }
@@ -4147,6 +4148,29 @@ mod tests {
         let page = parse_artist(&v, "UCa").unwrap();
         assert_eq!(page.subscribers, Some(7_230_000));
         assert_eq!(page.monthly_audience, Some(68_500_000));
+    }
+
+    #[test]
+    fn artist_release_cards_show_the_kind_and_year_without_the_artist() {
+        let release = |subtitle: &str| json!({"musicTwoRowItemRenderer": {
+            "title": {"runs": [{"text": "Release"}]},
+            "subtitle": {"runs": [{"text": subtitle}]},
+            "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREbALBUM", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}
+        }});
+        let shelf = |title: &str, subtitle: &str| json!({"musicCarouselShelfRenderer": {"header": {"musicCarouselShelfBasicHeaderRenderer": {"title": {"runs": [{"text": title}]}}}, "contents": [release(subtitle)]}});
+        let v = json!({
+            "header": {"musicImmersiveHeaderRenderer": {"title": {"runs": [{"text": "Dream Theater"}]}}},
+            "contents": {"singleColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [
+                shelf("Albums", "2019"),
+                shelf("Singles", "2026"),
+            ]}}}}]}}
+        });
+        let page = parse_artist(&v, "UCartist").unwrap();
+        let me = Link { name: "Dream Theater".into(), id: Some("UCartist".into()) };
+        assert_eq!(page.albums.iter().map(|c| c.subtitle.as_str()).collect::<Vec<_>>(), ["Album • 2019"]);
+        assert_eq!(page.singles.iter().map(|c| c.subtitle.as_str()).collect::<Vec<_>>(), ["Single • 2026"]);
+        assert_eq!(page.albums[0].links, vec![me.clone()]);
+        assert_eq!(page.singles[0].links, vec![me]);
     }
 
     #[test]
