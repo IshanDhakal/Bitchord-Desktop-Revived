@@ -1071,7 +1071,7 @@ impl App {
             Resp::MusicVideo { song, video } => {
                 self.music_videos.insert(song, video);
             }
-            Resp::PlayError { generation, msg, offer_backup_at } => self.on_play_error(generation, msg, offer_backup_at),
+            Resp::PlayError { generation, msg, offer_backup_at, without_premium } => self.on_play_error(generation, msg, offer_backup_at, without_premium),
             Resp::AudioInfo { generation, info } => {
                 // The stream that answered may already have been skipped past.
                 if generation == self.generation {
@@ -1473,7 +1473,7 @@ impl App {
 
     /// A song couldn't play: skip it, or stop when skipping can't help. A bot-checked
     /// stream refused is the backup stream's to offer first.
-    fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
+    fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>, without_premium: bool) {
         if generation == self.generation {
             if super::connect::handle_local_play_error(self, generation) {
                 return;
@@ -1488,11 +1488,8 @@ impl App {
                 self.release_mix();
             }
             let title = self.current().map(|t| t.title.clone()).unwrap_or_default();
-            let reason = if msg.contains("age-restricted") || msg.contains("confirm your age") {
-                tr!("status-age-restricted").to_owned()
-            } else {
-                msg
-            };
+            let upload = self.current().is_some_and(crate::ytm::is_upload);
+            let reason = failure_reason(&msg, upload, without_premium && self.logged_in).to_owned();
             let has_next = !self.queue.at_end() && self.queue.index.is_some();
             // Skipping can't help when the account is the problem: the rest of
             // an album like this needs it too. Stop on the song instead.
@@ -1719,6 +1716,20 @@ fn close_upgrade_ask(asked: &mut Option<u64>, ask: u64, upgraded: bool) -> bool 
     !upgraded
 }
 
+/// Why a song didn't play, as its toast says it. Without Premium, YouTube answers for the
+/// account's own uploads as it does for a video that's gone ("Video unavailable"), so
+/// that's said as what it is: only for an upload, as a video that is gone says the same.
+/// `without_premium` is set only for that answer; an age restriction still says so.
+fn failure_reason(msg: &str, upload: bool, without_premium: bool) -> &str {
+    if msg.contains("age-restricted") || msg.contains("confirm your age") {
+        tr!("status-age-restricted")
+    } else if upload && without_premium {
+        tr!("status-upload-premium")
+    } else {
+        msg
+    }
+}
+
 /// When a song failed because of the account (Premium-only, or needs signing in),
 /// the message to show instead of skipping: the rest of an album like that fails the
 /// same way.
@@ -1735,7 +1746,33 @@ fn account_block(msg: &str, logged_in: bool) -> Option<&'static str> {
 
 #[cfg(test)]
 mod account_block_tests {
-    use super::account_block;
+    use super::{account_block, failure_reason};
+
+    #[test]
+    fn an_upload_without_premium_says_it_needs_premium() {
+        let gone = "[youtube] cy5_wOUTsfU: Video unavailable. This video is not available";
+        // An upload the account can't play without Premium: not "unavailable", nor a stop.
+        assert_eq!(failure_reason(gone, true, true), crate::tr!("status-upload-premium"));
+        assert!(account_block(gone, true).is_none());
+        // A song that's gone, or blocked here, keeps YouTube's words, Premium or not.
+        assert_eq!(failure_reason(gone, false, true), gone);
+        assert_eq!(failure_reason(gone, false, false), gone);
+        // An upload with Premium (or not known to be without it) failed for another reason.
+        assert_eq!(failure_reason(gone, true, false), gone);
+        assert_eq!(failure_reason("Sign in to confirm your age", false, false), crate::tr!("status-age-restricted"));
+    }
+
+    #[test]
+    fn an_upload_without_premium_keeps_other_reasons() {
+        // An age restriction says so, upload or not.
+        assert_eq!(failure_reason("LOGIN_REQUIRED: Sign in to confirm your age", true, true), crate::tr!("status-age-restricted"));
+        assert_eq!(failure_reason("This video is age-restricted", true, true), crate::tr!("status-age-restricted"));
+        // Rate limits, timeouts and network errors never set `without_premium` (backend `gone`),
+        // so they keep their own words.
+        for msg in ["HTTP status client error (429 Too Many Requests)", "operation timed out", "error sending request: connection reset"] {
+            assert_eq!(failure_reason(msg, true, false), msg);
+        }
+    }
 
     #[test]
     fn account_errors_stop_instead_of_skipping() {

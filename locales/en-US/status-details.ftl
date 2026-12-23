@@ -30,6 +30,7 @@ status-unsubscribe-failed = Couldn't unsubscribe
 status-removed-liked = Removed from liked songs
 status-download-already = Downloaded already
 status-age-restricted = it's age-restricted
+status-upload-premium = uploaded songs need YouTube Music Premium in this app for now
 # { $error } is why YouTube Music refused the removal.
 status-playlist-remove-failed = Couldn't remove from the playlist: { $error }
 # { $shown } is { $count } written short: "1.2M".

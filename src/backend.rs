@@ -686,8 +686,10 @@ pub enum Resp {
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
     Collaboration(ytm::Collaboration),
-    /// Playback for `generation` failed before reaching the audio engine.
-    PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration> },
+    /// Playback for `generation` failed before reaching the audio engine. `without_premium`:
+    /// no stream was found, and the signed-in account is known not to have Premium, which
+    /// the account's uploads need: what YouTube says of them then reads as any video gone.
+    PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration>, without_premium: bool },
     /// What `generation` is playing from a hi-res source (codec, rate, depth, size).
     AudioInfo { generation: u64, info: crate::hires::Info },
     /// Whether an upgrade for `generation` is preparing a playable copy, and when it
@@ -1651,7 +1653,7 @@ impl Backend {
                 Err(e) if e.is_panic() => {
                     log::error!("{what}: request panicked");
                     match (play_gen, subscribe) {
-                        (Some(generation), _) => Some(Resp::PlayError { generation, msg: tr!("backend-unexpected-reply").into(), offer_backup_at: None }),
+                        (Some(generation), _) => Some(Resp::PlayError { generation, msg: tr!("backend-unexpected-reply").into(), offer_backup_at: None, without_premium: false }),
                         (_, Some((channel_id, on))) => Some(Resp::Subscribed { channel_id, on, ok: false }),
                         _ => (!quiet).then(|| Resp::Error(format!("{what} failed: YouTube didn't respond properly"))),
                     }
@@ -2230,7 +2232,10 @@ impl Backend {
                     Ok(()) => return Ok(None),
                     Err(e) => {
                         log::warn!("play {video_id}: {e:#}");
-                        Resp::PlayError { generation, msg: format!("{e:#}"), offer_backup_at: None }
+                        // Only YouTube's "not available" answer, and only as the account that
+                        // asked: a switch since then has its own Premium, if any.
+                        let without_premium = gone(&e) && self.api.account().is_some() && self.not_premium_as_of(epoch);
+                        Resp::PlayError { generation, msg: format!("{e:#}"), offer_backup_at: None, without_premium }
                     }
                 },
                 Req::Prefetch { video_id, song_of, track } => {
@@ -3220,7 +3225,7 @@ impl Backend {
                             Some(failure) => (failure.reason, failure.offer_backup.then_some(at)),
                             None => (format!("decode: {e}"), None),
                         };
-                        let _ = tx.send(Resp::PlayError { generation, msg, offer_backup_at });
+                        let _ = tx.send(Resp::PlayError { generation, msg, offer_backup_at, without_premium: false });
                         wake();
                     }
                 },
@@ -4194,6 +4199,12 @@ impl Backend {
     /// wait: while a check is running, it's not known yet.
     fn known_not_premium(&self) -> bool {
         self.premium.try_lock().is_ok_and(|p| matches!(*p, Ok(false)))
+    }
+
+    /// [`Self::known_not_premium`], for the sign-in and channel of `epoch` only. A switch
+    /// changes the epoch before it forgets the old account's answer.
+    fn not_premium_as_of(&self, epoch: u64) -> bool {
+        self.premium.try_lock().is_ok_and(|p| matches!(*p, Ok(false)) && self.api.epoch() == epoch)
     }
 
     /// Premium accounts can stream signed-in web player URLs without a PO token.
@@ -5379,6 +5390,17 @@ fn not_available(e: &anyhow::Error) -> bool {
     e.downcast_ref::<innertube::Refused>().is_some_and(|r| matches!(r.status.as_str(), "ERROR" | "UNPLAYABLE"))
 }
 
+/// YouTube said the video isn't there: the player's own "not available" refusal, or
+/// yt-dlp's "Video unavailable". Without Premium, the account's uploads get this answer
+/// (#455). Not a timeout, a rate limit, a proxy or any other failure.
+fn gone(e: &anyhow::Error) -> bool {
+    not_available(e)
+        || e.chain().any(|c| {
+            let m = c.to_string();
+            m.contains("Video unavailable") || m.contains("This video is not available") || m.contains("This video is unavailable")
+        })
+}
+
 /// The release feed without its repeats, in its own order.
 fn distinct_releases(albums: Vec<Card>) -> Vec<Card> {
     let mut seen = std::collections::HashSet::new();
@@ -5618,6 +5640,18 @@ mod resolve_tests {
         assert!(needs_account(&premium));
         // Only the player's own answer, not an error that reads like one.
         assert!(!not_available(&anyhow::anyhow!("ERROR: This video is not available")));
+    }
+
+    #[test]
+    fn only_youtubes_not_available_answer_counts_as_gone() {
+        assert!(gone(&refused("ERROR", "This video is not available").context("visionOS player")));
+        assert!(gone(&anyhow::anyhow!("ERROR: [youtube] cy5_wOUTsfU: Video unavailable. This video is not available")));
+        // Other failures keep their own words, even for an upload without Premium.
+        assert!(!gone(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
+        assert!(!gone(&anyhow::anyhow!("HTTP status client error (429 Too Many Requests)")));
+        assert!(!gone(&anyhow::anyhow!("operation timed out")));
+        assert!(!gone(&anyhow::anyhow!("tunnel error: proxy authorization required")));
+        assert!(!gone(&anyhow::anyhow!("ERROR: [youtube] x: n challenge solving failed")));
     }
 
     /// Read-only, signed in to an account with a podcast added by RSS (NPR's Planet

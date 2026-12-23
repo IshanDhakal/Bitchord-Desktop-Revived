@@ -1970,7 +1970,7 @@ fn upload_rows(shelf: &Value) -> Vec<Track> {
 /// An uploaded song's row. Some may name the song only in their menu (Play next, Add to
 /// queue), which is where ytmusicapi reads it from.
 fn upload_row(r: &Value) -> Option<Track> {
-    list_item(r).or_else(|| {
+    let t = list_item(r).or_else(|| {
         let id = arr(&r["menu"]["menuRenderer"]["items"]).iter().find_map(|i| {
             let queued = &i["menuServiceItemRenderer"]["serviceEndpoint"]["queueAddEndpoint"]["queueTarget"]["videoId"];
             queued.as_str().or_else(|| i["menuNavigationItemRenderer"]["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str())
@@ -1978,7 +1978,25 @@ fn upload_row(r: &Value) -> Option<Track> {
         let mut r = r.clone();
         r["playlistItemData"] = json!({ "videoId": id });
         list_item(&r)
-    })
+    })?;
+    // The menu's Delete asks first, then deletes it by this.
+    let entity = arr(&r["menu"]["menuRenderer"]["items"]).iter().find_map(|i| {
+        let confirm = &i["menuNavigationItemRenderer"]["navigationEndpoint"]["confirmDialogEndpoint"]["content"]["confirmDialogRenderer"];
+        confirm["confirmButton"]["buttonRenderer"]["command"]["musicDeletePrivatelyOwnedEntityCommand"]["entityId"].as_str()
+    });
+    if let Some(e) = entity {
+        UPLOAD_ENTITIES.lock().unwrap().insert(t.id.clone(), e.to_owned());
+    }
+    Some(t)
+}
+
+/// What deletes each uploaded song from the account (video ID → its entity), as the
+/// uploads last listed them.
+static UPLOAD_ENTITIES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// One of the uploads last listed, by its video ID.
+pub fn upload_entity(video_id: &str) -> Option<String> {
+    UPLOAD_ENTITIES.lock().unwrap().get(video_id).cloned()
 }
 
 fn is_year(s: &str) -> bool {
@@ -3215,6 +3233,13 @@ pub fn uploaded(id: &str) -> bool {
     upload_kind(id).is_some()
 }
 
+/// One of the account's uploaded songs: its artist or album link opens an uploads page,
+/// or the uploads last listed have it. A song's video ID alone doesn't tell.
+pub fn is_upload(t: &Track) -> bool {
+    let ids = || t.artists.iter().filter_map(|a| a.id.as_deref()).chain(t.album.as_ref().and_then(|a| a.id.as_deref()));
+    ids().any(uploaded) || upload_entity(&t.id).is_some()
+}
+
 /// An uploaded song's artist or album run, read as the artist or album it names.
 fn upload_page(run: &Value) -> Option<&'static str> {
     upload_kind(run["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?)
@@ -4118,6 +4143,21 @@ mod tests {
         // Those pages open in the app; Library › Uploads' own tabs aren't one of them.
         assert!(uploaded(ARTIST) && uploaded(ALBUM));
         assert!(!uploaded("FEmusic_library_privately_owned_tracks") && !uploaded("MPREb_54uxDZG0XOp"));
+    }
+
+    #[test]
+    fn an_upload_is_told_by_its_links_or_the_uploads_list() {
+        let t = list_item(&row(UPLOAD_ROW)).unwrap();
+        assert!(is_upload(&t));
+        // Its album's link alone, as one saved with only that has it.
+        assert!(is_upload(&Track { artists: vec![Link { name: "Coldplay".into(), id: None }], ..t.clone() }));
+        // Listed in Library › Uploads, though no link says so.
+        UPLOAD_ENTITIES.lock().unwrap().insert("listed_upload".into(), "t_po_X".into());
+        assert!(is_upload(&Track { id: "listed_upload".into(), ..Default::default() }));
+        // A song like any other, gone or not: its links lead to YouTube Music's own pages.
+        let song = Track { id: "not_an_upload".into(), artists: vec![Link { name: "Coldplay".into(), id: Some("UCDPM_n1atn2ijUwHd0NNRQw".into()) }], album: Some(Link { name: "Ghost Stories".into(), id: Some("MPREb_54uxDZG0XOp".into()) }), ..Default::default() };
+        assert!(!is_upload(&song));
+        assert!(!is_upload(&Track { id: "bare".into(), ..Default::default() }));
     }
 
     // An uploaded album's page as ytmusicapi reads one (not checked against a live answer):
