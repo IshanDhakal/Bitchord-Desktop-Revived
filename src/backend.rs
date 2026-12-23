@@ -2036,7 +2036,7 @@ impl Backend {
                         Ok(())
                     })
                     .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                    .unwrap_or_else(|e| Err(anyhow::Error::new(std::io::Error::other(e))));
                     match saved {
                         Ok(()) => Resp::CustomLyricsSaved { video_id, lyrics: set, edit },
                         Err(e) => {

@@ -501,7 +501,7 @@ impl RecentEdits {
                 }
             }
             for v in video_ids {
-                if !r.videos_of.values().any(|other| *other == v) {
+                if !r.videos_of.values().any(|other| *other == *v) {
                     r.video_ids.remove(v);
                 }
             }

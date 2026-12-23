@@ -1970,6 +1970,8 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     let mut x = rect.left() + 10.0;
     let cy = rect.center().y;
+    // A hidden song reads faded: its cover under a scrim, its texts dimmed to 45%.
+    let opacity = if o.hidden { 0.45 } else { 1.0 };
     if let Some(on) = o.selected {
         checkbox(ui, base.id.with("pick"), pos2(x + 10.0, cy), on, resp.hovered(), resp.is_pointer_button_down_on());
         x += 30.0;
@@ -1990,8 +1992,6 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     } else {
         let img = Rect::from_min_size(pos2(x, cy - 20.0), Vec2::splat(40.0));
         let tr = theme::thumb_radius();
-        // A hidden song reads faded: its cover under a scrim, its texts dimmed to 45%.
-        let opacity = if o.hidden { 0.45 } else { 1.0 };
         paint_cover(ui, img, &t.thumbs, tr, 1.0);
         if o.hidden {
             ui.painter().rect_filled(img, tr, theme::panel(1.0 - opacity));

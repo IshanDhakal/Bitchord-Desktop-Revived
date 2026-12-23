@@ -271,7 +271,7 @@ mod tests {
         fn remove_string(&mut self, key: &str) {
             self.0.remove(key);
         }
-        fn flush(&self) {}
+        fn flush(&mut self) {}
     }
 
     #[test]

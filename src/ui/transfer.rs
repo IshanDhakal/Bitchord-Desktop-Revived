@@ -1060,7 +1060,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     stat_row(ui, &stats, accent);
     ui.add_space(16.0);
     if !app.xfer.pending.is_empty() {
-        dim(ui, tr!("transfer-batch-pending", count = app.xfer.pending.len()));
+        dim(ui, &tr!("transfer-batch-pending", count = app.xfer.pending.len()));
         ui.add_space(8.0);
     }
     if check {
