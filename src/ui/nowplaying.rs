@@ -1603,7 +1603,8 @@ fn canvas_backdrop(app: &mut App, ui: &mut Ui, rect: Rect) {
         uv,
         color: Color32::from_white_alpha((a * 255.0).round().clamp(0.0, 255.0) as u8),
     };
-    let mut mesh = egui::epaint::Mesh::default();
+    // the clip's own texture, not the font atlas the default mesh samples
+    let mut mesh = egui::epaint::Mesh::with_texture(sprite.id);
     let i0 = mesh.vertices.len() as u32;
     mesh.vertices.push(v(full.min, uv.min, a(0.0)));
     mesh.vertices.push(v(pos2(full.right(), full.top()), pos2(uv.right(), uv.top()), a(0.0)));
