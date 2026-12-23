@@ -1295,6 +1295,8 @@ pub struct App {
     palette: palette::Palette,
     actions: Vec<Action>,
     dialog: Option<Dialog>,
+    /// What the Add to playlist dialog's Done sent, until YouTube Music answers.
+    done_adds: dialogs::DoneAdds,
     /// Home sections hidden from their ⋮ menu, by their title as shown.
     hidden_home: Vec<String>,
     share_pending: Option<String>,
@@ -1842,6 +1844,7 @@ impl App {
             palette: Default::default(),
             actions: Vec::new(),
             dialog: None,
+            done_adds: Default::default(),
             hidden_home: get("hidden_home_sections").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
             share_pending: None,
             smoke: None,

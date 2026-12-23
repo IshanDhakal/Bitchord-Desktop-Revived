@@ -595,7 +595,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     app.actions.push(Action::Like(t, true));
                     app.toast(tr!("status-added-liked"));
                 }
-                Some((playlist_id, t)) => app.backend.request(Req::AddToPlaylist { playlist_id, tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask, ask: None }),
+                Some((playlist_id, t)) => app.backend.request(Req::AddToPlaylist { playlist_id, tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask, done: false }),
                 None => {}
             }
         });

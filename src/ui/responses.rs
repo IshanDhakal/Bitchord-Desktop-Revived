@@ -831,18 +831,25 @@ impl App {
                 });
                 self.go(Page::Playlist(id));
             }
-            Resp::PlaylistChanged { id, message, seq } => self.on_playlist_changed(id, message, seq),
-            Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
-            Resp::AddFailed { id, video_ids, error, ask } => {
-                // Ticked in the Add to playlist dialog: not after all — but only while
-                // this edit owns the tick. An older add's failure leaves a newer picker's
-                // tick as the listener left it; its error still shows.
+            Resp::PlaylistChanged { id, message, seq } => {
+                // Done's toast told of its own adds already.
+                let quiet = message == "status-playlist-added" && self.done_adds.answered_playlist(&id);
+                self.on_playlist_changed(id, message, seq, !quiet);
+            }
+            Resp::AlreadyInPlaylist { id, tracks, done } => {
+                let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                let from_done = done && self.done_adds.answered(&id, &video_ids);
+                self.already_in_playlist(id, tracks, from_done);
+            }
+            Resp::AddFailed { id, video_ids, error, done } => {
+                if done {
+                    self.done_adds.answered(&id, &video_ids);
+                }
+                // Ticked in the Add to playlist dialog: not after all.
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && tracks.iter().any(|t| video_ids.contains(&t.id))
-                    && ask.is_some_and(|ask| ticks.owns_add(&id, ask))
                 {
-                    ticks.on.remove(&id);
-                    ticks.clear_add(&id);
+                    ticks.take_out(&id);
                 }
                 self.toast(error);
             }
@@ -874,7 +881,6 @@ impl App {
                     && let Some(Dialog::PickPlaylist { ticks, .. }) = &mut self.dialog
                 {
                     ticks.put_back(&id);
-                    ticks.clear_add(&id);
                 }
                 self.removal_failed_result(&id, &video_ids, seq);
                 self.removal_failed(&id, &set_ids);
@@ -1295,7 +1301,9 @@ impl App {
 
     /// A playlist was edited, added to, removed from, saved or deleted; `message` is the
     /// locale id that says which. `seq`: for a removal that succeeded, its edit number.
-    fn on_playlist_changed(&mut self, id: String, message: &'static str, seq: Option<u64>) {
+    /// `show_toast`: false for an add the Add to playlist dialog's Done sent — its own
+    /// toast already told of it.
+    fn on_playlist_changed(&mut self, id: String, message: &'static str, seq: Option<u64>, show_toast: bool) {
         self.request_library();
         // A sort taken waits on, for the reload in its order; anything else ends it.
         match self.sorting.get_mut(&id) {
@@ -1323,6 +1331,9 @@ impl App {
             if self.lists.known(&id) {
                 self.load_list(&id, false, true);
             }
+        }
+        if !show_toast {
+            return;
         }
         // These the toast said when they were made (and another now would take an Undo's place).
         if !matches!(message, "status-removed-playlist" | "status-playlist-deleted") {
@@ -1373,10 +1384,9 @@ impl App {
     /// Signed in or out: what belonged to the last account goes, and the new one's home,
     /// library and likes load.
     fn on_logged_in(&mut self, v: bool, now: f64) {
-        // A question about adding to a playlist was the last account's: it isn't asked as this one.
-        if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. })) {
-            self.dialog = None;
-        }
+        // Picks of its playlists were the last account's: they aren't made or asked about
+        // as this one.
+        super::dialogs::forget_account(&mut self.dialog, &mut self.done_adds);
         // The listening is the account's own: what was listened to as the last one (or
         // signed out) stays that scope's, and the new scope's store takes over — fresh
         // for an account's first sign-in here, so its own history and likes seed the

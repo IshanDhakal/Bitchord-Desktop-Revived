@@ -219,7 +219,6 @@ impl App {
                     && tracks.first().is_some_and(|x| rows.iter().any(|t| t.track.id == x.id))
                 {
                     ticks.put_back(&id);
-                    ticks.clear_add(&id);
                 }
                 self.lists.put_back(&id, rows);
                 self.after_put_back(&id);
@@ -278,13 +277,6 @@ impl App {
             if self.removal_intents.get(&key) == Some(&seq) {
                 self.removal_intents.remove(&key);
             }
-        }
-    }
-
-    /// A newer add of these songs replaces any removal intent for them.
-    pub(super) fn clear_removal_intents(&mut self, id: &str, video_ids: &[String]) {
-        for video_id in video_ids {
-            self.removal_intents.remove(&(id.to_owned(), video_id.clone()));
         }
     }
 

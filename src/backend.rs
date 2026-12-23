@@ -171,7 +171,8 @@ pub enum Req {
     CreatePlaylist { title: String, video_ids: Vec<String> },
     /// `cover`: its picture changed too.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
-    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates, ask: Option<u64> },
+    /// `done`: the Add to playlist dialog's Done sent it.
+    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates, done: bool },
     /// Which of the account's playlists have the song, for the Add to playlist dialog's ticks.
     PlaylistsWith(String),
     /// `(videoId, setVideoId)` entries to take out of the playlist (a song without its
@@ -581,10 +582,12 @@ pub enum Resp {
     PlaylistCreated { id: String, songs: usize },
     PlaylistChanged { id: String, message: &'static str, seq: Option<u64> },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
-    AlreadyInPlaylist { id: String, tracks: Vec<Track> },
+    /// `done`, here and in `AddFailed`: an answer to an add the Add to playlist dialog's
+    /// Done sent.
+    AlreadyInPlaylist { id: String, tracks: Vec<Track>, done: bool },
     /// Songs (`video_ids`) weren't added to this playlist. The Add to playlist dialog's
-    /// tick for it comes off. `ask`: the dialog edit that asked, when one did.
-    AddFailed { id: String, video_ids: Vec<String>, error: String, ask: Option<u64> },
+    /// tick for it comes off.
+    AddFailed { id: String, video_ids: Vec<String>, error: String, done: bool },
     /// Songs (`video_ids`) weren't taken out of this playlist, though they've left it here
     /// already. `set_ids`: their entries, whose hiding here is given up. `seq`: the picker
     /// edit that asked for the removal.
@@ -2138,21 +2141,21 @@ impl Backend {
                     }
                     Resp::PlaylistChanged { id, message: "status-playlist-updated", seq: None }
                 }
-                Req::AddToPlaylist { playlist_id, tracks, duplicates, ask } => {
+                Req::AddToPlaylist { playlist_id, tracks, duplicates, done } => {
                     // One at a time with the removals: this completing first is what keeps
                     // an untick behind it from landing before it. The request runs as the
                     // sign-in and channel that asked, not one picked while it waited.
                     let _edits = playlist_edits(&playlist_id).lock_owned().await;
                     let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
                     let Some(account) = account else {
-                        return Ok(Some(Resp::AddFailed { id: playlist_id, video_ids, error: tr!("status-playlist-add-failed", error = "sign in first".to_owned()), ask }));
+                        return Ok(Some(Resp::AddFailed { id: playlist_id, video_ids, error: tr!("status-playlist-add-failed", error = "sign in first".to_owned()), done }));
                     };
                     match ytm::add_videos_as(api, &account, &playlist_id, &video_ids, duplicates).await {
                         Ok(true) => Resp::PlaylistChanged { id: playlist_id, message: "status-playlist-added", seq: None },
-                        Ok(false) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
+                        Ok(false) => Resp::AlreadyInPlaylist { id: playlist_id, tracks, done },
                         Err(e) => {
                             log::warn!("adding to playlist {playlist_id}: {e:#}");
-                            Resp::AddFailed { id: playlist_id, video_ids, error: tr!("status-playlist-add-failed", error = e.to_string()), ask }
+                            Resp::AddFailed { id: playlist_id, video_ids, error: tr!("status-playlist-add-failed", error = e.to_string()), done }
                         }
                     }
                 }
