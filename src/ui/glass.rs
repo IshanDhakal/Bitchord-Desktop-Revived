@@ -566,6 +566,15 @@ fn morphing<R>(ui: &mut Ui, s: &Morph, now: f64, contents: impl FnOnce(&mut Ui) 
         ui.set_opacity(opacity);
         out
     }, origin, scale);
+    if scale < 0.9995 {
+        // The rows paint under the scale but their hit rectangles sit where they
+        // laid out full-size, so a press near a drawn edge would reach its
+        // neighbour — a card still growing has nothing settled to press. A quiet
+        // click target over the whole laid-out area takes the press until the
+        // rows stand where they hit; laid out last, it is the one on top. It
+        // never closes the menu: the press lands inside the popup either way.
+        ui.interact(ui.min_rect(), ui.scope_id().with("morph-shield"), egui::Sense::click());
+    }
     if now - s.opened < (0.55 * k) as f64 {
         ui.ctx().request_repaint();
     }
