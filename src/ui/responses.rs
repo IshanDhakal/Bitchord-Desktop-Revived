@@ -596,9 +596,11 @@ impl App {
                     _ => format!("Uploaded {}; failed: {}", songs(done), failed.join(", ")),
                 });
             }
-            Resp::Lyrics { video_id, lyrics } => {
+            Resp::Lyrics { video_id, lyrics, custom, edit } => {
                 self.lyrics_ask.got(&video_id);
-                if self.shown().is_some_and(|t| t.id == video_id) {
+                // A look already on its way when custom lyrics were saved or reset comes
+                // back from before: it must not replace what the user picked or reset.
+                if self.shown().is_some_and(|t| t.id == video_id) && self.lyric_edits.current(&video_id, edit) {
                     let available = self.lyric_prefs.available(&lyrics);
                     let shown = self.lyric_prefs.choose(&video_id, &lyrics);
                     let missing: Vec<&str> = self.lyric_prefs.order.iter().filter(|(p, on)| *on && !available.contains(p)).map(|(p, _)| p.key()).collect();
@@ -611,7 +613,35 @@ impl App {
                         missing.join(", ")
                     );
                     self.lyrics = Some((video_id, lyrics));
+                    self.lyrics_custom = custom;
                 }
+            }
+            Resp::ManualLyricsSearch { video_id, generation, results } => {
+                if let Some(Dialog::ManualLyrics(d)) = &mut self.dialog
+                    && d.video_id == video_id
+                    && d.generation == generation
+                {
+                    d.searching = false;
+                    d.results = Some(results);
+                }
+            }
+            Resp::CustomLyricsSaved { video_id, lyrics, edit } => {
+                // A reset or save made after this one stands.
+                if !self.lyric_edits.current(&video_id, edit) {
+                    return;
+                }
+                if self.shown().is_some_and(|t| t.id == video_id.as_str()) {
+                    self.lyrics = Some((video_id, lyrics));
+                    self.lyrics_custom = true;
+                    self.lyrics_extras = None;
+                    // The picked lyrics may share a source key with what was shown before,
+                    // so the ask has to be forgotten for them to be asked for again, and an
+                    // answer still on its way for the old ones must not land on these.
+                    self.extras_asked = None;
+                    self.lyrics_extras_gen += 1;
+                    self.lyric_view.reset();
+                }
+                self.toast(tr!("toast-lyrics-saved"));
             }
             Resp::CommentsPage { token, page } => super::comments::on_page(&token, page),
             Resp::Segments { video_id, segments } => {
@@ -620,8 +650,10 @@ impl App {
                     self.segments = Some((video_id, segments));
                 }
             }
-            Resp::LyricsExtras { video_id, source, target, extras } => {
-                if self.shown().is_some_and(|t| t.id == video_id) {
+            Resp::LyricsExtras { video_id, source, target, extras, generation } => {
+                // The lyrics may have been picked anew (or reset) while this was on its
+                // way, so an answer about the ones shown before is dropped.
+                if self.shown().is_some_and(|t| t.id == video_id) && generation == self.lyrics_extras_gen {
                     self.lyrics_extras = Some(std::sync::Arc::new((video_id, source, target, extras)));
                 }
             }

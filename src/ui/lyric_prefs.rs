@@ -110,7 +110,7 @@ impl Prefs {
             song_offsets: get("lyric_song_offsets").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             pins: get("lyric_pins")
                 .and_then(|s| serde_json::from_str::<HashMap<String, String>>(&s).ok())
-                .map(|m| m.into_iter().filter_map(|(k, v)| Provider::from_key(&v).map(|p| (k, p))).collect())
+                .map(|m| m.into_iter().filter_map(|(k, v)| Provider::from_pin_key(&v).map(|p| (k, p))).collect())
                 .unwrap_or_default(),
         }
     }
@@ -131,9 +131,11 @@ impl Prefs {
     }
 
     /// Sources that have lyrics for this song, in the listener's order (switched-off ones
-    /// left out). This is what the source counter counts through.
+    /// left out), then local-file lyrics: never in the listener's order, so they show
+    /// after every source that is. This is what the source counter counts through.
     pub fn available(&self, set: &LyricsSet) -> Vec<Provider> {
-        self.order.iter().filter(|(p, on)| *on && set.get(*p).is_some_and(usable)).map(|(p, _)| *p).collect()
+        let extra = [Provider::LocalSynced, Provider::LocalPlain].into_iter().filter(|p| set.get(*p).is_some_and(usable));
+        self.order.iter().filter(|(p, on)| *on && set.get(*p).is_some_and(usable)).map(|(p, _)| *p).chain(extra).collect()
     }
 
     /// The source to show: the song's pick when it has lyrics, else the first in the

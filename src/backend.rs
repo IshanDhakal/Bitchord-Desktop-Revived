@@ -108,11 +108,21 @@ pub enum Req {
     ExportPlaylist { id: String, title: String, format: crate::playlist_export::Format },
     /// Take one song's file out of the downloads folder, with its index entry.
     Delete { track: Track },
-    Lyrics(Track),
+    /// A song's lyrics. `edit`: the newest custom-lyrics edit the song had when asked
+    /// (see `lyrics_edit`), given back so a late answer doesn't undo a newer one.
+    Lyrics { track: Track, edit: u64 },
+    /// Manual lyrics search with user-supplied metadata (`generation` matches the response).
+    ManualLyricsSearch { video_id: String, title: String, artist: String, album: Option<String>, duration: Option<u32>, generation: u64 },
+    /// Save user-chosen or imported lyrics for a track. `edit` orders it among the song's
+    /// other saves and resets: an older one finishing later doesn't undo it.
+    SaveCustomLyrics { video_id: String, lyrics: lyrics::Lyrics, edit: u64 },
+    /// Clear saved custom lyrics for a track and re-fetch automatic lyrics (`edit` as above).
+    ClearCustomLyrics { track: Track, edit: u64 },
     /// SponsorBlock's parts of a video to skip.
     Segments { video_id: String },
-    /// Romanization and translation for the lyric lines of one source.
-    LyricsExtras { video_id: String, source: String, lines: Vec<String>, lang: Option<String>, target: String },
+    /// Romanization and translation for the lyric lines of one source. `generation` comes
+    /// back with the answer, so one about lines the lyrics no longer are is never shown.
+    LyricsExtras { video_id: String, source: String, lines: Vec<String>, lang: Option<String>, target: String, generation: u64 },
     /// Process cover art for the background; `key` is echoed back. `None`: the song has
     /// no cover (answered at once, with none).
     Art { key: String, url: Option<String> },
@@ -229,7 +239,7 @@ impl Req {
             Req::Download { .. } | Req::DownloadMany { .. } => tr!("settings-download"),
             Req::ExportPlaylist { .. } => tr!("dialog-export-playlist"),
             Req::Delete { .. } => tr!("widget-delete-download"),
-            Req::Lyrics(_) => tr!("settings-lyrics"),
+            Req::Lyrics { .. } | Req::ManualLyricsSearch { .. } | Req::SaveCustomLyrics { .. } | Req::ClearCustomLyrics { .. } => tr!("settings-lyrics"),
             Req::Segments { .. } => "SponsorBlock",
             Req::LyricsExtras { .. } => tr!("settings-translation"),
             Req::Art { .. } => "Art",
@@ -264,8 +274,31 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics { .. } | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
     }
+}
+
+/// The newest custom-lyrics edit (a save or reset) each song has had this run, so one that
+/// finishes after a newer one doesn't undo it.
+static LYRICS_EDITS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+
+fn lyrics_edits() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
+    LYRICS_EDITS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Note `edit` as `video_id`'s newest, unless a newer one came first (false).
+fn newest_edit(edits: &mut Option<std::collections::HashMap<String, u64>>, video_id: &str, edit: u64) -> bool {
+    let edits = edits.get_or_insert_default();
+    if edits.get(video_id).is_some_and(|&newest| newest > edit) {
+        return false;
+    }
+    edits.insert(video_id.to_owned(), edit);
+    true
+}
+
+/// `video_id`'s newest lyrics edit (save or reset), to tell later whether one came since.
+fn lyrics_edit_now(edits: &Option<std::collections::HashMap<String, u64>>, video_id: &str) -> Option<u64> {
+    edits.as_ref().and_then(|e| e.get(video_id)).copied()
 }
 
 /// What a link is looked up for.
@@ -556,11 +589,16 @@ pub enum Resp {
     /// More than `LARGE_DOWNLOAD` songs (`count`) aren't downloaded yet: asked before
     /// sending the same `Req::DownloadMany` again, `confirmed`.
     ConfirmDownload { target: Option<Target>, title: String, tracks: Vec<Track>, count: usize },
-    /// Every source's lyrics for a song (empty when nobody has them).
-    Lyrics { video_id: String, lyrics: std::sync::Arc<LyricsSet> },
+    /// Every source's lyrics for a song (empty when nobody has them). `custom`: saved by the
+    /// user. `edit`: the request's, older than the song's newest edit when it's out of date.
+    Lyrics { video_id: String, lyrics: std::sync::Arc<LyricsSet>, custom: bool, edit: u64 },
+    /// Results of a manual lyrics search (`generation` matches the request).
+    ManualLyricsSearch { video_id: String, generation: u64, results: Result<LyricsSet, String> },
+    /// User-chosen or imported lyrics saved for `video_id` (`edit`: the request's).
+    CustomLyricsSaved { video_id: String, lyrics: std::sync::Arc<LyricsSet>, edit: u64 },
     Segments { video_id: String, segments: Vec<crate::sponsorblock::Segment> },
     /// Romanization/translation for one source's lines, arriving after them.
-    LyricsExtras { video_id: String, source: String, target: String, extras: crate::translate::Extras },
+    LyricsExtras { video_id: String, source: String, target: String, extras: crate::translate::Extras, generation: u64 },
     /// `None`: there's no cover to take colours from (the song has none, or it couldn't
     /// be fetched). `url` is what was asked for, so a caller caching by it can tell a
     /// stale answer from a fresh one.
@@ -1942,9 +1980,61 @@ impl Backend {
                     Resp::SongRating { video_id, round, rating }
                 }
                 Req::Upload(files) => self.upload(&files).await?,
-                Req::Lyrics(track) => {
+                Req::Lyrics { track, edit } => {
                     let video_id = track.id.clone();
-                    Resp::Lyrics { lyrics: self.lyrics_for(&track).await, video_id }
+                    let (lyrics, custom) = self.lyrics_for(&track).await;
+                    Resp::Lyrics { lyrics, video_id, custom, edit }
+                }
+                Req::ManualLyricsSearch { video_id, title, artist, album, duration, generation } => {
+                    let results = self.lyrics.search_manual(&video_id, &title, &artist, album.as_deref(), duration).await.map_err(|e| {
+                        log::warn!("manual lyrics search for {video_id}: {e:#}");
+                        crate::tr!("dialog-lyrics-search-failed").to_owned()
+                    });
+                    Resp::ManualLyricsSearch { video_id, generation, results }
+                }
+                Req::SaveCustomLyrics { video_id, lyrics, edit } => {
+                    let set = std::sync::Arc::new(LyricsSet { sources: vec![lyrics] });
+                    let (store, id, keep) = (self.lyrics.clone(), video_id.clone(), set.clone());
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        // Held to the end, so a reset or save after it waits its turn.
+                        let mut edits = lyrics_edits();
+                        if !newest_edit(&mut edits, &id, edit) {
+                            return Ok(());
+                        }
+                        store.save_custom(&id, &keep)?;
+                        store.invalidate_recent(&id);
+                        Ok(())
+                    })
+                    .await??;
+                    Resp::CustomLyricsSaved { video_id, lyrics: set, edit }
+                }
+                Req::ClearCustomLyrics { track, edit } => {
+                    let (store, id) = (self.lyrics.clone(), track.id.clone());
+                    let cleared = tokio::task::spawn_blocking(move || {
+                        let mut edits = lyrics_edits();
+                        if !newest_edit(&mut edits, &id, edit) {
+                            return Ok(false);
+                        }
+                        store.clear_custom(&id)?;
+                        store.invalidate_recent(&id);
+                        Ok(true)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                    match cleared {
+                        // A newer save or reset came first: this one's answer is out of date.
+                        Ok(false) => Resp::Lyrics { video_id: track.id, lyrics: Default::default(), custom: false, edit },
+                        Err(e) => {
+                            log::warn!("couldn't clear the custom lyrics of {}: {e}", track.id);
+                            let _ = self.tx.send(Resp::Error(crate::tr!("toast-lyrics-reset-failed").to_owned()));
+                            let (lyrics, custom) = self.lyrics_for(&track).await;
+                            Resp::Lyrics { video_id: track.id, lyrics, custom, edit }
+                        }
+                        Ok(true) => {
+                            let set = self.fetch_lyrics_fresh(&track).await;
+                            Resp::Lyrics { video_id: track.id, lyrics: set, custom: false, edit }
+                        }
+                    }
                 }
                 Req::Comments { video_id } => {
                     let page = ytm::comments(api, &video_id, me).await.map(|p| p.unwrap_or_else(|| serde_json::json!({ "commentsOff": true })));
@@ -1972,10 +2062,10 @@ impl Backend {
                     let segments = crate::sponsorblock::segments(&self.http(), &video_id).await?;
                     Resp::Segments { video_id, segments }
                 }
-                Req::LyricsExtras { video_id, source, lines, lang, target } => {
+                Req::LyricsExtras { video_id, source, lines, lang, target, generation } => {
                     let key = format!("{video_id}_{source}");
                     let Some(extras) = self.translate.extras(&key, &lines, lang.as_deref(), &target).await else { return Ok(None) };
-                    Resp::LyricsExtras { video_id, source, target, extras }
+                    Resp::LyricsExtras { video_id, source, target, extras, generation }
                 }
                 Req::Art { key, url } => {
                     // Kept for the answer: a page caching its colours needs to know
@@ -2662,7 +2752,26 @@ impl Backend {
         Ok(())
     }
 
-    async fn lyrics_for(&self, t: &Track) -> std::sync::Arc<LyricsSet> {
+    /// A song's lyrics and whether they are user-saved custom lyrics. Custom lyrics come
+    /// back as they were saved; otherwise every source's lyrics are looked up.
+    async fn lyrics_for(&self, t: &Track) -> (std::sync::Arc<LyricsSet>, bool) {
+        let custom = tokio::task::spawn_blocking({
+            let store = self.lyrics.clone();
+            let id = t.id.clone();
+            move || store.load_custom(&id)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(custom) = custom.filter(|s| !s.sources.is_empty()) {
+            return (std::sync::Arc::new(custom), true);
+        }
+        (self.fetch_lyrics_fresh(t).await, false)
+    }
+
+    /// Every source's lyrics for a song: the outside providers and the playing video's
+    /// own sources, looked up fresh.
+    async fn fetch_lyrics_fresh(&self, t: &Track) -> std::sync::Arc<LyricsSet> {
         let artist = t.artist_line();
         let (bare_song, main_artist) = crate::ytm::lyrics_names(t);
         // The playing video's own sources, alongside the outside ones: its captions
@@ -3569,7 +3678,7 @@ impl Backend {
             return Ok(false);
         }
         // Its lyrics too, for offline: before the next song, so a long run doesn't pile them up.
-        let found = self.lyrics_for(&song).await.sources.len();
+        let found = self.lyrics_for(&song).await.0.sources.len();
         log::info!("download {}: lyrics from {found} source(s) kept", song.id);
         Ok(true)
     }
@@ -5911,5 +6020,30 @@ mod source_upgrade_tests {
         // JioSaavn needs no setup, so its row is a runnable fallback on its own.
         let jiosaavn = [(MusicSource::JioSaavn, true), (MusicSource::Youtube, false)];
         assert!(has_runnable_fallback_after(false, &jiosaavn, &[], false));
+    }
+}
+
+#[cfg(test)]
+mod lyrics_edit_tests {
+    use super::*;
+
+    /// A background look started before a reset (or save) doesn't write after it.
+    #[test]
+    fn a_look_started_before_a_newer_edit_is_stale() {
+        let mut edits = None;
+        // A look starts with no edits yet, and finishes with none: it writes.
+        let started = lyrics_edit_now(&edits, "v");
+        assert_eq!(lyrics_edit_now(&edits, "v"), started);
+        // Custom lyrics saved (1) and then cleared (2) while it looked: it doesn't.
+        assert!(newest_edit(&mut edits, "v", 1));
+        assert!(newest_edit(&mut edits, "v", 2));
+        assert_ne!(lyrics_edit_now(&edits, "v"), started);
+        // A look started after the reset writes, and another song's edits don't count.
+        let started = lyrics_edit_now(&edits, "v");
+        assert!(newest_edit(&mut edits, "w", 3));
+        assert_eq!(lyrics_edit_now(&edits, "v"), started);
+        // An older edit arriving late changes nothing.
+        assert!(!newest_edit(&mut edits, "v", 1));
+        assert_eq!(lyrics_edit_now(&edits, "v"), started);
     }
 }
