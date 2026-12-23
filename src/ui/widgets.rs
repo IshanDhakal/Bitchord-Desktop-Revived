@@ -1379,9 +1379,7 @@ pub fn menu_submenu(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui)) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(need), 34.0), Sense::click());
     let response = named(response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     // A row that opens a flyout stays lit while it's open, and isn't picked itself.
-    let flyout = egui::containers::menu::SubMenu::id_from_widget_id(response.id);
-    let open = egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(flyout));
-    let lit = response.hovered() || open;
+    let lit = response.hovered() || submenu_open(ui, &response);
     if lit {
         ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.12));
     }
@@ -1389,6 +1387,16 @@ pub fn menu_submenu(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui)) {
     icon_at(ui, pos2(rect.right() - 18.0, rect.center().y), icon::CHEVRON_RIGHT, 14.0, color);
     ui.painter().galley(pos2(rect.left() + 12.0, rect.center().y - text.size().y / 2.0), text, theme::text());
     super::glass::sub_menu(ui, &response, contents);
+}
+
+/// Whether the submenu that the row `response` opens is open.
+pub(super) fn submenu_open(ui: &Ui, response: &Response) -> bool {
+    submenu_open_id(ui, egui::containers::menu::SubMenu::id_from_widget_id(response.id))
+}
+
+/// Whether the submenu `id` is open: egui keeps that in the menu, not with its popups.
+fn submenu_open_id(ui: &Ui, id: egui::Id) -> bool {
+    egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(id))
 }
 
 /// A thin line between groups of menu rows.

@@ -2178,7 +2178,8 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
 fn submenu_row(ui: &mut Ui, label: &str, value: &str, dot: Option<Color32>, opens: bool, contents: impl FnOnce(&mut Ui)) {
     let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), if opens { Sense::click() } else { Sense::hover() });
     let resp = named(resp, label);
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::containers::menu::SubMenu::id_from_widget_id(resp.id));
+    let resp = if opens { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let open = opens && widgets::submenu_open(ui, &resp);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), opens && (resp.hovered() || open), 0.12);
     if h > 0.0 {
         ui.painter().rect_filled(row, theme::menu_row_radius(), theme::glass(0.12 * h));
