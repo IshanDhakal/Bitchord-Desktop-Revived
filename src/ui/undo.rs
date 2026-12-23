@@ -55,7 +55,7 @@ impl App {
         // The removal intent stays until its answer comes, so the dialog's tick and
         // membership answer keep honouring the untick while the request is in flight.
         if let Req::RemoveFromPlaylist { playlist_id, items, .. } = &req {
-            self.lists.edits.remove(playlist_id, items.iter().map(|(_, set)| set.clone()));
+            self.lists.edits.remove(playlist_id, items);
         }
         self.send_rating_edit(req);
     }
@@ -318,7 +318,7 @@ impl App {
         if let Some(Undo::Removal { id: p, rows, .. }) = &self.undo
             && p == id
         {
-            self.lists.edits.remove(id, items(rows).into_iter().map(|(_, s)| s).filter(|s| !s.is_empty()));
+            self.lists.edits.remove(id, &items(rows));
         }
     }
 

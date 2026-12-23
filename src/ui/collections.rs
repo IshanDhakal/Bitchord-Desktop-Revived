@@ -29,8 +29,9 @@ impl App {
         if self.page_list() == Some(id.as_str()) {
             self.selection.clear();
         }
-        // A song taken out by the song (no setVideoId) has no row to hide.
-        self.lists.edits.remove(&id, taken.iter().filter_map(|t| t.set_id.clone().filter(|s| !s.is_empty())));
+        // A song taken out by the song (no setVideoId) has no row to hide, but its
+        // videoId still adjusts "which playlists have this song".
+        self.lists.edits.remove(&id, &super::undo::items(&taken));
         let seq = self.start_removal(&id, &taken);
         self.toast_undo(tr!("status-removed-playlist"), super::undo::Undo::Removal { id, rows: taken, seq });
     }

@@ -71,6 +71,9 @@ pub struct Opened {
     pub load: u64,
     /// When that load came in.
     at: Instant,
+    /// The whole list is in — a page-by-page copy could just be missing its later rows,
+    /// which would read a still-present copy as gone.
+    complete: bool,
 }
 
 /// An album or playlist load under way (one each at a time). A playlist not kept yet
@@ -201,8 +204,8 @@ impl Lists {
         log::debug!("list {id}: load {load} in, {sent} songs sent, {} after local edits, more={more}", c.tracks.len());
         let at = Instant::now();
         match self.opened.iter_mut().find(|o| o.c.id == id) {
-            Some(o) => *o = Opened { c, load, at },
-            None => self.opened.insert(0, Opened { c, load, at }),
+            Some(o) => *o = Opened { c, load, at, complete: !more },
+            None => self.opened.insert(0, Opened { c, load, at, complete: !more }),
         }
         self.trim(keep);
         if more {
@@ -229,6 +232,7 @@ impl Lists {
                 }
                 o.c.tracks.extend(tracks.iter().cloned());
                 o.c.set_ids.extend(set_ids.iter().cloned());
+                o.complete = !more;
                 log::debug!("list {id}: load {load} page, {sent} sent, {} added, {} total, more={more}", tracks.len(), o.c.tracks.len());
                 true
             }
@@ -269,11 +273,14 @@ impl Lists {
     /// was told): loads list them again, and the kept copy has them back below the entry
     /// each was below, or failing that where it was.
     pub fn put_back(&mut self, list: &str, rows: Vec<Taken>) {
-        if let Some((gone, _)) = self.edits.removals.get_mut(list) {
-            for s in rows.iter().filter_map(|t| t.set_id.as_ref()) {
-                gone.remove(s);
+        if let Some(gone) = self.edits.removals.get_mut(list) {
+            for t in &rows {
+                if let Some(s) = &t.set_id {
+                    gone.set_ids.remove(s);
+                }
+                gone.video_ids.remove(&t.track.id);
             }
-            if gone.is_empty() {
+            if gone.set_ids.is_empty() && gone.video_ids.is_empty() {
                 self.edits.removals.remove(list);
             }
         }
@@ -383,6 +390,21 @@ impl Lists {
         self.opened.clear();
         self.running.clear();
     }
+
+    /// Adjust YouTube Music's "which playlists have this song" answer with removals
+    /// made here lately, so reopening Add to playlist reflects them right away.
+    pub fn correct_playlists_with(&mut self, video_id: &str, ids: &mut HashSet<String>) {
+        self.edits.prune();
+        for (playlist, r) in &self.edits.removals {
+            if r.video_ids.contains(video_id) {
+                // If the playlist is loaded whole and still holds another copy, keep it ticked.
+                let still_present = self.get(playlist).is_some_and(|o| o.complete && o.c.tracks.iter().any(|t| t.id == video_id));
+                if !still_present {
+                    ids.remove(playlist);
+                }
+            }
+        }
+    }
 }
 
 /// How long YouTube Music may go on listing the old state after taking an edit.
@@ -396,8 +418,14 @@ const LIKE_UNANSWERED: Duration = Duration::from_secs(600);
 pub struct RecentEdits {
     /// Song: liked or not, the song when known (to put back a like the list lacks yet), and when.
     likes: HashMap<String, LikeEdit>,
-    /// Playlist: the entries (`setVideoId`s) taken out of it, and when.
-    removals: HashMap<String, (HashSet<String>, EditAge)>,
+    /// Playlist: the entries (`setVideoId`s) and songs (`videoId`s) taken out of it, and when.
+    removals: HashMap<String, RemovalEdits>,
+}
+
+struct RemovalEdits {
+    set_ids: HashSet<String>,
+    video_ids: HashSet<String>,
+    age: EditAge,
 }
 
 type LikeEdit = (bool, Option<Track>, EditAge);
@@ -441,37 +469,44 @@ impl RecentEdits {
     /// what it lists of them stands. Other removals asked of it — pending or taken —
     /// keep their hiding here.
     pub fn removal_failed(&mut self, playlist: &str, set_ids: &[String]) {
-        if let Some((set, _)) = self.removals.get_mut(playlist) {
-            set.retain(|s| !set_ids.contains(s));
-            if set.is_empty() {
+        if let Some(r) = self.removals.get_mut(playlist) {
+            r.set_ids.retain(|s| !set_ids.contains(s));
+            if r.set_ids.is_empty() && r.video_ids.is_empty() {
                 self.removals.remove(playlist);
             }
         }
     }
 
-    pub fn remove(&mut self, playlist: &str, set_ids: impl IntoIterator<Item = String>) {
-        let (set, age) = self.removals.entry(playlist.to_owned()).or_insert_with(|| (HashSet::new(), EditAge::new()));
-        // A song taken out by the song (no setVideoId) has no row to hide.
-        set.extend(set_ids.into_iter().filter(|s| !s.is_empty()));
-        *age = EditAge::new();
+    /// `(videoId, setVideoId)` entries taken out of a playlist. A song taken out by the
+    /// song (no setVideoId) has no row to hide, but its videoId still adjusts "which
+    /// playlists have this song".
+    pub fn remove(&mut self, playlist: &str, items: &[(String, String)]) {
+        let r = self.removals.entry(playlist.to_owned()).or_insert_with(|| RemovalEdits {
+            set_ids: HashSet::new(),
+            video_ids: HashSet::new(),
+            age: EditAge::new(),
+        });
+        r.set_ids.extend(items.iter().filter(|(_, s)| !s.is_empty()).map(|(_, s)| s.clone()));
+        r.video_ids.extend(items.iter().map(|(v, _)| v.clone()));
+        r.age = EditAge::new();
     }
 
     pub fn confirm_removal(&mut self, playlist: &str) {
-        if let Some((_, age)) = self.removals.get_mut(playlist) {
-            age.confirmed = Some(Instant::now());
+        if let Some(r) = self.removals.get_mut(playlist) {
+            r.age.confirmed = Some(Instant::now());
         }
     }
 
     fn prune(&mut self) {
         self.likes.retain(|_, (_, _, age)| age.live(LIKE_UNANSWERED));
-        self.removals.retain(|_, (_, age)| age.live(REMOVAL_UNANSWERED));
+        self.removals.retain(|_, r| r.age.live(REMOVAL_UNANSWERED));
     }
 
     /// Whether a song row YouTube Music sent still stands: not taken out of that
     /// playlist, nor unliked when it's Liked Music.
     fn keeps(&self, list: &str, t: &Track, set_id: Option<&str>) -> bool {
         let unliked = list == LIKED_MUSIC && self.likes.get(&t.id).is_some_and(|(like, _, _)| !*like);
-        let taken = set_id.is_some_and(|s| self.removals.get(list).is_some_and(|(r, _)| r.contains(s)));
+        let taken = set_id.is_some_and(|s| self.removals.get(list).is_some_and(|r| r.set_ids.contains(s)));
         !unliked && !taken
     }
 
@@ -483,7 +518,7 @@ impl RecentEdits {
             "edits: {} likes, {} unlikes, {} removals for {} pending",
             self.likes.values().filter(|(l, _, _)| *l).count(),
             self.likes.values().filter(|(l, _, _)| !*l).count(),
-            self.removals.get(&c.id).map_or(0, |(r, _)| r.len()),
+            self.removals.get(&c.id).map_or(0, |r| r.set_ids.len()),
             c.id
         );
         let keep: Vec<bool> = c.tracks.iter().enumerate().map(|(i, t)| self.keeps(&c.id, t, c.set_ids.get(i).and_then(Option::as_deref))).collect();
@@ -577,9 +612,10 @@ impl SortWait {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
-    use super::{Arrival, Collection, Done, LIKED_MUSIC, Lists, PlaylistSort, RecentEdits, SORT_TRIES, SortWait, Start, Track, taken};
+    use super::{Arrival, Collection, Done, LIKED_MUSIC, Lists, PlaylistSort, RecentEdits, SORT_TRIES, SortWait, Start, Taken, Track, taken};
 
     fn track(id: &str) -> Track {
         Track { id: id.into(), title: id.into(), artists: vec![], album: None, duration: None, thumbs: vec![], track_nr: None, plays: None, ..Default::default() }
@@ -622,8 +658,13 @@ mod tests {
         let c = lists.collection_mut(id).unwrap();
         let gone = taken(c, rows);
         c.remove_rows(rows);
-        lists.edits.remove(id, gone.iter().map(|t| t.set_id.clone().unwrap()));
+        lists.edits.remove(id, &pairs(&gone));
         gone
+    }
+
+    /// Rows taken out, as the removal request states them (`videoId`, `setVideoId`).
+    fn pairs(gone: &[super::Taken]) -> Vec<(String, String)> {
+        gone.iter().map(|t| (t.track.id.clone(), t.set_id.clone().unwrap_or_default())).collect()
     }
 
     #[test]
@@ -672,7 +713,7 @@ mod tests {
         let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == "a").collect();
         let gone = taken(c, &rows);
         c.remove_rows(&rows);
-        lists.edits.remove("PL1", gone.iter().filter_map(|t| t.set_id.clone()));
+        lists.edits.remove("PL1", &pairs(&gone));
         assert_eq!(songs(&lists, "PL1"), ["b"]);
         lists.put_back("PL1", gone);
         assert_eq!(songs(&lists, "PL1"), ["a", "b", "a"]);
@@ -694,7 +735,7 @@ mod tests {
         let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == "a").collect();
         let gone = taken(c, &rows);
         c.remove_rows(&rows);
-        lists.edits.remove("PL1", gone.iter().filter_map(|t| t.set_id.clone()));
+        lists.edits.remove("PL1", &pairs(&gone));
         // A load within the Undo's window lists the song's rows again.
         let load = lists.load("PL1", false, false).unwrap().load;
         lists.arrived(load, twice(&["a", "b", "a"]), false, &[]).unwrap();
@@ -735,7 +776,7 @@ mod tests {
         let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == "a").collect();
         let gone = taken(c, &rows);
         c.remove_rows(&rows);
-        lists.edits.remove("PL1", gone.iter().filter_map(|t| t.set_id.clone()));
+        lists.edits.remove("PL1", &pairs(&gone));
         // A reload lists the entry-less row while set-a is still hidden.
         let mut from_server = collection("PL1", &["a", "a", "b"]);
         from_server.set_ids = vec![None, Some("set-a".into()), Some("set-b".into())];
@@ -756,7 +797,7 @@ mod tests {
         let load = lists.load("PL1", false, false).unwrap().load;
         lists.arrived(load, collection("PL1", &["a", "b", "c"]), false, &[]).unwrap();
         // Two removals asked: b's still out when a's is refused.
-        lists.edits.remove("PL1", ["set-a".to_owned(), "set-b".to_owned()]);
+        lists.edits.remove("PL1", &[("a".to_owned(), "set-a".to_owned()), ("b".to_owned(), "set-b".to_owned())]);
         lists.edits.removal_failed("PL1", &["set-a".to_owned()]);
         // A load lists a again, and keeps b hidden.
         let load = lists.load("PL1", false, false).unwrap().load;
@@ -899,7 +940,7 @@ mod tests {
 
         // An entry taken out of a playlist here stays out of a page still listing it.
         let s = lists.load("PL1", false, false).unwrap();
-        lists.edits.remove("PL1", ["set-c".to_owned()]);
+        lists.edits.remove("PL1", &[("c".to_owned(), "set-c".to_owned())]);
         lists.arrived(s.load, collection("PL1", &["c", "d"]), true, &[]).unwrap();
         let (t, set) = page_of(&["c", "e"]);
         lists.page("PL1", s.load, t, set, false, &[]).unwrap();
@@ -975,7 +1016,7 @@ mod tests {
     #[test]
     fn stale_lists_drop_recent_removals_and_unlikes() {
         let mut edits = RecentEdits::default();
-        edits.remove("PL1", ["set-b".to_owned(), "set-c".to_owned()]);
+        edits.remove("PL1", &[("b".to_owned(), "set-b".to_owned()), ("c".to_owned(), "set-c".to_owned())]);
         edits.confirm_removal("PL1");
         let mut c = collection("PL1", &["a", "b", "c", "d"]);
         edits.correct_collection(&mut c);
@@ -1058,5 +1099,40 @@ mod tests {
         assert!(!wait.arrived(&sorts(3), 0.0));
         assert!(wait.take_due(wait.due().unwrap()));
         assert!(wait.arrived(&sorts(0), 5.0));
+    }
+
+    #[test]
+    fn playlists_with_reflects_recent_removals() {
+        let mut lists = Lists::default();
+        // A song taken out by the song (no setVideoId) adjusts "which playlists have this
+        // song" as surely as an entry does.
+        lists.edits.remove("PL2", &[("s1".to_owned(), String::new())]);
+        lists.edits.remove("PL3", &[("s1".to_owned(), "set-3".to_owned())]);
+        lists.put_back("PL3", vec![Taken { track: track("s1"), set_id: Some("set-3".to_owned()), at: 0, below: None }]);
+
+        let mut ids = HashSet::from(["PL2".to_owned(), "PL3".to_owned()]);
+        lists.correct_playlists_with("s1", &mut ids);
+        assert_eq!(ids, HashSet::from(["PL3".to_owned()]));
+    }
+
+    #[test]
+    fn playlists_with_stays_ticked_when_another_copy_remains_in_loaded_playlist() {
+        let mut lists = Lists::default();
+        let mut c = collection("PL1", &["s1", "s1"]);
+        c.set_ids = vec![Some("set-a".to_owned()), Some("set-b".to_owned())];
+        let load = lists.load("PL1", false, false).unwrap().load;
+        lists.arrived(load, c, false, &[]).unwrap();
+
+        // Remove only the first copy; the second stays in the loaded playlist.
+        take(&mut lists, "PL1", &[0]);
+
+        let mut ids = HashSet::from(["PL1".to_owned()]);
+        lists.correct_playlists_with("s1", &mut ids);
+        assert!(ids.contains("PL1"));
+
+        // Remove the second copy too: now it's unticked.
+        take(&mut lists, "PL1", &[0]);
+        lists.correct_playlists_with("s1", &mut ids);
+        assert!(!ids.contains("PL1"));
     }
 }

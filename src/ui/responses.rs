@@ -840,8 +840,13 @@ impl App {
             }
             Resp::PlaylistsWith { video_id, ids } => {
                 // A playlist the song was just unticked out of still says it has it —
-                // its Undo stands or its removal is still in flight — but its box stays off.
+                // its Undo stands, its removal is in flight, or it went through here
+                // lately — but its box stays off.
                 let pending = self.removal_pending_playlists(&video_id);
+                let ids = ids.map(|mut ids| {
+                    self.lists.correct_playlists_with(&video_id, &mut ids);
+                    ids
+                });
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && matches!(&tracks[..], [t] if t.id == video_id)
                 {

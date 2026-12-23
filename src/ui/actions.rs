@@ -553,7 +553,7 @@ impl App {
         // and the playlist reloads when it confirms.
         c.remove_rows(rows);
         log::debug!("list {playlist}: removing {} entries", items.len());
-        self.lists.edits.remove(&playlist, items.iter().map(|(_, set)| set.clone()));
+        self.lists.edits.remove(&playlist, &items);
         // Picks are by row number, and only the open playlist's rows were picked.
         if self.page_list() == Some(playlist.as_str()) {
             self.selection.clear();
