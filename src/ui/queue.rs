@@ -432,12 +432,13 @@ impl Queue {
         self.rows = kept;
         self.index = index;
         // A picked song taken out isn't picked any more, and the picks after it move up.
-        if !self.sel.rows.is_empty() {
-            let moves = |r: usize| r - dropped.iter().filter(|&&d| d < r).count();
-            self.sel.rows = self.sel.rows.iter().filter(|r| dropped.binary_search(r).is_err()).map(|&r| moves(r)).collect();
-            self.sel.anchor = self.sel.anchor.filter(|r| dropped.binary_search(r).is_err()).map(moves);
-            self.sel.cursor = self.sel.cursor.filter(|r| dropped.binary_search(r).is_err()).map(moves);
-        }
+        // The anchor and cursor move with the dropped rows whether anything is picked or
+        // not: an unpicked selection still leaves them pointing somewhere, and a row
+        // dropped above that place would otherwise leave them naming the song after it.
+        let moves = |r: usize| r - dropped.iter().filter(|&&d| d < r).count();
+        self.sel.rows = self.sel.rows.iter().filter(|r| dropped.binary_search(r).is_err()).map(|&r| moves(r)).collect();
+        self.sel.anchor = self.sel.anchor.filter(|r| dropped.binary_search(r).is_err()).map(moves);
+        self.sel.cursor = self.sel.cursor.filter(|r| dropped.binary_search(r).is_err()).map(moves);
     }
 
     /// Next, or the end of a song: true when there's a song to play. At the end of a
@@ -493,8 +494,10 @@ impl Queue {
     fn step_past(&mut self, hidden: &std::collections::HashSet<String>, step: fn(&mut Self) -> bool) -> bool {
         let from = self.index;
         // An explicit song left to finish goes once the queue steps off it (`drop_explicit`):
-        // kept here, it comes back if no song is found to step to.
-        let leaving = self.current().is_some_and(|t| self.hide_explicit && t.explicit).then(|| (self.tracks.clone(), self.sel.clone()));
+        // kept here, it comes back if no song is found to step to. Its rows come back with
+        // it — restored beside fewer of them, a playlist's remaining songs would line up
+        // against the wrong rows and the first of two copies take the other's entry.
+        let leaving = self.current().is_some_and(|t| self.hide_explicit && t.explicit).then(|| (self.tracks.clone(), self.rows.clone(), self.sel.clone()));
         for _ in 0..self.tracks.len().max(1) {
             if !step(self) {
                 break;
@@ -503,8 +506,8 @@ impl Queue {
                 return true;
             }
         }
-        if let Some((tracks, sel)) = leaving {
-            (self.tracks, self.sel) = (tracks, sel);
+        if let Some((tracks, rows, sel)) = leaving {
+            (self.tracks, self.rows, self.sel) = (tracks, rows, sel);
         }
         self.index = from;
         false
