@@ -336,7 +336,11 @@ pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> O
         && !open
     {
         // the menu stood open last frame and its close has landed since: the collapse
-        // begins this same frame, so the card never blinks out for one
+        // begins this same frame, so the card never blinks out for one. It leaves
+        // from where the panel stands this frame — an Escape mid-opening must not
+        // snap the card to its settled bounds before it shrinks. A menu that had
+        // settled opens at exactly those bounds, so the capture costs it nothing.
+        s.close_from = Some(morph_rect(s, now - s.opened, false));
         s.closing = Some(now);
     }
     if let Some(t0) = state.as_ref().and_then(|s| s.closing) {
@@ -369,7 +373,7 @@ pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> O
                 // none of them showing — the morph's first frame is the trigger's own
                 // bounds — and the rect they measured is what the card grows to
                 let (out, full) = opening_framed(ui, anchor, contents);
-                state = Some(Morph { anchor, anchor_r: anchor_radius(anchor), full, opened: now, closing: None });
+                state = Some(Morph { anchor, anchor_r: anchor_radius(anchor), full, opened: now, closing: None, close_from: None });
                 out
             } else {
                 framed(ui, egui::Margin::same(crate::theme::MENU_INSET), &Material::menu(ambient(ui.ctx())), contents)
@@ -456,6 +460,9 @@ struct Morph {
     opened: f64,
     /// When its close began, while the collapse runs.
     closing: Option<f64>,
+    /// Where the panel stood when its close began — an Escape during the opening
+    /// collapses from that mid-flight geometry, a settled menu from `full`.
+    close_from: Option<(Rect, f32)>,
 }
 
 /// The trigger's own corner radius, where the card starts and ends: a round
@@ -507,17 +514,20 @@ fn morph_rect(s: &Morph, since: f64, closing: bool) -> (Rect, f32) {
     let (travel, radius_secs, curve) = if closing { (0.3, 0.26, &SPRING_CLOSE[..]) } else { (0.5, 0.34, &SPRING_HERO[..]) };
     let (mut p, mut r) = (spring(curve, ((since as f32) / (travel * k)).clamp(0.0, 1.0)), ease_out(((since as f32) / (radius_secs * k)).clamp(0.0, 1.0)));
     if closing {
-        // the close travels from the panel's own bounds back to the trigger's
+        // the close travels from where the panel stood back to the trigger's
         p = 1.0 - p;
         r = 1.0 - r;
     }
     let p = p as f64;
     let lerp = |a: f32, b: f32, p: f64| a + (b - a) * p as f32;
+    // a close interrupted mid-opening leaves from the captured geometry, not the
+    // settled one; a settled menu captured exactly its full bounds
+    let (start, start_r) = s.close_from.unwrap_or((s.full, crate::theme::menu_radius()));
     let rect = Rect {
-        min: egui::pos2(lerp(s.anchor.left(), s.full.left(), p), lerp(s.anchor.top(), s.full.top(), p)),
-        max: egui::pos2(lerp(s.anchor.right(), s.full.right(), p), lerp(s.anchor.bottom(), s.full.bottom(), p)),
+        min: egui::pos2(lerp(s.anchor.left(), start.left(), p), lerp(s.anchor.top(), start.top(), p)),
+        max: egui::pos2(lerp(s.anchor.right(), start.right(), p), lerp(s.anchor.bottom(), start.bottom(), p)),
     };
-    (rect, s.anchor_r + (crate::theme::menu_radius() - s.anchor_r) * r)
+    (rect, s.anchor_r + (start_r - s.anchor_r) * r)
 }
 
 /// A menu's first open frame: the card sits at the trigger's own bounds with its own
@@ -747,6 +757,7 @@ mod tests {
             full: Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(200.0, 160.0)),
             opened: 0.0,
             closing: None,
+            close_from: None,
         };
         let (at_open, r) = morph_rect(&s, 0.0, false);
         assert_eq!(at_open, s.anchor);
@@ -761,6 +772,37 @@ mod tests {
         let (gone, r) = morph_rect(&s, 100.0, true);
         assert_eq!(gone, s.anchor);
         assert_eq!(r, 15.0);
+    }
+
+    /// A close that catches the panel mid-opening leaves from where it stood: the
+    /// collapse interpolates the captured geometry down to the trigger, never
+    /// through the full bounds the panel never reached.
+    #[test]
+    fn an_interrupted_close_collapses_from_the_captured_geometry() {
+        let anchor = Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(30.0, 30.0));
+        let full = Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(200.0, 160.0));
+        // where a panel caught early in its opening stands: partway out, radius between
+        let mid = Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(72.5, 62.5));
+        let mid_r = 15.0 + (crate::theme::menu_radius() - 15.0) * 0.5;
+        let s = Morph {
+            anchor,
+            anchor_r: 15.0,
+            full,
+            opened: 0.0,
+            closing: Some(0.0),
+            close_from: Some((mid, mid_r)),
+        };
+        let (at_close, r) = morph_rect(&s, 0.0, true);
+        assert_eq!(at_close, mid, "the collapse starts where the panel stood");
+        assert_eq!(r, mid_r);
+        let (gone, r) = morph_rect(&s, 100.0, true);
+        assert_eq!(gone, anchor);
+        assert_eq!(r, 15.0);
+        // it never swells to the menu's own bounds on the way down
+        for i in 0..=50 {
+            let (rect, _) = morph_rect(&s, i as f64 / 60.0, true);
+            assert!(rect.width() <= mid.width() + 1e-3 && rect.height() <= mid.height() + 1e-3, "the collapse stays under the captured size");
+        }
     }
 
     /// The morph scales about the corner the panel sits on the trigger: a menu
