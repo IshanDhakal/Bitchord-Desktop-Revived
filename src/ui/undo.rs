@@ -56,7 +56,7 @@ pub(super) fn items(rows: &[Taken]) -> Vec<(String, String)> {
 }
 
 /// Whether two library items are the same one: a song by its video id, as the rows of
-different pages carry it with different details.
+/// different pages carry it with different details.
 fn same_library_item(a: &Target, b: &Target) -> bool {
     match (a, b) {
         (Target::Song(x), Target::Song(y)) => x.id == y.id,
