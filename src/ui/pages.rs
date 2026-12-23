@@ -2757,9 +2757,13 @@ thread_local! {
     static FILTER: std::cell::RefCell<SettingsFilter> = std::cell::RefCell::default();
 }
 
-/// Every word is in `text` or the name of its section. `words` are lowercase.
+fn settings_words(query: &str) -> Vec<String> {
+    super::sorts::fold(query).split_whitespace().map(str::to_owned).collect()
+}
+
+/// Every word is in the text or section name, ignoring case and accents.
 fn words_match(words: &[String], section: &str, text: &str) -> bool {
-    let (section, text) = (section.to_lowercase(), text.to_lowercase());
+    let (section, text) = (super::sorts::fold(section), super::sorts::fold(text));
     words.iter().all(|w| section.contains(w.as_str()) || text.contains(w.as_str()))
 }
 
@@ -2815,7 +2819,7 @@ pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
         }
         return;
     }
-    let words: Vec<String> = app.settings_search.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let words = settings_words(&app.settings_search);
     FILTER.set(SettingsFilter { words, ..Default::default() });
     let narrow = region.width() < SETTINGS_NARROW;
     // Clear of the window's own buttons, which stay over it.
@@ -6697,5 +6701,19 @@ mod lyrics_language_tests {
         assert!(de.matches("de"));
         assert!(de.matches(""));
         assert!(!de.matches("romana"));
+    }
+}
+
+#[cfg(test)]
+mod settings_search_tests {
+    use super::{settings_words as words, words_match};
+
+    /// Typing without accents finds the sections and rows that carry them (upstream #1088).
+    #[test]
+    fn settings_ignore_accents_in_queries_sections_and_labels() {
+        assert!(words_match(&words("redare automata"), "Redare", "Redare automată"));
+        assert!(words_match(&words("tastatura ÎNAINTE"), "Comenzi rapide de la tastatură", "Înainte"));
+        assert!(words_match(&words("automată"), "Redare", "Automata"));
+        assert!(!words_match(&words("redare manuala"), "Redare", "Redare automată"));
     }
 }
