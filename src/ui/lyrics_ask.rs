@@ -131,6 +131,17 @@ impl LyricsAsk {
         }
     }
 
+    /// A lookup made outside the scheduler: clearing custom lyrics fetches the song's
+    /// lyrics itself. Its answer is on its way (`got` counts it off like any other), so
+    /// the song isn't asked for again meanwhile; a pending lookup for it wanted the same
+    /// answer and goes with it.
+    pub fn asked_elsewhere(&mut self, video_id: &str, now: Instant) {
+        if self.pending.as_ref().is_some_and(|p| p.track.id == video_id) {
+            self.pending = None;
+        }
+        self.ask(video_id, now);
+    }
+
     /// A song's lyrics wait to be asked for.
     pub fn waiting(&self) -> bool {
         self.pending.is_some()
