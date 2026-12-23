@@ -1684,9 +1684,9 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             }
             ui.add_space(16.0);
             let target = if is_album { Target::Album(id.to_owned()) } else { Target::Playlist(id.to_owned()) };
-            // Liked Music and Episodes for later are the account's own lists: they can't be
-            // saved, removed, edited or deleted.
-            let auto = matches!(id, "LM" | "SE");
+            // Liked Music, Episodes for later and an artist's songs in the library are the
+            // account's own lists: they can't be saved, removed, edited or deleted.
+            let auto = matches!(id, "LM" | "SE") || crate::ytm::library_artist(id);
             let saved = app.library.as_ref().is_some_and(|l| {
                 let cards = if is_album { &l.albums } else { &l.playlists };
                 cards.iter().any(|card| card.target == target)
@@ -2234,6 +2234,34 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let library: Vec<Card> = a.library.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).cloned().collect();
     if !library.is_empty() {
         card_row(ui, &format!("a-lib-{id}"), tr!("nav-from-library"), &library, acts);
+        // All of them as one queue: the cards only play one each, and the shelf only has
+        // some of them. Without the list they're on, the shelf's.
+        let songs: Vec<Track> = library.iter().filter_map(|c| if let Target::Song(t) = &c.target { Some(t.clone()) } else { None }).collect();
+        if !songs.is_empty() {
+            ui.push_id(("a-lib-play", id), |ui| ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let list = a.library_list.clone().map(Target::Playlist);
+                if pill(ui, tr!("ui-play"), Some(icon::PLAY), false).clicked() {
+                    acts.push(list.clone().map_or_else(|| Action::Play(songs.clone(), 0), |l| Action::PlayCollection(l, false)));
+                }
+                if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                    // The fork has no Shuffle action: its shuffle is the shuffled queue.
+                    acts.push(list.clone().map_or_else(
+                        || {
+                            let mut t = songs.clone();
+                            super::shuffle(&mut t);
+                            Action::Play(t, 0)
+                        },
+                        |l| Action::PlayCollection(l, true),
+                    ));
+                }
+                if let Some(list) = list
+                    && pill(ui, tr!("nav-show-all"), None, false).clicked()
+                {
+                    acts.push(Action::Open(list));
+                }
+            }));
+        }
     }
     card_row(ui, &format!("a-pl-{id}"), tr!("nav-featured-on"), &a.playlists, acts);
     card_row(ui, &format!("a-sim-{id}"), tr!("nav-similar-artists"), &a.similar, acts);
