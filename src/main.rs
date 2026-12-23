@@ -120,7 +120,6 @@ fn main() -> eframe::Result {
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
         if flag == login::FLAG
             || flag == login::SPOTIFY_FLAG
-            || flag == login::DISCORD_FLAG
             || flag == login::LISTENBRAINZ_FLAG
             || flag == turnstile::FLAG
         {
@@ -142,11 +141,6 @@ fn main() -> eframe::Result {
         if flag == login::SPOTIFY_FLAG {
             logging::init_child(&data_dir(), "spotify");
             login::child_main(login::Site::Spotify, dir.into());
-            return Ok(());
-        }
-        if flag == login::DISCORD_FLAG {
-            logging::init_child(&data_dir(), "discord");
-            login::child_main(login::Site::Discord, dir.into());
             return Ok(());
         }
         if flag == login::LISTENBRAINZ_FLAG {

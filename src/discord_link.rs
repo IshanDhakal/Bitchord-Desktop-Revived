@@ -1,33 +1,30 @@
-//! Discord Rich Presence through the account itself ("Discord via link"): the
-//! gateway is opened with the account's own token, so the card shows on the
-//! user's real profile, with working buttons and artwork pulled in from any
-//! https image. A port of ForkChord's `core/src/discord.rs` (which ports
-//! `com.my.kizzy.gateway.DiscordWebSocket` and `DiscordRPC.updateSong`).
+//! Discord Rich Presence fallback through the account gateway: used when no
+//! local Discord desktop app is answering over IPC, so the card still shows on
+//! the listener's profile when Discord desktop is closed.
 //!
-//! This is user-token automation, as on the phone: there is no API for a
-//! third-party app to set a user's presence, so the token is read from a
-//! discord.com page in the sign-in window (login.rs, the fresh-iframe trick)
-//! only when the user clicks Connect. The token lives in the vault, never in
-//! the settings file.
-//!
-//! The card itself is the one `crate::discord` builds for the plain IPC path,
-//! from the same Settings wording, so a linked listener's card is laid out the
-//! same way — only through their own account, with the artwork mirrored onto
-//! Discord's CDN. The plain IPC presence stays as the fallback for a listener
-//! who doesn't link an account.
+//! Local desktop IPC (`crate::discord`) is always preferred when available — it
+//! is Discord's official Rich Presence pipe and needs no token. This module only
+//! opens a gateway socket when a listener explicitly saves a fallback token in
+//! Settings › Discord and no local Discord desktop client is running.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const GATEWAY: &str = "wss://gateway.discord.gg/?v=9&encoding=json";
 const API: &str = "https://discord.com/api/v9";
+
+/// Shared user-facing message when Discord refuses a saved or pasted token
+/// (REST `/users/@me` 401 or gateway close 4004).
+pub const TOKEN_REFUSED_MSG: &str = "Discord refused the token. Check the token and connect again.";
 
 const INITIAL_RECONNECT_MS: u64 = 1_000;
 const MAX_RECONNECT_MS: u64 = 60_000;
@@ -65,8 +62,90 @@ pub enum Lookup {
     Unanswered,
 }
 
-/// How the gateway is doing, for the Settings row: off | connecting | ready | error.
+/// How the gateway is doing, for the Settings row: off | connecting | ready | refused | error.
 pub type Status = (&'static str, Option<String>);
+
+/// Trims whitespace and optional surrounding quotes from a pasted Discord token
+/// and rejects values that are clearly too short or contain control/non-ASCII bytes.
+pub fn clean_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if trimmed.len() >= 20 && trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn client_os() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "Mac OS X"
+    } else {
+        "Linux"
+    }
+}
+
+fn client_os_version() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "10"
+    } else if cfg!(target_os = "macos") {
+        "10.15.7"
+    } else {
+        ""
+    }
+}
+
+fn client_user_agent() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    } else if cfg!(target_os = "macos") {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    } else {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    }
+}
+
+/// Client properties shared between `OP_IDENTIFY` and the `X-Super-Properties` header.
+fn client_properties() -> Value {
+    json!({
+        "os": client_os(),
+        "browser": "Chrome",
+        "device": "",
+        "system_locale": crate::i18n::current(),
+        "browser_user_agent": client_user_agent(),
+        "browser_version": "140.0.0.0",
+        "os_version": client_os_version(),
+        "referrer": "",
+        "referring_domain": "",
+        "referrer_current": "",
+        "referring_domain_current": "",
+        "release_channel": "stable",
+        "client_build_number": 352675,
+        "client_event_source": Value::Null,
+    })
+}
+
+fn super_properties_header() -> String {
+    base64::engine::general_purpose::STANDARD.encode(client_properties().to_string())
+}
+
+fn gateway_request(url: &str) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    let mut req = url.into_client_request()?;
+    req.headers_mut().insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(client_user_agent()),
+    );
+    req.headers_mut().insert(
+        reqwest::header::ORIGIN,
+        reqwest::header::HeaderValue::from_static("https://discord.com"),
+    );
+    Ok(req)
+}
+
+fn invalidates_session(code: Option<u16>) -> bool {
+    matches!(code, Some(4003 | 4007 | 4009))
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -140,7 +219,7 @@ fn identify_payload(token: &str) -> Value {
     json!({
         "token": token,
         "capabilities": 16381,
-        "properties": { "os": "Linux", "browser": "Chrome", "device": "" },
+        "properties": client_properties(),
         "presence": { "status": "online", "since": 0, "activities": [], "afk": false },
         "compress": false,
         "client_state": {
@@ -268,13 +347,15 @@ impl Gateway {
                 let u = url::Url::parse(&url)?;
                 let host = u.host_str().unwrap_or_default().to_owned();
                 let port = u.port_or_known_default().unwrap_or(443);
+                log::info!("discord gateway: connecting to {host}:{port}");
                 let tcp = crate::proxy::connect(&host, port).await?;
-                anyhow::Ok(tokio_tungstenite::client_async_tls(url, tcp).await?)
+                let req = gateway_request(&url)?;
+                anyhow::Ok(tokio_tungstenite::client_async_tls(req, tcp).await?)
             };
             let socket = match tokio::time::timeout(Duration::from_secs(15), connect).await {
                 Ok(Ok(pair)) => pair.0,
                 Ok(Err(e)) => {
-                    log::debug!("discord gateway: {e}");
+                    log::warn!("discord gateway: connect failed: {e}");
                     // A dial that fails against a saved resume URL must not pin the
                     // loop to it forever: drop it so the next attempt uses the default gateway.
                     shared.lock().await.resume_url = None;
@@ -283,6 +364,7 @@ impl Gateway {
                     continue;
                 }
                 Err(_) => {
+                    log::warn!("discord gateway: connect timed out");
                     shared.lock().await.resume_url = None;
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                     backoff = (backoff * 2).min(MAX_RECONNECT_MS);
@@ -304,6 +386,7 @@ impl Gateway {
             let mut heartbeat_interval: u64 = 0;
             let mut opened = false;
             let mut hello_received = false;
+            let mut reset_session = false;
             let mut ended = Ended::Backoff;
             // Discord asks for the first heartbeat after a random fraction of the interval.
             let mut next_beat = tokio::time::Instant::now() + Duration::from_millis(1_000);
@@ -330,13 +413,27 @@ impl Gateway {
                         }
                     }
                     frame = read.next() => {
-                        let Some(frame) = frame else { break };
-                        let Ok(frame) = frame else { break };
+                        let Some(frame) = frame else {
+                            log::info!("discord gateway: stream ended");
+                            break;
+                        };
+                        let frame = match frame {
+                            Ok(frame) => frame,
+                            Err(e) => {
+                                log::warn!("discord gateway: read error: {e}");
+                                break;
+                            }
+                        };
                         match frame {
                             Message::Close(close) => {
+                                let code = close.as_ref().map(|f| u16::from(f.code));
+                                let reason = close.as_ref().map(|f| f.reason.as_str()).unwrap_or("");
+                                log::warn!("discord gateway: closed (code={code:?}, reason={reason:?})");
                                 // 4004: authentication failed. Retrying with the same token never helps.
-                                if close.as_ref().map(|f| u16::from(f.code)) == Some(4004) {
+                                if code == Some(4004) {
                                     ended = Ended::Refused;
+                                } else if invalidates_session(code) {
+                                    reset_session = true;
                                 }
                                 break;
                             }
@@ -359,7 +456,9 @@ impl Gateway {
                                                 };
                                                 shared.lock().await.last_presence = Some(presence);
                                             }
-                                            if payload.get("t").and_then(|t| t.as_str()) == Some("READY") {
+                                            let ev = payload.get("t").and_then(|t| t.as_str()).unwrap_or("");
+                                            log::info!("discord gateway: {ev}");
+                                            if ev == "READY" {
                                                 let d = payload.get("d").cloned().unwrap_or(Value::Null);
                                                 let mut guard = shared.lock().await;
                                                 guard.session_id = d.get("session_id").and_then(|s| s.as_str()).map(|s| s.to_string());
@@ -387,6 +486,7 @@ impl Gateway {
                                             let guard = shared.lock().await;
                                             (guard.sequence, guard.session_id.clone())
                                         };
+                                        log::info!("discord gateway: HELLO (interval={heartbeat_interval}ms, resume={})", seq > 0);
                                         let out = if seq > 0 {
                                             json!({ "op": OP_RESUME, "d": { "token": token, "session_id": session, "seq": seq } })
                                         } else {
@@ -405,12 +505,18 @@ impl Gateway {
                                         awaiting_ack = false;
                                     }
                                     OP_RECONNECT => {
+                                        log::info!("discord gateway: OP_RECONNECT");
                                         ended = Ended::RetryNow;
                                         break;
                                     }
                                     OP_INVALID_SESSION => {
-                                        shared.lock().await.forget_session();
-                                        let _ = tx.send(Message::text(json!({ "op": OP_IDENTIFY, "d": identify_payload(&token) }).to_string()));
+                                        let resumable = payload.get("d").and_then(|d| d.as_bool()).unwrap_or(false);
+                                        log::warn!("discord gateway: OP_INVALID_SESSION (resumable={resumable})");
+                                        if !resumable {
+                                            reset_session = true;
+                                        }
+                                        ended = Ended::Backoff;
+                                        break;
                                     }
                                     _ => {}
                                 }
@@ -443,17 +549,14 @@ impl Gateway {
                 let mut guard = shared.lock().await;
                 guard.ready = false;
                 guard.delivered = None;
-                // An attempt that never opened is as often a stale resume URL as a dead network.
-                if !opened {
+                // Drop resume state when the attempt never opened or Discord invalidated the session.
+                if !opened || reset_session {
                     guard.forget_session();
                 }
             }
             match ended {
                 Ended::Refused => {
-                    report((
-                        "error",
-                        Some("Discord refused the token. Connect the account again.".into()),
-                    ));
+                    report(("refused", Some(TOKEN_REFUSED_MSG.into())));
                     return;
                 }
                 Ended::RetryNow => continue,
@@ -476,6 +579,7 @@ impl Gateway {
 pub struct Service {
     backend: crate::backend::Backend,
     http: reqwest::Client,
+    super_properties: String,
     /// The application the card and its artwork mirror are filed under (Mochy's
     /// `DiscordAuth.ClientId`): the project's own, as the IPC card's.
     app: String,
@@ -493,12 +597,13 @@ pub struct Service {
 impl Service {
     pub fn new(backend: &crate::backend::Backend) -> Self {
         let http = crate::proxy::apply(reqwest::Client::builder())
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+            .user_agent(client_user_agent())
             .build()
             .expect("discord http client");
         Self {
             backend: backend.clone(),
             http,
+            super_properties: super_properties_header(),
             app: crate::discord::app_id(),
             gateway: Arc::new(Mutex::new(None)),
             status: Arc::new(std::sync::Mutex::new(("off", None))),
@@ -512,6 +617,11 @@ impl Service {
     /// Where the linked account's gateway stands.
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
+    }
+
+    /// Whether Discord refused the saved fallback token (`4004`).
+    pub fn is_refused(&self) -> bool {
+        self.status.lock().unwrap().0 == "refused"
     }
 
     /// ExternalAssets.kt: Discord's CDN mirror of an http image, as an `mp:` asset;
@@ -528,20 +638,28 @@ impl Service {
             return asset.clone();
         }
         let result = async {
-            let response = self
+            let response = match self
                 .http
                 .post(format!("{API}/applications/{}/external-assets", self.app))
                 .header("Authorization", token)
+                .header("X-Super-Properties", &self.super_properties)
+                .header("X-Discord-Locale", crate::i18n::current())
                 .timeout(Duration::from_secs(6))
                 .json(&json!({ "urls": [image_url] }))
                 .send()
                 .await
-                .ok()?
-                .error_for_status()
-                .ok()?
-                .json::<Value>()
-                .await
-                .ok()?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    log::debug!("discord link: external-assets error: {e}");
+                    return None;
+                }
+            };
+            if !response.status().is_success() {
+                log::warn!("discord link: external-assets -> HTTP {}", response.status());
+                return None;
+            }
+            let response = response.json::<Value>().await.ok()?;
             let path = response
                 .as_array()?
                 .first()?
@@ -673,24 +791,29 @@ impl Service {
 
     /// Who the token belongs to, as `/users/@me` answers it.
     pub async fn user_info(&self, token: &str) -> Lookup {
-        // The vault write and profile cleanup wait for this answer, so a stalled
-        // lookup must not hold the sign-in: it counts as unanswered and goes on.
         let lookup = async {
             let response = match self
                 .http
                 .get(format!("{API}/users/@me"))
                 .header("Authorization", token)
+                .header("X-Super-Properties", &self.super_properties)
+                .header("X-Discord-Locale", crate::i18n::current())
                 .send()
                 .await
             {
                 Ok(response) => response,
-                Err(_) => return Lookup::Unanswered,
+                Err(e) => {
+                    log::warn!("discord link: /users/@me error: {e}");
+                    return Lookup::Unanswered;
+                }
             };
-            if response.status().as_u16() == 401 {
+            let status = response.status();
+            log::info!("discord link: /users/@me -> HTTP {status}");
+            if status.as_u16() == 401 {
                 return Lookup::Refused;
             }
             // An error reply with a JSON body is not an account: it did not answer.
-            if !response.status().is_success() {
+            if !status.is_success() {
                 return Lookup::Unanswered;
             }
             let me: Value = match response.json().await {
@@ -790,8 +913,44 @@ mod tests {
     fn identify_carries_the_web_properties() {
         let payload = identify_payload("tok");
         assert_eq!(payload["token"], "tok");
+        assert_eq!(payload["properties"]["os"], client_os());
         assert_eq!(payload["properties"]["browser"], "Chrome");
+        assert_eq!(payload["properties"]["browser_user_agent"], client_user_agent());
         assert_eq!(payload["client_state"]["highest_last_message_id"], "0");
+    }
+
+    #[test]
+    fn super_properties_header_matches_identify_properties() {
+        let encoded = super_properties_header();
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&encoded).expect("valid base64");
+        let parsed: Value = serde_json::from_slice(&decoded).expect("valid json");
+        assert_eq!(parsed, client_properties());
+    }
+
+    #[test]
+    fn gateway_request_carries_browser_headers() {
+        let req = gateway_request(GATEWAY).expect("valid gateway request");
+        assert_eq!(req.headers().get(reqwest::header::USER_AGENT).and_then(|v| v.to_str().ok()), Some(client_user_agent()));
+        assert_eq!(req.headers().get(reqwest::header::ORIGIN).and_then(|v| v.to_str().ok()), Some("https://discord.com"));
+    }
+
+    #[test]
+    fn clean_token_strips_quotes_and_rejects_invalid_input() {
+        let valid = "12345678901234567890.abcdef.xyz";
+        assert_eq!(clean_token(&format!("  \"{valid}\"  ")).as_deref(), Some(valid));
+        assert_eq!(clean_token(&format!("'{valid}'")).as_deref(), Some(valid));
+        assert!(clean_token("too-short").is_none());
+        assert!(clean_token("12345678901234567890 has spaces").is_none());
+    }
+
+    #[test]
+    fn session_invalidating_close_codes_drop_resume_state() {
+        assert!(invalidates_session(Some(4003)));
+        assert!(invalidates_session(Some(4007)));
+        assert!(invalidates_session(Some(4009)));
+        assert!(!invalidates_session(Some(4004)));
+        assert!(!invalidates_session(Some(1000)));
+        assert!(!invalidates_session(None));
     }
 
     #[test]

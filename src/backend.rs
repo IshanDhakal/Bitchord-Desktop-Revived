@@ -1268,17 +1268,6 @@ async fn load_new_playlist<T, F: std::future::Future<Output = anyhow::Result<T>>
     }
 }
 
-/// A Discord sign-in profile folder no earlier session has used.
-fn fresh_discord_profile_path(data_dir: &std::path::Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    data_dir.join(format!("webview-discord-{}-{n}-{nanos}", std::process::id()))
-}
-
 #[derive(Clone)]
 pub struct Backend {
     rt: Arc<Runtime>,
@@ -1287,8 +1276,6 @@ pub struct Backend {
     audio: AudioHandle,
     wake: Arc<dyn Fn() + Send + Sync>,
     data_dir: PathBuf,
-    /// The Discord sign-in window's profile folder; rotated when one can't be retired.
-    discord_profile: Arc<std::sync::Mutex<PathBuf>>,
     lyrics: Arc<lyrics::Client>,
     translate: Arc<crate::translate::Client>,
     /// The upcoming track, resolved and downloading ahead of time.
@@ -1406,13 +1393,12 @@ impl Backend {
         let translate = Arc::new(crate::translate::Client::new(http, &data_dir));
         let jsc = Arc::new(jsc::Solver::new(&data_dir));
         let api = Arc::new(ytmapi::Api::new(&data_dir));
-        let discord_profile = Arc::new(std::sync::Mutex::new(fresh_discord_profile_path(&data_dir)));
         if crate::proxy::needs_relay()
             && let Err(e) = rt.block_on(crate::proxy::start_relay())
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, discord_profile, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -4192,21 +4178,6 @@ impl Backend {
     /// Webview profile used by the sign-in window.
     pub fn login_profile(&self) -> PathBuf {
         self.data_dir.join("webview")
-    }
-
-    /// Webview profile used by the Discord sign-in window. It must not outlive the
-    /// link it made — `login::forget` takes it on unlink, or the next sign-in
-    /// hands the old account back over: its saved session, alive or stale.
-    pub fn discord_profile(&self) -> PathBuf {
-        self.discord_profile.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// Give the next Discord sign-in a fresh profile when the old one could not be
-    /// deleted, so a stale session is never handed back over.
-    pub fn rotate_discord_profile(&self) -> PathBuf {
-        let mut profile = self.discord_profile.lock().unwrap_or_else(|e| e.into_inner());
-        *profile = fresh_discord_profile_path(&self.data_dir);
-        profile.clone()
     }
 
     /// Report an error from outside the request flow (e.g. the sign-in window).

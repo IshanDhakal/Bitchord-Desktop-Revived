@@ -14,7 +14,6 @@ backend-channel-not-saved = Couldn't save the channel choice
 status-another-channel = another channel
 audio-no-device = No audio output device
 
-login-discord = Connect Discord
 login-listenbrainz = Sign in to ListenBrainz
 home-section-options = Options for { $title }
 home-hide-section = Hide this section

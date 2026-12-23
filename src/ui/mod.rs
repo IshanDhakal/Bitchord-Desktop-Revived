@@ -570,16 +570,21 @@ pub struct App {
     /// How the card reads: one wording for both paths, the plain IPC card and the
     /// linked account's gateway one.
     discord_prefs: crate::discord::Prefs,
-    /// The linked Discord account ("Discord via link"): its gateway service, the
-    /// token (kept in the vault), and who the account is, for the settings row.
+    /// Fallback Discord account token (used only when no local Discord desktop app
+    /// is answering over IPC): its on-demand gateway service, the token (kept in the
+    /// vault), and who the account is, for the settings row.
     discord_link: Option<Arc<crate::discord_link::Service>>,
     discord_link_token: Option<String>,
     discord_link_user: Option<crate::discord_link::User>,
-    /// A Discord sign-in window is up; its outcome lands in between.
+    /// Verifying a pasted fallback Discord token against `/users/@me`.
     discord_link_busy: bool,
-    /// The Discord profile folder is being retired in the background: Connect waits
-    /// for it, so a new sign-in cannot open the folder mid-deletion.
-    discord_cleanup: Option<Arc<AtomicBool>>,
+    /// Inline token paste field open in Settings › Discord.
+    discord_show_token: bool,
+    discord_token_draft: String,
+    /// Notice kept on the fallback token row after a token refusal or error.
+    discord_link_notice: Option<String>,
+    /// Active Rich Presence transport so switching IPC ↔ fallback gateway resets sent state.
+    discord_route: integrations::DiscordRoute,
     /// The Last.fm account scrobbles go to; a sign-in in progress and its outcome.
     lastfm_user: Option<String>,
     lastfm_busy: Arc<AtomicBool>,
@@ -1544,17 +1549,21 @@ impl App {
         let listening_scope = backend.listening_scope();
         let connect = connect::ConnectUi::new(&backend);
         let (pinned_a, pinned_b) = distinct_pins(pinned(get("pinned_a"), get("pinned_a_name")), pinned(get("pinned_b"), get("pinned_b_name")));
+        let discord = discord_enabled.then(|| integrations::spawn_discord_ipc(&backend)).flatten();
         let mut app = Self {
             backend,
             audio,
             ch,
             media,
-            discord: discord_enabled.then(crate::discord::Discord::spawn).flatten(),
+            discord,
             discord_link: None,
             discord_link_token: crate::vault::get("discord token", &data_dir).and_then(|b| String::from_utf8(b).ok()),
             discord_link_user: get("discord_user").and_then(|s| serde_json::from_str(&s).ok()),
             discord_link_busy: false,
-            discord_cleanup: None,
+            discord_show_token: false,
+            discord_token_draft: String::new(),
+            discord_link_notice: None,
+            discord_route: integrations::DiscordRoute::Off,
             discord_prefs,
             discord_enabled,
             discord_sent: None,
@@ -3194,22 +3203,38 @@ impl eframe::App for App {
         connect::tick(self, ctx);
         self.seek_wheel_rest(ctx, now);
         jam::dev_script(self, ctx, now);
-        // The Discord sign-in window landed: file the account, bring the gateway up.
+        // Fallback Discord token check landed: store the account; sync_discord will use
+        // it automatically whenever no local Discord desktop client is answering over IPC.
         if let Some(r) = self.take_discord_link_result() {
             match r {
                 integrations::LinkOutcome::Connected(token, user) => {
+                    self.discord_link_notice = None;
+                    self.discord_token_draft.clear();
+                    self.discord_show_token = false;
+                    if let Some(link) = self.discord_link.take() {
+                        link.shutdown();
+                    }
                     self.discord_link_token = Some(token);
                     // An unanswered lookup links without details: don't keep an old account name.
                     self.discord_link_user = user;
-                    self.set_discord_enabled(self.discord_enabled);
-                    self.toast(match &self.discord_link_user {
-                        Some(u) => format!("Discord connected as {}", u.name),
-                        None => "Discord connected".to_owned(),
+                    let ipc_active = self.discord_enabled && self.discord.as_ref().is_some_and(|d| d.is_connected());
+                    // Preserve active local IPC sent-state when only saving a standby fallback token
+                    // so stopping playback still sends a clear to the local Discord client.
+                    if !ipc_active {
+                        self.discord_sent = None;
+                        self.discord_updates = Default::default();
+                    }
+                    self.toast(match (&self.discord_link_user, ipc_active) {
+                        (Some(u), true) => format!("Fallback Discord account saved as {} (local IPC is active)", u.name),
+                        (None, true) => "Fallback Discord token saved (local IPC is active)".to_owned(),
+                        (Some(u), false) => format!("Discord connected as {}", u.name),
+                        (None, false) => "Discord connected".to_owned(),
                     });
                 }
-                // The window was closed before a token: nothing to link.
-                integrations::LinkOutcome::Cancelled => {}
-                integrations::LinkOutcome::Failed(e) => self.toast(format!("Connecting Discord failed: {e}")),
+                integrations::LinkOutcome::Failed(e) => {
+                    self.discord_link_notice = Some(e.clone());
+                    self.toast(format!("Connecting Discord failed: {e}"));
+                }
             }
         }
         if self.page_changed < 0.0 {
