@@ -51,6 +51,7 @@ settings-gapless-playback = Gapless playback
 settings-crossfade-bass-swap = Bass swap
 settings-skip-silence = Skip silence at the end
 settings-hide-explicit-songs = Hide explicit songs
+settings-playlist-suggestions = Suggested songs in playlists
 settings-show-podcasts = Show podcasts
 settings-show-comments = Show comments
 settings-use-youtubes-restricted-mode = Use YouTube's Restricted Mode

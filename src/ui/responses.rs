@@ -978,6 +978,9 @@ impl App {
                     (false, false) => tr!("status-unsubscribe-failed"),
                 });
             }
+            Resp::Suggestions { id, generation, epoch, batch } => {
+                self.suggested.on_resp(&id, generation, epoch, self.backend.api().epoch(), batch, now);
+            }
             Resp::RemovedFromLibrary { target, result } => {
                 if let Target::Song(t) = &target {
                     super::saved::set_removing_song(&t.id, false);
@@ -1496,6 +1499,7 @@ impl App {
         self.undo = None;
         self.removal_intents.clear();
         self.library_removals = Default::default();
+        self.suggested.sync_account(self.backend.api().epoch());
         self.logged_in = v;
         super::saved::reset(v);
         self.channels = None;

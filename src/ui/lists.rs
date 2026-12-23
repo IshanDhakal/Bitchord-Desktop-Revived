@@ -87,7 +87,7 @@ pub struct Opened {
     at: Instant,
     /// The whole list is in — a page-by-page copy could just be missing its later rows,
     /// which would read a still-present copy as gone.
-    complete: bool,
+    pub(super) complete: bool,
 }
 
 /// An album or playlist load under way (one each at a time). A playlist not kept yet
@@ -650,6 +650,7 @@ pub(super) mod tests {
             count: Some(songs.len() as u64),
             owned: true,
             sorts: Vec::new(),
+            suggestions_token: None,
         }
     }
 

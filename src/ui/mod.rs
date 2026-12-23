@@ -44,6 +44,7 @@ mod shell;
 mod sorts;
 mod steer;
 mod storage;
+mod suggested;
 mod titlebar;
 pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
 pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
@@ -1118,6 +1119,9 @@ pub struct App {
     // now playing
     np_open: bool,
     np_tab: NpTab,
+    suggested: suggested::State,
+    /// Settings › Content: the suggested songs under your own playlists.
+    playlist_suggestions: bool,
     /// Settings › Appearance: the backdrop now playing uses, when it isn't the theme's
     /// own (`None`), without editing a theme.
     np_bg: Option<crate::preset::BgMode>,
@@ -1877,6 +1881,8 @@ impl App {
             row_drag: None,
             keybinds: keybinds::State::load(&get),
             queue_open: get("queue_open").is_some_and(|v| v == "1"),
+            suggested: Default::default(),
+            playlist_suggestions: get("playlist_suggestions").is_none_or(|v| v == "1"),
             queue_w: shell::load_queue_w(get("queue_width")),
             fullscreen: false,
             video_full: false,
@@ -3740,6 +3746,7 @@ impl App {
         storage.set_string("home_videos", b(self.home_videos));
         storage.set_string("home_video_widescreen", b(self.home_video_widescreen));
         storage.set_string("hide_explicit", b(self.hide_explicit));
+        storage.set_string("playlist_suggestions", b(self.playlist_suggestions));
         self.rating_settings.save(storage);
         storage.set_string("list_sorts", serde_json::to_string(&self.sorts.sorts).unwrap_or_default());
         storage.set_string("hidden_home_sections", serde_json::to_string(&self.hidden_home).unwrap_or_default());

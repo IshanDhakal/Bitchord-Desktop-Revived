@@ -27,7 +27,7 @@ pub const KEYS: &[&str] = &[
     "jiosaavn", "jiosaavn_quality", "addons_on", "youtube_on", "source_priority", "prefer_atmos",
     "hires_source", "hires_disabled", "signature_api",
     // Content
-    "hide_search_videos", "home_videos", "home_video_widescreen", "hide_explicit", "podcasts", "comments", "restricted_mode", "hidden_home_sections", "hidden_tracks",
+    "hide_search_videos", "home_videos", "home_video_widescreen", "hide_explicit", "playlist_suggestions", "podcasts", "comments", "restricted_mode", "hidden_home_sections", "hidden_tracks",
     "language",
     // Likes and dislikes
     "ratings_player_button", "ratings_list_icons", "ratings_confirm_unlike", "ratings_unlike_notices",

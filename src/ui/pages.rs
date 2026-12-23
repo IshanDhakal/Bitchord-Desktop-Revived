@@ -137,7 +137,7 @@ pub(super) struct Rows {
     hide_explicit: bool,
     replays: bool,
     /// A match for a transferred song is being chosen: a song row picks its song.
-    transfer_pick: bool,
+    pub(super) transfer_pick: bool,
 }
 
 impl Rows {
@@ -155,7 +155,7 @@ impl Rows {
 
     /// What a song row's click does: plays, or picks its song while a transfer match is
     /// being chosen (that follows onto every page, its banner above).
-    fn play(&self, a: Action) -> Action {
+    pub(super) fn play(&self, a: Action) -> Action {
         match super::actions::picked_track(&a) {
             Some(t) if self.transfer_pick => Action::TransferPick(t),
             _ => a,
@@ -1861,9 +1861,14 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let order = super::sorts::list_id(&app.page).and_then(|l| app.sorts.order(&l, shown));
     let number = |i: usize, t: &Track| is_album.then(|| t.track_nr.map_or(i + 1, |n| n as usize));
     let own = app.logged_in && c.owned && !is_album;
+    let suggest = own && o.complete && !matches!(id, "LM" | "SE");
     list(ui, &rows, &app.liked, shown, order.as_deref(), !is_album, number, ListCtx { sel: &mut app.selection, page: &app.page, own, album_artists: if is_album { &c.artists } else { &[] } }, &mut app.row_drag, egui::Id::unique(("list", id)), acts);
     if more {
         widgets::skeleton_rows(ui, now, 3);
+    }
+    // Only your whole playlists: Liked Music and Episodes for later aren't ones to add to.
+    if app.playlist_suggestions && suggest {
+        super::suggested::section(app, ui, id, now);
     }
 }
 
@@ -3448,6 +3453,10 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             if toggle(ui, &mut app.hide_explicit, tr!("settings-hide-explicit-songs")).changed() {
                 app.set_hide_explicit();
             }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-playlist-suggestions"), Some("Under your own playlists, songs YouTube Music suggests for them, each with a button to add it."), |ui| {
+            toggle(ui, &mut app.playlist_suggestions, tr!("settings-playlist-suggestions"));
         });
         divider(ui);
         setting_row(ui, tr!("settings-show-podcasts"), Some("Podcast shows and episodes: a Podcasts filter on Home, in search results, and the ones you've saved in your library."), |ui| {
