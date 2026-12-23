@@ -241,7 +241,7 @@ pub struct AudioStatus {
     pub native_dolby: Arc<AtomicBool>,
     /// A cancelled native graph has not confirmed teardown yet; keep every
     /// mixer silent and block replacement output until it does.
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     windows_native_pending: AtomicBool,
     #[cfg(windows)]
     windows_dolby: std::sync::Mutex<Option<dolby::Playing>>,
@@ -383,12 +383,12 @@ impl AudioStatus {
         if bits == 0 { 1.0 } else { f32::from_bits(bits) }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(super) fn windows_native_pending(&self) -> bool {
         self.windows_native_pending.load(Ordering::Acquire)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(super) fn set_windows_native_pending(&self, pending: bool) {
         self.windows_native_pending.store(pending, Ordering::Release);
     }
@@ -1702,9 +1702,9 @@ fn slider_unity(slider: &VolumeSlider) -> bool {
 /// A retiring native graph may still be audible on its old endpoint; keep
 /// every mixer silent until its owning worker confirms teardown.
 fn native_pending(status: &AudioStatus) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     { status.windows_native_pending() }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, test)))]
     { let _ = status; false }
 }
 
@@ -3392,7 +3392,7 @@ impl Iterator for Bridge {
             }
         }
         let out = if self.raw {
-            self.frame.get(channel).copied().unwrap_or(0.0)
+            if self.muted_frame { 0.0 } else { self.frame.get(channel).copied().unwrap_or(0.0) }
         } else {
             // The limiter keeps its interleaved delay state moving even while muted, so
             // unmuting doesn't replay pre-mute audio or swap the channels.
@@ -6542,7 +6542,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn pending_native_keeps_a_new_mixer_muted_until_teardown_confirms() {
         use std::num::NonZero;
@@ -6551,12 +6550,33 @@ mod tests {
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         let output = Output::for_test(mixer, Arc::new(std::sync::Mutex::new(Some(source))));
         let player = Player::connect_new(&output.mixer);
-        status.set_windows_native_pending(true);
-        sync_players_volume(&player, &[], &status, &output, 1.0);
+        let samples: Vec<f32> = (0..1_024).map(|i| if i % 2 == 0 { 0.25 } else { -0.5 }).collect();
+        let read = |raw: bool, pending: bool| -> Vec<f32> {
+            status.active_bit_perfect.store(raw, Ordering::Relaxed);
+            status.set_windows_native_pending(pending);
+            sync_players_volume(&player, &[], &status, &output, 1.0);
+            player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), samples.clone()));
+            player.play();
+            let source = output.take_source().expect("the mixer source stays available to the bridge");
+            let mut bridge = Bridge::new(source, output.slot.clone(), &status);
+            bridge.by_ref().take(samples.len()).collect()
+        };
+
+        let raw_muted = read(true, true);
         assert!(status.master_muted.load(Ordering::Acquire), "new mixer was not muted while a native graph retires");
         assert!(player.volume() > 0.0, "the saved player gain must survive the hold");
+        assert!(raw_muted.iter().all(|&s| s == 0.0), "raw bit-perfect samples leaked while a native graph retires");
+        let processed_muted = read(false, true);
+        assert!(processed_muted.iter().all(|&s| s == 0.0), "processed samples leaked while a native graph retires");
+
         status.set_windows_native_pending(false);
         sync_players_volume(&player, &[], &status, &output, 1.0);
         assert!(!status.master_muted.load(Ordering::Acquire), "mixer stayed muted after teardown confirmation");
+
+        let raw_unmuted = read(true, false);
+        let want: Vec<f32> = samples.iter().map(|&s| s * 0.5).collect();
+        assert!(raw_unmuted.len() == want.len() && raw_unmuted.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "raw samples changed while unmuted: {raw_unmuted:?}");
+        let processed_unmuted = read(false, false);
+        assert!(processed_unmuted.iter().any(|&s| s != 0.0), "processed output stayed muted after teardown confirmation");
     }
 }
