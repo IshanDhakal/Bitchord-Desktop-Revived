@@ -362,10 +362,15 @@ pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> O
         state = None;
     }
     let anchor = menu.get_anchor_rect().filter(|r| r.is_finite());
+    // Held until the frame knows where the contents run: the trigger's queued
+    // close lands inside `show` below, which paints nothing and hands them back
+    // for the collapse's first frame.
+    let mut held = Some(contents);
     let out = menu
         .frame(egui::Frame::NONE)
         .style(menu_shell)
         .show(|ui| {
+            let contents = held.take().expect("the popup paints its contents at most once a frame");
             if k > 0.0
                 && let Some(s) = state.as_ref().filter(|s| s.closing.is_none())
             {
@@ -381,6 +386,21 @@ pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> O
                 framed(ui, egui::Margin::same(crate::theme::MENU_INSET), &Material::menu(ambient(ui.ctx())), contents)
             }
         });
+    // The trigger's queued close landed inside `show`: the popup painted nothing
+    // this frame, so the collapse begins here — the same frame — or the card
+    // blinks out for the one in between.
+    if out.is_none()
+        && open
+        && k > 0.0
+        && let Some(s) = state.as_mut().filter(|s| s.closing.is_none())
+        && let Some(contents) = held.take()
+    {
+        s.close_from = Some(morph_rect(s, now - s.opened, false));
+        s.closing = Some(now);
+        let collapsed = collapse(&ctx, id, s, now, contents);
+        ctx.data_mut(|d| d.insert_temp(id, s.clone()));
+        return collapsed;
+    }
     if let Some(s) = &mut state {
         if let Some(full) = out.as_ref().map(|o| o.response.rect) {
             // the frame that laid the menu out: its measured rect is what it grows to
@@ -574,7 +594,8 @@ fn morphing<R>(ui: &mut Ui, s: &Morph, now: f64, contents: impl FnOnce(&mut Ui) 
         // neighbour — a card still growing has nothing settled to press. A quiet
         // click target over the whole laid-out area takes the press until the
         // rows stand where they hit; laid out last, it is the one on top. It
-        // never closes the menu: the press lands inside the popup either way.
+        // blocks row activation only: dismissal stays with the popup's own
+        // close behaviour, so a CloseOnClick menu still closes on this press.
         ui.interact(ui.min_rect(), ui.scope_id().with("morph-shield"), egui::Sense::click());
     }
     if now - s.opened < (0.55 * k) as f64 {
