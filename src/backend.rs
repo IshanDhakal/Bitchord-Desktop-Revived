@@ -632,7 +632,8 @@ pub enum Resp {
     MusicVideo { song: String, video: Option<ytm::MusicVideo> },
     /// A subscribe or unsubscribe went through (`ok`), or didn't.
     Subscribed { channel_id: String, on: bool, ok: bool },
-    PlaylistCreated { id: String, songs: usize },
+    /// A playlist was made: its id and name, and how many songs it started with.
+    PlaylistCreated { id: String, title: String, songs: usize },
     PlaylistChanged { id: String, message: &'static str, seq: Option<u64> },
     /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
     /// `done`, here and in `AddFailed`: an answer to an add the Add to playlist dialog's
@@ -2225,7 +2226,7 @@ impl Backend {
                         many => ytm::create_playlist_with(api, &title, many).await?,
                     };
                     note_new_playlist(&self.new_playlists, &id);
-                    Resp::PlaylistCreated { id, songs: video_ids.len() }
+                    Resp::PlaylistCreated { id, title, songs: video_ids.len() }
                 }
                 Req::EditPlaylist { id, title, description, privacy, cover } => {
                     ytm::edit_playlist(api, &id, &title, &description, privacy.as_deref()).await?;

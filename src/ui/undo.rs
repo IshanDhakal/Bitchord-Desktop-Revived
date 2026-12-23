@@ -47,10 +47,21 @@ impl App {
         self.undo = Some(undo);
     }
 
+    /// The Undo stands: what it would take back here goes with it, and what tells
+    /// YouTube Music.
+    fn take_undo_request(&mut self) -> Option<Req> {
+        let undo = self.undo.take()?;
+        // A playlist deleted here leaves the made list too (#974).
+        if let Undo::Delete { id, .. } = &undo {
+            self.made_playlists.retain(|(c, _)| !matches!(&c.target, Target::Playlist(p) if p == id));
+        }
+        undo.into_req()
+    }
+
     /// The toast's Undo is gone (or about to be): what it could take back stands, and
     /// YouTube Music is told.
     pub(super) fn settle(&mut self) {
-        let Some(req) = self.undo.take().and_then(Undo::into_req) else { return };
+        let Some(req) = self.take_undo_request() else { return };
         // Hidden through loads until YouTube Music lists them gone: it's only told now.
         // The removal intent stays until its answer comes, so the dialog's tick and
         // membership answer keep honouring the untick while the request is in flight.
@@ -63,9 +74,14 @@ impl App {
     /// The same, waited for: the app closing, or signing out or switching channel,
     /// can't leave it to go after.
     pub(super) fn settle_now(&mut self) {
-        if let Some(req) = self.undo.take().and_then(Undo::into_req) {
+        if let Some(req) = self.take_undo_request() {
             self.backend.request_now(req);
         }
+    }
+
+    /// The playlists the sidebar and Library show: the library's, or last launch's.
+    pub(super) fn playlist_cards(&mut self) -> Option<&mut Vec<Card>> {
+        self.library.as_mut().map(|l| &mut l.playlists).or(self.sidebar_cache.as_mut())
     }
 
     /// Likes of `tracks` taken away here at once, and from YouTube Music (by `send`) once
