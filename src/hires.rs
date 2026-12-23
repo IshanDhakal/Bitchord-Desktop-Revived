@@ -1055,17 +1055,23 @@ async fn open_first_with_policy(http: &reqwest::Client, client: &Arc<Client>, ca
     let mut external = None;
     let mut rows = Vec::new();
     for &round in rounds {
-        let mut held = 0;
+        let mut pool: Vec<&Candidate> = Vec::new();
         for c in candidates.iter().filter(|c| !atmos || c.atmos == round) {
             if is_external(c) {
                 if external.is_none() && (!c.lossy || (atmos && c.atmos)) {
                     external = Some(c);
                 }
-            } else if held < STREAM_TRIES {
-                rows.push(c);
-                held += 1;
+            } else {
+                pool.push(c);
             }
         }
+        // Stereo and decoder-free Auto reject a verified Atmos stream after
+        // opening it; keep mixed and plain rows in the bounded slot budget ahead
+        // of Atmos-only hints so they cannot crowd out a playable FLAC row.
+        if !atmos && policy.skip_atmos {
+            pool.sort_by_key(|c| c.atmos && !c.stereo);
+        }
+        rows.extend(pool.into_iter().take(STREAM_TRIES));
     }
     // A cached immersive pick comes after held Atmos, before stereo. Keep
     // ordinary external picks behind held lossless to avoid duplicate adds.
@@ -2189,6 +2195,45 @@ mod tests {
             }
         });
         (base, server)
+    }
+
+    /// A loopback addon whose `/track.m4a` is a real one-frame JOC MP4, so a lookup
+    /// that reaches Dolby verification decodes a verified Atmos stream.
+    async fn serve_atmos_addon<F>(respond: F) -> (String, tokio::task::JoinHandle<()>, tokio::sync::mpsc::UnboundedReceiver<String>)
+    where
+        F: Fn(&str, &str) -> Option<(u16, Vec<u8>)> + Send + Sync + 'static,
+    {
+        let mp4 = crate::dash::test_dolby_mp4(&[&crate::dash::test_atmos_dolby_frame()]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let origin = base.clone();
+        let (requests, seen) = tokio::sync::mpsc::unbounded_channel();
+        let respond = Arc::new(respond);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (requests, mp4, respond, origin) = (requests.clone(), mp4.clone(), respond.clone(), origin.clone());
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).await.unwrap_or(0) == 0 { return; }
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).await.unwrap_or(0) > 0 && header != "\r\n" { header.clear(); }
+                    drop(reader);
+                    let target = request.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let _ = requests.send(target.clone());
+                    let path = target.split('?').next().unwrap_or("");
+                    let (status, body) = if path == "/track.m4a" {
+                        (200, mp4)
+                    } else {
+                        respond(path, &origin).unwrap_or((404, Vec::new()))
+                    };
+                    let head = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (base, server, seen)
     }
 
     #[tokio::test]
@@ -4138,62 +4183,97 @@ mod tests {
 
     #[tokio::test]
     async fn skip_atmos_rejects_a_verified_atmos_stream_from_a_mixed_row() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let mp4 = crate::dash::test_dolby_mp4(&[&crate::dash::test_atmos_dolby_frame()]);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let stream_json = serde_json::json!({
-            "url": format!("{base}/track.m4a"),
-            "format": "m4a", "codec": "eac3_joc", "container": "mp4", "size": mp4.len()
-        }).to_string();
-        let (requests, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let server = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let (requests, mp4, stream_json) = (requests.clone(), mp4.clone(), stream_json.clone());
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut socket);
-                    let mut request = String::new();
-                    if reader.read_line(&mut request).await.unwrap_or(0) == 0 { return; }
-                    let mut header = String::new();
-                    while reader.read_line(&mut header).await.unwrap_or(0) > 0 && header != "\r\n" { header.clear(); }
-                    drop(reader);
-                    let target = request.split_whitespace().nth(1).unwrap_or("").to_owned();
-                    let _ = requests.send(target.clone());
-                    let (status, body): (u16, Vec<u8>) = match target.split('?').next().unwrap_or("") {
-                        "/manifest.json" => (200, br#"{"id":"test"}"#.to_vec()),
-                        "/search" => (200, br#"{"tracks":[{"id":"mixed","title":"Test Song","artist":"Test Artist","audioModes":["STEREO","DOLBY_ATMOS"],"quality":"Lossless","format":"flac"}]}"#.to_vec()),
-                        "/stream/mixed" => (200, stream_json.into_bytes()),
-                        "/track.m4a" => (200, mp4),
-                        _ => (404, Vec::new()),
-                    };
-                    let head = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                    let _ = socket.write_all(head.as_bytes()).await;
-                    let _ = socket.write_all(&body).await;
-                });
-            }
-        });
-        let client = Arc::new(Client::new(&base).unwrap());
+        let (base, server, mut seen) = serve_atmos_addon(|path, origin| match path {
+            "/manifest.json" => Some((200, br#"{"id":"test"}"#.to_vec())),
+            "/search" => Some((200, br#"{"tracks":[{"id":"mixed","title":"Test Song","artist":"Test Artist","audioModes":["STEREO","DOLBY_ATMOS"],"quality":"Lossless","format":"flac"}]}"#.to_vec())),
+            "/stream/mixed" => Some((200, serde_json::json!({
+                "url": format!("{origin}/track.m4a"),
+                "format": "m4a", "codec": "eac3_joc", "container": "mp4"
+            }).to_string().into_bytes())),
+            _ => None,
+        }).await;
         let track = crate::model::Track {
             title: "Test Song".into(),
             artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
             ..Default::default()
         };
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let found = find_with_policy(
-            &http,
-            &[client],
-            &track,
-            false,
-            tokio::time::Instant::now() + Duration::from_secs(5),
-            Lookup::Playback,
-            FindPolicy { lossless_first: true, skip_atmos: true },
-        ).await;
-        assert!(found.is_none(), "the verified Atmos rendition must be rejected under Stereo/no-decoder");
-        let mut log = Vec::new();
-        while let Ok(target) = seen.try_recv() { log.push(target); }
-        assert!(log.iter().any(|t| t.starts_with("/stream/mixed")), "{log:?}");
-        assert!(!log.iter().any(|t| t.contains("atmos=")), "no Atmos request: {log:?}");
+        for (skip_atmos, expect_atmos) in [(false, true), (true, false)] {
+            let client = Arc::new(Client::new(&base).unwrap());
+            let found = find_with_policy(
+                &http,
+                &[client],
+                &track,
+                false,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                Lookup::Startup,
+                FindPolicy { lossless_first: true, skip_atmos },
+            ).await;
+            let mut log = Vec::new();
+            while let Ok(target) = seen.try_recv() { log.push(target); }
+            assert!(log.iter().any(|t| t.starts_with("/stream/mixed")), "{log:?}");
+            assert!(log.iter().any(|t| t.split('?').next() == Some("/track.m4a")), "verification must download the media: {log:?}");
+            assert!(!log.iter().any(|t| t.contains("atmos=")), "no Atmos request: {log:?}");
+            if expect_atmos {
+                let stream = found.expect("the verified Atmos stream should be returned when Atmos is allowed");
+                assert!(stream.info.atmos, "the control must verify a real Atmos rendition");
+            } else {
+                assert!(found.is_none(), "the verified Atmos rendition must be rejected under Stereo/no-decoder");
+            }
+        }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn stereo_and_decoder_free_auto_reach_flac_behind_atmos_only_rows() {
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            duration: Some(200),
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for policy in [
+            crate::backend::WindowsPolicy::new(crate::backend::WindowsQuality::Stereo, true, true),
+            crate::backend::WindowsPolicy::new(crate::backend::WindowsQuality::Auto, false, false),
+        ] {
+            let (base, server, mut seen) = serve_atmos_addon(|path, origin| match path {
+                "/manifest.json" => Some((200, br#"{"id":"test","name":"Test Addon","resources":["search"]}"#.to_vec())),
+                "/search" => Some((200, br#"{"tracks":[
+                    {"id":"atmos1","title":"Test Song","artist":"Test Artist","duration":200,"audioMode":"DOLBY_ATMOS","format":"flac"},
+                    {"id":"atmos2","title":"Test Song","artist":"Test Artist","duration":200,"audioMode":"DOLBY_ATMOS","format":"flac"},
+                    {"id":"atmos3","title":"Test Song","artist":"Test Artist","duration":200,"audioMode":"DOLBY_ATMOS","format":"flac"},
+                    {"id":"atmos4","title":"Test Song","artist":"Test Artist","duration":200,"audioMode":"DOLBY_ATMOS","format":"flac"},
+                    {"id":"flac","title":"Test Song","artist":"Test Artist","duration":199,"quality":"Lossless","format":"flac"}
+                ]}"#.to_vec())),
+                "/stream/flac" => Some((200, br#"{"url":"https://example.invalid/test.flac","format":"flac","size":8192,"bitDepth":16}"#.to_vec())),
+                "/stream/atmos1" | "/stream/atmos2" | "/stream/atmos3" | "/stream/atmos4" => Some((200, serde_json::json!({
+                    "url": format!("{origin}/track.m4a"),
+                    "format": "m4a", "codec": "eac3_joc", "container": "mp4"
+                }).to_string().into_bytes())),
+                _ => None,
+            }).await;
+            let client = Arc::new(Client::new(&base).unwrap());
+            let prefer_atmos = policy.prefer_atmos();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let stream = tokio::time::timeout(Duration::from_secs(3), find_with_policy(
+                &http,
+                &[client],
+                &track,
+                prefer_atmos,
+                deadline,
+                Lookup::Startup,
+                policy.find_policy(prefer_atmos),
+            )).await.expect("lookup timed out").expect("the FLAC row behind the Atmos-only rows should play");
+            assert_eq!(stream.url, "https://example.invalid/test.flac");
+            assert!(stream.info.lossless() && !stream.info.atmos);
+            let mut log = Vec::new();
+            while let Ok(target) = seen.try_recv() { log.push(target); }
+            assert!(log.iter().any(|t| t.split('?').next() == Some("/stream/flac")), "{log:?}");
+            assert!(log.iter().filter(|t| t.starts_with("/stream/")).count() <= STREAM_TRIES, "stream calls must stay bounded: {log:?}");
+            assert!(!log.iter().any(|t| t.contains("atmos=")), "no Atmos request: {log:?}");
+            server.abort();
+        }
     }
 
     #[tokio::test]
