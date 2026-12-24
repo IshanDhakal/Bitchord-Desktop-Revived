@@ -2844,7 +2844,13 @@ fn before_translation(title: &str, latin_only: bool) -> Option<String> {
     }
     let mut words = extra.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
     let guest = words.clone().next().is_some_and(|w| GUEST_WORDS.contains(&w));
-    let version = words.any(|w| VERSION_WORDS.contains(&w)) || ["版", "现场", "現場", "伴奏", "翻唱"].iter().any(|w| extra.contains(w));
+    // A version phrase is headed or closed by its qualifier word — "(Live at Budokan)",
+    // "(Orchestral)", "(MTV Unplugged)". One named inside a translation — "(A Night of
+    // Orchestral Music)" — is the translation's own word, not the recording's kind.
+    let version = {
+        let (first, last) = (words.next(), words.last());
+        first.is_some_and(|w| VERSION_WORDS.contains(&w)) || last.is_some_and(|w| VERSION_WORDS.contains(&w))
+    } || ["版", "现场", "現場", "伴奏", "翻唱"].iter().any(|w| extra.contains(w));
     let base = (!guest && !version && base.chars().any(char::is_alphabetic) && !latin(&fold(base))).then(|| base.trim_end().to_owned())?;
     Some(before_translation(&base, latin_only).unwrap_or(base))
 }
@@ -2892,6 +2898,9 @@ mod tests {
             "夜)",
             "Yoru ni Kakeru (夜に駆ける)",
             "(Yoru ni Kakeru)",
+            // A translation closing in a qualifier word reads as a version phrase: kept
+            // whole, for the title to err long rather than short.
+            "夜 (Yoru ni Kakeru Live)",
         ] {
             assert_eq!(title_before_translation(title), None, "{title}");
         }
@@ -2904,6 +2913,9 @@ mod tests {
             ("夜に駆ける（Yoru ni Kakeru）", "夜に駆ける"),
             ("夜に駆ける 【Yoru ni Kakeru】", "夜に駆ける"),
             ("孤勇者 - Warrior of the Darkness", "孤勇者"),
+            // A qualifier named inside a translation is the translation's word, not the
+            // recording's kind — the romanization still comes off.
+            ("交響楽の夜 (A Night of Orchestral Music)", "交響楽の夜"),
             // A bracket in the title's own script is part of it, and so is a number.
             ("曲名 (TVサイズ)", "曲名 (TVサイズ)"),
             ("曲名 (弾き語り)", "曲名 (弾き語り)"),
@@ -2914,9 +2926,12 @@ mod tests {
             ("夜)", "夜)"),
             ("孤勇者 (《英雄聯盟》主題曲) - Warrior of the Darkness", "孤勇者 (《英雄聯盟》主題曲)"),
             ("夜に駆ける (Live)", "夜に駆ける (Live)"),
-            // A recording qualifier the romanization doesn't carry: it stays too.
+            // A recording qualifier the romanization doesn't carry: it stays too —
+            // headed or closed by its own word, wherever in the phrase the venue goes.
             ("夜に駆ける (Unplugged)", "夜に駆ける (Unplugged)"),
             ("夜に駆ける (Orchestral)", "夜に駆ける (Orchestral)"),
+            ("夜に駆ける (Live at Budokan)", "夜に駆ける (Live at Budokan)"),
+            ("夜に駆ける (MTV Unplugged)", "夜に駆ける (MTV Unplugged)"),
             ("夜に駆ける (feat. Someone)", "夜に駆ける (feat. Someone)"),
             ("Yoru ni Kakeru (夜に駆ける)", "Yoru ni Kakeru (夜に駆ける)"),
             ("Lemon (Remix)", "Lemon (Remix)"),
