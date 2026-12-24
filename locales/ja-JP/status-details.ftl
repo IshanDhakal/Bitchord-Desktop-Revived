@@ -32,12 +32,15 @@ status-age-restricted = 年齢制限があります
 status-plays = { $count ->
     [one] { $shown } 回再生
    *[other] { $shown } 回再生
+}
 status-subscribers = { $count ->
     [one] 登録者数 { $shown } 人
    *[other] 登録者数 { $shown } 人
+}
 status-monthly-audience = { $count ->
     [one] 月間リスナー数 { $shown } 人
    *[other] 月間リスナー数 { $shown } 人
+}
 discord-view-artist = アーティストへ移動
 discord-view-album = アルバムへ移動
 status-settings-bad-value = 設定ファイル内の「{ $setting }」に、このアプリで使用できない値が含まれています。設定は変更されていません。
