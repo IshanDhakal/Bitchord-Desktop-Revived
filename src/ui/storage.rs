@@ -50,7 +50,7 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
     if let Some((songs, bytes)) = app.storage.take_removed() {
         app.toast(format!("Removed {songs} songs, {} freed", cache::format_size(bytes)));
     }
-    if !pages::filter_show(ui, "Storage cache disk space covers lyrics downloads remove clear junk folder keep played songs") {
+    if !pages::filter_show(ui, "Storage cache disk space covers lyrics downloads remove clear junk folder keep played songs on disk for") {
         return;
     }
     let now = ui.input(|i| i.time);
