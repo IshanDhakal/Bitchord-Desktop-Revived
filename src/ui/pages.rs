@@ -1706,8 +1706,9 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 let cards = if is_album { &l.albums } else { &l.playlists };
                 cards.iter().any(|card| card.target == target)
             });
-            // Saving only applies to someone else's playlist or an album.
-            let save_id = if is_album { c.save_id.clone() } else { (!c.owned).then(|| id.to_owned()) };
+            // Saving only applies to someone else's playlist or an album — an automatic
+            // list isn't savable even though it isn't owned either.
+            let save_id = if is_album { c.save_id.clone() } else { (!c.owned && !auto).then(|| id.to_owned()) };
             let owned = !is_album && c.owned;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
