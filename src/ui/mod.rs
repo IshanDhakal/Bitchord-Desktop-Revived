@@ -1652,7 +1652,9 @@ impl App {
             home_loading: true,
             home_stale: true,
             home_revision: 1,
-            home_asked: 0,
+            // The startup request (Req::Home, above) is asked at that revision, so its
+            // reply clears the startup staleness instead of asking for the feed twice.
+            home_asked: 1,
             home_gen: 0,
             home_mood: false,
             reco: Default::default(),
