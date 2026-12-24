@@ -4,8 +4,10 @@
 //! One file per song in `audio_cache/` in the data folder, `<video id>.cache`: a short
 //! tag, the length of a JSON header, the header (what the audio is), then the audio.
 //!
-//! - Read after Downloads and before the network (`Backend::find_stream`). A song read is
-//!   marked as used, which is what the trim goes by.
+//! - Read after Downloads and only inside the YouTube arm of `Backend::resolve` (`find_stream`
+//!   comes through it): the kept copy is YouTube's own, so a source above YouTube with the
+//!   song plays its own copy first, and YouTube switched off means the kept copy doesn't
+//!   play either. A song read is marked as used, which is what the trim goes by.
 //! - Written only for a stream that came whole: one file (not HLS segments or a podcast's
 //!   feed), every byte there, no error, not stopped, not the windowed kind kept only in
 //!   part (over 40 MB), and with an audio file's first bytes.

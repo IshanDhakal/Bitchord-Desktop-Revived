@@ -3129,11 +3129,11 @@ impl Backend {
                 } else if fallback.is_none() && let Some(kind) = source2.music_source() {
                     failed.push(kind);
                     log::warn!("{video_id}: the {} stream it opened won't play; trying the remaining sources", kind.label());
-                    let Ok((source, stream)) = this.resolve(
+                    let Ok(found) = this.resolve(
                         &video_id, false, re_resolve.as_ref(), this.allow_direct(),
                         false, &failed, &mut deferred_addons,
                     ).await else { break };
-                    let (retry, _, deferred, next_fallback) = this.start_stream(&video_id, Found::Url(source, stream), false, deferred_addons);
+                    let (retry, source, deferred, next_fallback) = this.start_stream(&video_id, found, false, deferred_addons);
                     (retry, source, deferred, next_fallback)
                 } else {
                     break;
@@ -3543,21 +3543,27 @@ impl Backend {
         if let Some(shared) = tokio::task::spawn_blocking(move || crate::downloads::open(&id).or_else(|| crate::local::open(&id))).await? {
             return Ok((Found::Saved(shared), None));
         }
-        if self.audio_cache.load(Ordering::Relaxed) > 0 {
-            // High quality with Premium plays the web player's stream: a standard copy isn't it.
-            let want_premium = self.hq.load(Ordering::Relaxed) && !self.known_not_premium() && matches!(self.api.account(), Some(session) if self.is_premium(&session).await);
-            let (dir, id) = (self.data_dir.clone(), video_id.to_owned());
-            if let Some(shared) = tokio::task::spawn_blocking(move || crate::audio_cache::open(&dir, &id, want_premium)).await? {
-                return Ok((Found::Saved(shared), None));
-            }
-        }
         // With "play YouTube first" on, the addons are left to the background upgrade
         // instead of the play path — unless YouTube itself is turned off, in which case
-        // pre-YouTube sources are the only way to play the track.
+        // pre-YouTube sources are the only way to play the track. The kept copy of a
+        // played song is read inside resolve's YouTube arm: it's YouTube's own, so a
+        // source above with the song still plays its copy first.
         let allow_hires = self.allow_direct();
         let mut deferred = None;
-        let (source, s) = self.resolve(video_id, false, track, allow_hires, prefetch, &[], &mut deferred).await?;
-        Ok((Found::Url(source, s), deferred))
+        let found = self.resolve(video_id, false, track, allow_hires, prefetch, &[], &mut deferred).await?;
+        Ok((found, deferred))
+    }
+
+    /// The kept copy of a played song (Settings › Storage › Keep played songs on disk),
+    /// when the setting is on and the copy is of the quality the play wants.
+    async fn kept_copy(&self, video_id: &str) -> anyhow::Result<Option<Arc<Shared>>> {
+        if self.audio_cache.load(Ordering::Relaxed) == 0 {
+            return Ok(None);
+        }
+        // High quality with Premium plays the web player's stream: a standard copy isn't it.
+        let want_premium = self.hq.load(Ordering::Relaxed) && !self.known_not_premium() && matches!(self.api.account(), Some(session) if self.is_premium(&session).await);
+        let (dir, id) = (self.data_dir.clone(), video_id.to_owned());
+        tokio::task::spawn_blocking(move || crate::audio_cache::open(&dir, &id, want_premium)).await.map_err(anyhow::Error::from)
     }
 
     async fn startup_addon(&self, video_id: &str, deferred: &(Vec<Arc<hires::Client>>, Track)) -> Option<Found> {
@@ -3690,7 +3696,12 @@ impl Backend {
         }
         // As the setting is now: a change while this one downloads is for the next.
         let format = crate::downloads::format();
-        let (source, s) = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None).await?;
+        let found = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None).await?;
+        // `best` never reads the kept copy, so this is always the network's own stream.
+        let (source, s) = match found {
+            Found::Url(source, s) => (source, s),
+            Found::Saved(_) => unreachable!("a download never takes the kept copy"),
+        };
         log::info!("download {}: {} bytes from {source:?}", t.id, s.size);
         // Downloads stay on the file stream: they're saved as the .m4a it is, or
         // converted to an .mp3.
@@ -3844,7 +3855,7 @@ impl Backend {
     /// as a tagged .m4a.
     /// `allow_hires`: the sources before YouTube are tried (playback only).
     /// `failed`: sources whose streams already failed to decode on this play.
-    async fn resolve(&self, video_id: &str, best: bool, track: Option<&Track>, allow_hires: bool, prefetch: bool, failed: &[MusicSource], deferred_addons: &mut DeferredAddons) -> anyhow::Result<(Source, ResolvedStream)> {
+    async fn resolve(&self, video_id: &str, best: bool, track: Option<&Track>, allow_hires: bool, prefetch: bool, failed: &[MusicSource], deferred_addons: &mut DeferredAddons) -> anyhow::Result<Found> {
         let youtube = best || self.source_on(MusicSource::Youtube);
         let reverted = self.reverted.lock().unwrap().contains(video_id);
         if allow_hires
@@ -3884,15 +3895,22 @@ impl Backend {
                         Some(info) => log::info!("{video_id}: {} audio from {}", info.badge(), info.source),
                         None => log::info!("{video_id}: played from {} ({:.1}s)", kind.label(), started.elapsed().as_secs_f32()),
                     }
-                    return Ok((source, s));
+                    return Ok(Found::Url(source, s));
                 }
                 log::info!("{video_id}: {} had nothing ({:.1}s)", kind.label(), started.elapsed().as_secs_f32());
             }
         }
         // Downloads always come from YouTube. For playback, try it if enabled
         // before going back to any addons whose manifest renditions were deferred.
+        // The kept copy answers in the YouTube stream's place — it is YouTube's own,
+        // never a stand-in for the sources above it (the priority list is Settings'
+        // promise) — and only for playback: a download saves its own file.
         let result = if youtube {
-            self.resolve_youtube(video_id, best).await
+            if !best && let Some(shared) = self.kept_copy(video_id).await? {
+                Ok(Found::Saved(shared))
+            } else {
+                self.resolve_youtube(video_id, best).await.map(|(source, s)| Found::Url(source, s))
+            }
         } else {
             Err(anyhow::anyhow!("YouTube Music is switched off in Settings \u{203a} Music sources, and no source before it has the song"))
         };
@@ -3902,7 +3920,7 @@ impl Backend {
             && let Some((sources, track)) = deferred_addons.take()
             && let Some(stream) = self.lookup_hires(&sources, &track, hires::Lookup::Startup).await
         {
-            return Ok((Source::HiRes, stream));
+            return Ok(Found::Url(Source::HiRes, stream));
         }
         result
     }
