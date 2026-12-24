@@ -676,7 +676,9 @@ fn tag_mp3(path: &Path, t: &Track, cover: Option<Vec<u8>>) -> anyhow::Result<()>
     file.extend_from_slice(&[(size >> 21) as u8 & 0x7f, (size >> 14) as u8 & 0x7f, (size >> 7) as u8 & 0x7f, size as u8 & 0x7f]);
     file.extend_from_slice(&frames);
     file.extend_from_slice(&audio);
-    std::fs::write(path, file)?;
+    // Through a temp file: a plain write truncates the audio first, and a rewrite cut
+    // short by disk space would leave nothing for `save` to keep as the untagged file.
+    crate::cache::write_atomic(path, &file)?;
     Ok(())
 }
 
