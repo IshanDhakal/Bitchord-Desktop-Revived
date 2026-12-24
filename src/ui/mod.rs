@@ -706,6 +706,12 @@ pub struct App {
     /// Home is asked for on the next visit: none has arrived yet, the last request
     /// failed, or something changed it.
     home_stale: bool,
+    /// Home's invalidation count, bumped whenever the feed goes stale, so a reply can
+    /// tell whether it covers every invalidation yet (`home_asked`).
+    home_revision: u64,
+    /// The revision Home was last asked at: a reply clears staleness only when nothing
+    /// has invalidated the feed since.
+    home_asked: u64,
     /// The Home feed's generation, advanced whenever a fresh Home arrives or the music
     /// videos switch flips: a next page asked of an older feed is answered past its time.
     home_gen: u64,
@@ -1645,6 +1651,8 @@ impl App {
             home: None,
             home_loading: true,
             home_stale: true,
+            home_revision: 1,
+            home_asked: 0,
             home_gen: 0,
             home_mood: false,
             reco: Default::default(),
@@ -2234,11 +2242,18 @@ impl App {
     /// it is until the new data arrives.
     fn refresh(&mut self) {
         if self.page == Page::Home {
-            self.home_stale = true;
+            self.invalidate_home();
         }
         let changed = self.page_changed;
         self.page_loaded();
         self.page_changed = changed;
+    }
+
+    /// The Home feed is no longer what it shows: the next visit asks for it again. Each
+    /// invalidation bumps the count a reply must cover (`home_asked`).
+    fn invalidate_home(&mut self) {
+        self.home_stale = true;
+        self.home_revision = self.home_revision.wrapping_add(1);
     }
 
     /// Whether a visit to Home asks for it.
@@ -2275,6 +2290,7 @@ impl App {
         }
         let req = match &self.page.clone() {
             Page::Home if self.home_due() => {
+                self.home_asked = self.home_revision;
                 self.home_loading = true;
                 self.home_mood = false;
                 Some(Req::Home(None, self.home_videos))
@@ -2381,7 +2397,8 @@ impl App {
 
     /// Ask for Home (`params`: a mood's): Home waits for this one now.
     pub(super) fn request_home(&mut self, params: Option<String>) {
-        self.home_stale = true;
+        self.invalidate_home();
+        self.home_asked = self.home_revision;
         self.home_load = self.next_load();
         self.backend.request_load(Req::Home(params, self.home_videos), self.home_load);
     }

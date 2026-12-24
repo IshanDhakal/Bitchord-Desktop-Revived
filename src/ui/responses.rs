@@ -425,7 +425,7 @@ impl App {
                     self.request_home(None);
                 } else {
                     // Picked up by the next visit to Home.
-                    self.home_stale = true;
+                    self.invalidate_home();
                 }
             }
             Resp::Suggest { query, round, terms, mut hits } => {
@@ -1322,7 +1322,12 @@ impl App {
             picks_expanded: false,
         });
         self.home_loading = false;
-        self.home_stale = false;
+        // Only a reply covering every invalidation so far clears staleness: one asked
+        // before a newer invalidation (a speed-dial change, Restricted Mode) leaves the
+        // feed due again, so the next visit asks for it as it did before.
+        if self.home_revision == self.home_asked {
+            self.home_stale = false;
+        }
         if self.page == Page::Home {
             self.loading = false;
         }

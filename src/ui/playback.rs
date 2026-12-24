@@ -1460,7 +1460,7 @@ impl App {
         }
         self.backend.set_hide_explicit(self.hide_explicit, self.restricted_mode);
         // Restricted Mode changes what Home is sent: the next visit asks for it again.
-        self.home_stale = true;
+        self.invalidate_home();
     }
 
     fn clear_filtered_suggestions(&mut self) {
