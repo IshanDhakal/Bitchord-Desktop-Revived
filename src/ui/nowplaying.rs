@@ -163,7 +163,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
                     let area = if side_by_side { Rect::from_min_size(rect.min, Vec2::splat(rect.height())) } else { rect };
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
                     child.set_clip_rect(area);
-                    widgets::paint_cover_fill(&child, area, &track.thumbs, Color32::from_gray((b.np_dim.clamp(0.0, 1.0) * 255.0) as u8));
+                    widgets::paint_song_cover_fill(&child, area, track, Color32::from_gray((b.np_dim.clamp(0.0, 1.0) * 255.0) as u8));
                     if side_by_side {
                         let fade = Rect::from_min_max(pos2(area.center().x - area.width() * 0.1, area.top()), area.max);
                         super::shell::hgradient(&painter, fade, Color32::TRANSPARENT, solid);
@@ -1116,6 +1116,12 @@ pub(super) fn video_placeholder(ui: &Ui, picture: Rect, track: &crate::model::Tr
         let ratio = t.width as f32 / t.height.max(1) as f32;
         // 16:9 inside a 4:3 frame, as the smaller ones are: the middle three quarters.
         let uv = if (1.2..1.6).contains(&ratio) { Rect::from_min_max(pos2(0.0, 0.125), pos2(1.0, 0.875)) } else { Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)) };
+        // Offline, a downloaded one's cover from its file: the 16:9 of that.
+        if let Some((texture, _)) = widgets::file_cover_for(ui, track, Some(&t.url), (picture.height() * ui.ctx().pixels_per_point()) as u32) {
+            let wide = crate::model::Thumb::wide_uv_for(texture.size.x.round() as u32, texture.size.y.round() as u32);
+            egui::Image::from_texture(texture).uv(wide).corner_radius(egui::CornerRadius::same(radius as u8)).paint_at(ui, picture);
+            return;
+        }
         widgets::paint_remote(ui, &t.url, picture, radius, uv, Color32::WHITE);
         if let Some(big) = crate::model::ytimg_max(&t.url) {
             widgets::paint_when_ready(ui, &big, picture, radius, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
@@ -1268,7 +1274,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / cs.spin_secs.max(4.0) as f64) % std::f64::consts::TAU;
         }
         let angle = if cs.shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
-        widgets::paint_disc(ui, egui::Id::unique("np-art"), drawn.center(), drawn.width() / 2.0, &track.thumbs, angle, tint, px);
+        widgets::paint_disc(ui, egui::Id::unique("np-art"), drawn.center(), drawn.width() / 2.0, track, angle, tint, px);
         if cs.shape == Shape::Record {
             // Vinyl: faint grooves and a spindle hole.
             let p = ui.painter();
@@ -1279,7 +1285,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             p.circle_filled(drawn.center(), drawn.width() * 0.022, Color32::from_rgb(10, 10, 12));
         }
     } else {
-        widgets::paint_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, &track.thumbs, drawn_radius, 1.0, px);
+        widgets::paint_song_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, track, drawn_radius, 1.0, px);
         // The song's animated cover over the still until its first frame arrives:
         // Apple's clip for its release, or Spotify's canvas where Apple has none.
         if let Some(s) = app.animated_cover(ui.ctx(), track, px) {
@@ -1401,14 +1407,36 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         None => status.position_smooth().as_secs_f32(),
     };
     let pos = app.seek_drag.unwrap_or(smooth).min(total.max(0.0));
+    // YouTube's "Most replayed" graph, risen over the seek line with Alt held over the
+    // sleeve — the fork's Now Playing keeps a seek line of its own here, apart from the
+    // bar at the foot, so it gets the graph too. Literal ids, so the state carries
+    // across the sleeve's two layouts (lyrics-only and column).
+    let heat_id = egui::Id::unique("np-heat-shown");
+    let open_id = egui::Id::unique("np-heat-open");
+    let heat = (total > 0.0).then(|| app.heatmap(total).cloned()).flatten();
+    let heat_was = if heat.is_some() { ui.ctx().data(|d| d.get_temp::<f32>(heat_id)).unwrap_or(0.0) } else { 0.0 };
     let hit = Rect::from_min_size(pos2(x0, info_y + 55.0), vec2(w, 16.0));
+    // Shown, the graph's strip over the line joins the seek's target: pointed at, it
+    // stays up, and a click on it seeks there. The line itself is laid out from the
+    // ungrown `hit` below, so it stays where it was as the target grows.
+    let target = Rect::from_min_max(pos2(x0, hit.top() - super::shell::HEAT_H * heat_was), hit.right_bottom());
     // Held for the handoff's first half: its last stretch is where the pointer is,
     // and seeking the queue's song from here would cut the mix.
-    let sresp = ui.interact(hit, ui.scope_id().with("np-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
+    let sresp = ui.interact(target, ui.scope_id().with("np-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
     let sresp = if total > 0.0 && !held { sresp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { sresp };
     sresp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, tr!("ui-seek")));
     app.seek_wheel.hover(&sresp);
     let focus = theme::anim_bool(ui.ctx(), "np-seek-h", total > 0.0 && !held && (sresp.hovered() || sresp.dragged()), 0.18);
+    // Alt over the sleeve brings the graph up; then pointing anywhere in the sleeve
+    // keeps it, Alt let go or not.
+    let on_sleeve = sresp.hovered() || sresp.dragged() || ui.rect_contains_pointer(col);
+    let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    // Asked every frame: it keeps track of when Alt went down.
+    let alt = super::shell::alt_alone(ui);
+    let open = heat.is_some() && on_sleeve && (was_open || alt);
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    let heat_shown = if heat.is_some() { theme::anim_bool(ui.ctx(), "np-heat", open, 0.2) } else { 0.0 };
+    ui.ctx().data_mut(|d| d.insert_temp(heat_id, heat_shown));
     let thick = 4.0 + 4.0 * focus;
     let bar = Rect::from_min_max(pos2(x0, hit.center().y - thick / 2.0), pos2(x0 + w, hit.center().y + thick / 2.0));
     ui.painter().rect_filled(bar, thick / 2.0, Color32::from_white_alpha(38));
@@ -1422,8 +1450,8 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         ui.painter().rect_filled(tick, 1.0, theme::with_alpha(app.accent_color(), 0.9));
     }
     let frac = if total > 0.0 { (pos / total).clamp(0.0, 1.0) } else { 0.0 };
+    let fill = theme::lerp_color(Color32::from_white_alpha(163), Color32::from_white_alpha(240), focus);
     if frac > 0.0 {
-        let fill = theme::lerp_color(Color32::from_white_alpha(163), Color32::from_white_alpha(240), focus);
         ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, thick)), thick / 2.0, fill);
     }
     let at = |p: egui::Pos2| (((p.x - x0) / w.max(1.0)).clamp(0.0, 1.0) * total).max(0.0);
@@ -1457,6 +1485,10 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             app.seek_drag = None;
             app.actions.push(Action::Seek(at(p)));
         }
+    }
+    if let Some(heat) = &heat {
+        // Over the sleeve's rows above the line (the artist line), so drawn after them.
+        super::shell::paint_heat(ui.painter(), heat, bar, bar.left() + bar.width() * frac, heat_shown, fill);
     }
 
     // Transport: the reference's row — shuffle, previous, play, next, repeat — 52 tall,
@@ -2218,7 +2250,8 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
 fn submenu_row(ui: &mut Ui, label: &str, value: &str, dot: Option<Color32>, opens: bool, contents: impl FnOnce(&mut Ui)) {
     let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), if opens { Sense::click() } else { Sense::hover() });
     let resp = named(resp, label);
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::containers::menu::SubMenu::id_from_widget_id(resp.id));
+    let resp = if opens { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let open = opens && widgets::submenu_open(ui, &resp);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), opens && (resp.hovered() || open), 0.12);
     if h > 0.0 {
         ui.painter().rect_filled(row, theme::menu_row_radius(), theme::glass(0.12 * h));

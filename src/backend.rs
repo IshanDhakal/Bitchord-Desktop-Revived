@@ -127,6 +127,8 @@ pub enum Req {
     ClearCustomLyrics { track: Track, edit: u64 },
     /// SponsorBlock's parts of a video to skip.
     Segments { video_id: String },
+    /// YouTube's "Most replayed" graph of a video.
+    Heatmap { video_id: String },
     /// Romanization and translation for the lyric lines of one source. `generation` comes
     /// back with the answer, so one about lines the lyrics no longer are is never shown.
     LyricsExtras { video_id: String, source: String, lines: Vec<String>, lang: Option<String>, target: String, translate: bool, generation: u64 },
@@ -252,6 +254,7 @@ impl Req {
             Req::Delete { .. } => tr!("widget-delete-download"),
             Req::Lyrics { .. } | Req::ManualLyricsSearch { .. } | Req::SaveCustomLyrics { .. } | Req::ClearCustomLyrics { .. } => tr!("settings-lyrics"),
             Req::Segments { .. } => "SponsorBlock",
+            Req::Heatmap { .. } => tr!("player-most-replayed"),
             Req::LyricsExtras { .. } => tr!("settings-translation"),
             Req::Art { .. } => "Art",
             Req::Canvas { .. } => "Animated cover",
@@ -286,7 +289,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::SongAlbum(_) | Req::AutoRadio { .. } | Req::Lyrics { .. } | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
+        matches!(self, Req::Suggest { .. } | Req::Suggestions { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::SongAlbum(_) | Req::AutoRadio { .. } | Req::Lyrics { .. } | Req::Segments { .. } | Req::Heatmap { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
     }
 }
 
@@ -434,7 +437,7 @@ pub struct PlaylistSort {
 impl Collection {
     /// A podcast show: its page lists episodes.
     pub fn is_show(&self) -> bool {
-        ytm::list_id(&self.id) != self.id
+        ytm::is_show(&self.id)
     }
 
     /// "songs", or what this lists instead.
@@ -486,8 +489,10 @@ pub struct ArtistPage {
     /// "Top songs" playlist behind the shelf's Show all button.
     pub top_playlist: Option<String>,
     pub albums: Vec<Card>,
-    /// Their songs in your library ("From your library"); signed in only.
+    /// Some of their songs in your library ("From your library"); signed in only.
     pub library: Vec<Card>,
+    /// The playlist with all of them (see `ytm::library_artist`).
+    pub library_list: Option<String>,
     /// The "Singles & EPs" shelf, kept apart from the albums since BitChord's
     /// artist page gives each its own Show all.
     pub singles: Vec<Card>,
@@ -620,6 +625,8 @@ pub enum Resp {
     /// them was spent on the save), so the song's lyrics have to be asked for again.
     CustomLyricsSaveFailed { video_id: String, edit: u64 },
     Segments { video_id: String, segments: Vec<crate::sponsorblock::Segment> },
+    /// `Ok(None)`: YouTube has no graph for it. `Err`: the lookup failed (offline, say).
+    Heatmap { video_id: String, heatmap: Result<Option<crate::heatmap::Heatmap>, String> },
     /// Romanization/translation for one source's lines, arriving after them.
     LyricsExtras { video_id: String, source: String, target: String, extras: crate::translate::Extras, generation: u64 },
     /// `None`: there's no cover to take colours from (the song has none, or it couldn't
@@ -681,8 +688,10 @@ pub enum Resp {
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
     Collaboration(ytm::Collaboration),
-    /// Playback for `generation` failed before reaching the audio engine.
-    PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration> },
+    /// Playback for `generation` failed before reaching the audio engine. `without_premium`:
+    /// no stream was found, and the signed-in account is known not to have Premium, which
+    /// the account's uploads need: what YouTube says of them then reads as any video gone.
+    PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration>, without_premium: bool },
     /// What `generation` is playing from a hi-res source (codec, rate, depth, size).
     AudioInfo { generation: u64, info: crate::hires::Info },
     /// Whether an upgrade for `generation` is preparing a playable copy, and when it
@@ -1294,6 +1303,10 @@ pub struct Backend {
     /// High quality: with Premium, every song goes through the signed-in web player
     /// for its 256 kbps stream instead of the anonymous 128 kbps one.
     hq: Arc<std::sync::atomic::AtomicBool>,
+    /// Settings › Storage › Keep played songs on disk: the size kept to, in bytes; 0 when off.
+    audio_cache: Arc<std::sync::atomic::AtomicU64>,
+    /// Songs written to it this session, to trim it every so often.
+    audio_cache_writes: Arc<std::sync::atomic::AtomicUsize>,
     /// The backup stream is on: a bot-check refusal offers Safari's HLS (Settings › Network).
     backup_stream: Arc<std::sync::atomic::AtomicBool>,
     backup_stream_revision: Arc<std::sync::atomic::AtomicU64>,
@@ -1400,7 +1413,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1656,7 +1669,7 @@ impl Backend {
                 Err(e) if e.is_panic() => {
                     log::error!("{what}: request panicked");
                     match (play_gen, subscribe) {
-                        (Some(generation), _) => Some(Resp::PlayError { generation, msg: tr!("backend-unexpected-reply").into(), offer_backup_at: None }),
+                        (Some(generation), _) => Some(Resp::PlayError { generation, msg: tr!("backend-unexpected-reply").into(), offer_backup_at: None, without_premium: false }),
                         (_, Some((channel_id, on))) => Some(Resp::Subscribed { channel_id, on, ok: false }),
                         _ => (!quiet).then(|| Resp::Error(format!("{what} failed: YouTube didn't respond properly"))),
                     }
@@ -2104,6 +2117,10 @@ impl Backend {
                     let segments = crate::sponsorblock::segments(&self.http(), &video_id).await?;
                     Resp::Segments { video_id, segments }
                 }
+                Req::Heatmap { video_id } => {
+                    let heatmap = crate::heatmap::fetch(&self.http(), &video_id).await.map_err(|e| format!("{e:#}"));
+                    Resp::Heatmap { video_id, heatmap }
+                }
                 Req::LyricsExtras { video_id, source, lines, lang, target, translate, generation } => {
                     let key = format!("{video_id}_{source}");
                     let Some(extras) = self.translate.extras(&key, &lines, lang.as_deref(), &target, translate).await else { return Ok(None) };
@@ -2237,7 +2254,10 @@ impl Backend {
                     Ok(()) => return Ok(None),
                     Err(e) => {
                         log::warn!("play {video_id}: {e:#}");
-                        Resp::PlayError { generation, msg: format!("{e:#}"), offer_backup_at: None }
+                        // Only YouTube's "not available" answer, and only as the account that
+                        // asked: a switch since then has its own Premium, if any.
+                        let without_premium = gone(&e) && self.api.account().is_some() && self.not_premium_as_of(epoch);
+                        Resp::PlayError { generation, msg: format!("{e:#}"), offer_backup_at: None, without_premium }
                     }
                 },
                 Req::Prefetch { video_id, song_of, track } => {
@@ -3136,11 +3156,11 @@ impl Backend {
                 } else if fallback.is_none() && let Some(kind) = source2.music_source() {
                     failed.push(kind);
                     log::warn!("{video_id}: the {} stream it opened won't play; trying the remaining sources", kind.label());
-                    let Ok((source, stream)) = this.resolve(
+                    let Ok(found) = this.resolve(
                         &video_id, false, re_resolve.as_ref(), this.allow_direct(),
                         false, &failed, &mut deferred_addons,
                     ).await else { break };
-                    let (retry, _, deferred, next_fallback) = this.start_stream(&video_id, Found::Url(source, stream), false, deferred_addons);
+                    let (retry, source, deferred, next_fallback) = this.start_stream(&video_id, found, false, deferred_addons);
                     (retry, source, deferred, next_fallback)
                 } else {
                     break;
@@ -3232,7 +3252,7 @@ impl Backend {
                             Some(failure) => (failure.reason, failure.offer_backup.then_some(at)),
                             None => (format!("decode: {e}"), None),
                         };
-                        let _ = tx.send(Resp::PlayError { generation, msg, offer_backup_at });
+                        let _ = tx.send(Resp::PlayError { generation, msg, offer_backup_at, without_premium: false });
                         wake();
                     }
                 },
@@ -3552,11 +3572,25 @@ impl Backend {
         }
         // With "play YouTube first" on, the addons are left to the background upgrade
         // instead of the play path — unless YouTube itself is turned off, in which case
-        // pre-YouTube sources are the only way to play the track.
+        // pre-YouTube sources are the only way to play the track. The kept copy of a
+        // played song is read inside resolve's YouTube arm: it's YouTube's own, so a
+        // source above with the song still plays its copy first.
         let allow_hires = self.allow_direct();
         let mut deferred = None;
-        let (source, s) = self.resolve(video_id, false, track, allow_hires, prefetch, &[], &mut deferred).await?;
-        Ok((Found::Url(source, s), deferred))
+        let found = self.resolve(video_id, false, track, allow_hires, prefetch, &[], &mut deferred).await?;
+        Ok((found, deferred))
+    }
+
+    /// The kept copy of a played song (Settings › Storage › Keep played songs on disk),
+    /// when the setting is on and the copy is of the quality the play wants.
+    async fn kept_copy(&self, video_id: &str) -> anyhow::Result<Option<Arc<Shared>>> {
+        if self.audio_cache.load(Ordering::Relaxed) == 0 {
+            return Ok(None);
+        }
+        // High quality with Premium plays the web player's stream: a standard copy isn't it.
+        let want_premium = self.hq.load(Ordering::Relaxed) && !self.known_not_premium() && matches!(self.api.account(), Some(session) if self.is_premium(&session).await);
+        let (dir, id) = (self.data_dir.clone(), video_id.to_owned());
+        tokio::task::spawn_blocking(move || crate::audio_cache::open(&dir, &id, want_premium)).await.map_err(anyhow::Error::from)
     }
 
     async fn startup_addon(&self, video_id: &str, deferred: &(Vec<Arc<hires::Client>>, Track)) -> Option<Found> {
@@ -3586,9 +3620,19 @@ impl Backend {
         }
         let refresh = Some(self.refresher(source, video_id, &s));
         let fallback = s.fallback;
-        let (this, buffer) = (self.clone(), shared.clone());
+        let (this, buffer, id) = (self.clone(), shared.clone(), video_id.to_owned());
+        // A Clear cache from here on means this stream isn't kept.
+        let epoch = crate::audio_cache::epoch(&self.data_dir);
+        // The fork's own sources (an addon's, JioSaavn's, a podcast's) aren't kept: their
+        // copy would stand in for their source's own serving, before the priority that
+        // picks it. The web player's stream is Premium's, which a copy read back says.
+        let premium = source == Source::WebMusic;
+        let keepable = matches!(source, Source::WebMusic | Source::VisionOs | Source::YtDlp | Source::YtDlpAfterBotCheck);
         self.rt.spawn(async move {
             stream::download(this.http(), s.media, s.user_agent, buffer.clone(), refresh, s.ranging).await;
+            if keepable {
+                this.keep_on_disk(id, buffer.clone(), epoch, premium);
+            }
             // Fresh visionOS file URLs refused too: YouTube wants a PO token for them
             // here, past the first MiB. Its HLS segments play without one; the song
             // reopens where it stopped, and the rest of the session goes that way.
@@ -3597,6 +3641,28 @@ impl Backend {
             }
         });
         (shared, source, deferred, fallback)
+    }
+
+    /// Settings â€º Storage â€º Keep played songs on disk: keep `buffer`, `video_id`'s stream
+    /// that's done downloading, if it's on and the stream came whole (`audio_cache::store`).
+    /// `premium`: the signed-in web player's stream.
+    fn keep_on_disk(&self, video_id: String, buffer: Arc<Shared>, epoch: u64, premium: bool) {
+        let cap = self.audio_cache.load(Ordering::Relaxed);
+        if cap == 0 {
+            return;
+        }
+        let (dir, writes) = (self.data_dir.clone(), self.audio_cache_writes.clone());
+        self.rt.spawn_blocking(move || {
+            match crate::audio_cache::store(&dir, &video_id, &buffer, epoch, premium, || crate::downloads::path(&video_id).is_some()) {
+                Ok(()) => {
+                    if (writes.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(crate::audio_cache::TRIM_EVERY) {
+                        let (evicted, left) = crate::audio_cache::trim(&dir, cap);
+                        log::info!("songs kept on disk: {evicted} trimmed, {left} bytes kept");
+                    }
+                }
+                Err(why) => log::debug!("{video_id}: not kept on disk ({why:?})"),
+            }
+        });
     }
 
     /// Resolves a fresh URL from the same source and format, for a download that got a 403.
@@ -3652,13 +3718,22 @@ impl Backend {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         };
         if let Some(path) = reuse_download(&t.id, for_video.clone()).await {
+            crate::audio_cache::remove(&self.data_dir, &t.id);
             return Ok((path, false));
         }
-        let (source, s) = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None).await?;
+        // As the setting is now: a change while this one downloads is for the next.
+        let format = crate::downloads::format();
+        let found = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None).await?;
+        // `best` never reads the kept copy, so this is always the network's own stream.
+        let (source, s) = match found {
+            Found::Url(source, s) => (source, s),
+            Found::Saved(_) => unreachable!("a download never takes the kept copy"),
+        };
         log::info!("download {}: {} bytes from {source:?}", t.id, s.size);
-        // Downloads stay on the file stream: they're saved as the .m4a it is.
+        // Downloads stay on the file stream: they're saved as the .m4a it is, or
+        // converted to an .mp3.
         anyhow::ensure!(s.starts.is_none(), "downloads need the file stream");
-        // Saved as a tagged .m4a, which a feed's MP3 isn't.
+        // Saved as a tagged .m4a or .mp3, which a feed's MP3 isn't.
         anyhow::ensure!(!matches!(s.media, stream::Media::Feed(_)), "episodes of podcasts added by RSS can't be downloaded");
         let shared = s.buffer(false);
         let ahead: Option<stream::Ahead> = behind_player.then(|| {
@@ -3670,13 +3745,25 @@ impl Backend {
         if let Some(e) = shared.error() {
             anyhow::bail!("{e}");
         }
-        let audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("the download stopped early"))?;
+        let mut audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("the download stopped early"))?;
+        if format == crate::downloads::FileFormat::Mp3 {
+            // Encoding takes a core for a second or two a song: an album's worth at once
+            // would take them all, playback's too.
+            static ENCODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let _turn = ENCODING.acquire().await?;
+            let started = std::time::Instant::now();
+            audio = tokio::task::spawn_blocking(move || crate::mp3::encode_mp3(audio)).await??;
+            log::info!("download {}: converted to MP3 in {:.1?}", t.id, started.elapsed());
+        }
         let cover = match model::pick(&t.thumbs, 120).map(|u| sized(u, 1200)) {
             Some(url) => async { self.http().get(url).send().await?.error_for_status()?.bytes().await }.await.ok().map(|b| b.to_vec()),
             None => None,
         };
         let (t, duration_ms, loudness) = (t.clone(), shared.duration_ms, shared.loudness_db);
+        let id = t.id.clone();
         let path = tokio::task::spawn_blocking(move || crate::downloads::save(&t, &audio, duration_ms, loudness, cover, for_video)).await??;
+        // Downloaded now: that's what plays, and a copy kept on disk would only take room.
+        crate::audio_cache::remove(&self.data_dir, &id);
         Ok((path, true))
     }
 
@@ -3795,7 +3882,7 @@ impl Backend {
     /// as a tagged .m4a.
     /// `allow_hires`: the sources before YouTube are tried (playback only).
     /// `failed`: sources whose streams already failed to decode on this play.
-    async fn resolve(&self, video_id: &str, best: bool, track: Option<&Track>, allow_hires: bool, prefetch: bool, failed: &[MusicSource], deferred_addons: &mut DeferredAddons) -> anyhow::Result<(Source, ResolvedStream)> {
+    async fn resolve(&self, video_id: &str, best: bool, track: Option<&Track>, allow_hires: bool, prefetch: bool, failed: &[MusicSource], deferred_addons: &mut DeferredAddons) -> anyhow::Result<Found> {
         let youtube = best || self.source_on(MusicSource::Youtube);
         let reverted = self.reverted.lock().unwrap().contains(video_id);
         if allow_hires
@@ -3835,15 +3922,22 @@ impl Backend {
                         Some(info) => log::info!("{video_id}: {} audio from {}", info.badge(), info.source),
                         None => log::info!("{video_id}: played from {} ({:.1}s)", kind.label(), started.elapsed().as_secs_f32()),
                     }
-                    return Ok((source, s));
+                    return Ok(Found::Url(source, s));
                 }
                 log::info!("{video_id}: {} had nothing ({:.1}s)", kind.label(), started.elapsed().as_secs_f32());
             }
         }
         // Downloads always come from YouTube. For playback, try it if enabled
         // before going back to any addons whose manifest renditions were deferred.
+        // The kept copy answers in the YouTube stream's place — it is YouTube's own,
+        // never a stand-in for the sources above it (the priority list is Settings'
+        // promise) — and only for playback: a download saves its own file.
         let result = if youtube {
-            self.resolve_youtube(video_id, best).await
+            if !best && let Some(shared) = self.kept_copy(video_id).await? {
+                Ok(Found::Saved(shared))
+            } else {
+                self.resolve_youtube(video_id, best).await.map(|(source, s)| Found::Url(source, s))
+            }
         } else {
             Err(anyhow::anyhow!("YouTube Music is switched off in Settings \u{203a} Music sources, and no source before it has the song"))
         };
@@ -3853,7 +3947,7 @@ impl Backend {
             && let Some((sources, track)) = deferred_addons.take()
             && let Some(stream) = self.lookup_hires(&sources, &track, hires::Lookup::Startup).await
         {
-            return Ok((Source::HiRes, stream));
+            return Ok(Found::Url(Source::HiRes, stream));
         }
         result
     }
@@ -4152,6 +4246,12 @@ impl Backend {
         self.premium.try_lock().is_ok_and(|p| matches!(*p, Ok(false)))
     }
 
+    /// [`Self::known_not_premium`], for the sign-in and channel of `epoch` only. A switch
+    /// changes the epoch before it forgets the old account's answer.
+    fn not_premium_as_of(&self, epoch: u64) -> bool {
+        self.premium.try_lock().is_ok_and(|p| matches!(*p, Ok(false)) && self.api.epoch() == epoch)
+    }
+
     /// Premium accounts can stream signed-in web player URLs without a PO token.
     async fn is_premium(&self, session: &webmusic::Session) -> bool {
         const PREMIUM_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
@@ -4218,7 +4318,19 @@ impl Backend {
     }
 
     pub fn set_high_quality(&self, on: bool) {
-        self.hq.store(on, Ordering::Relaxed);
+        let mut prefetched = self.prefetched.lock().unwrap();
+        if self.hq.swap(on, Ordering::Relaxed) != on {
+            // The next song, fetched ahead in the old quality, is fetched again in the new
+            // one. The revision is the fork's staleness guard for the backup stream;
+            // High quality is a stream setting the same way, so it bumps it too.
+            self.backup_stream_revision.fetch_add(1, Ordering::Relaxed);
+            if let Some((_, (stream, ..))) = prefetched.take() {
+                stream.cancel();
+            }
+            drop(prefetched);
+            self.audio.status.staged_gen.store(0, Ordering::Release);
+            self.audio.send(AudioCmd::ClearNext);
+        }
     }
 
     /// The backup stream on or off. Off: a prefetch already opened with it is dropped,
@@ -4235,6 +4347,27 @@ impl Backend {
             self.audio.send(AudioCmd::ClearNext);
             // The revision prevents reuse; keep the record for a racing promotion.
         }
+    }
+
+    /// Settings › Storage › Keep played songs on disk: `cap` bytes, 0 when off. Turned on or
+    /// resized (and at startup), it's trimmed to fit, off the UI thread.
+    pub fn set_audio_cache(&self, cap: u64) {
+        let was = self.audio_cache.swap(cap, Ordering::Relaxed);
+        if was == cap {
+            return;
+        }
+        if cap == 0 {
+            // A writer already queued read the old cap before this switch: bump the epoch,
+            // so its `store` is dropped the way a Clear cache drops it. What's already on
+            // disk stays — turning the setting off never deletes.
+            crate::audio_cache::bump_epoch(&self.data_dir);
+            return;
+        }
+        let dir = self.data_dir.clone();
+        std::thread::spawn(move || {
+            let (evicted, left) = crate::audio_cache::trim(&dir, cap);
+            log::info!("songs kept on disk: {evicted} trimmed to fit {cap} bytes, {left} bytes kept");
+        });
     }
 
     /// Explicit songs hidden, and whether YouTube's Restricted Mode is asked for as well.
@@ -5317,6 +5450,17 @@ fn not_available(e: &anyhow::Error) -> bool {
     e.downcast_ref::<innertube::Refused>().is_some_and(|r| matches!(r.status.as_str(), "ERROR" | "UNPLAYABLE"))
 }
 
+/// YouTube said the video isn't there: the player's own "not available" refusal, or
+/// yt-dlp's "Video unavailable". Without Premium, the account's uploads get this answer
+/// (#455). Not a timeout, a rate limit, a proxy or any other failure.
+fn gone(e: &anyhow::Error) -> bool {
+    not_available(e)
+        || e.chain().any(|c| {
+            let m = c.to_string();
+            m.contains("Video unavailable") || m.contains("This video is not available") || m.contains("This video is unavailable")
+        })
+}
+
 /// The release feed without its repeats, in its own order.
 fn distinct_releases(albums: Vec<Card>) -> Vec<Card> {
     let mut seen = std::collections::HashSet::new();
@@ -5556,6 +5700,18 @@ mod resolve_tests {
         assert!(needs_account(&premium));
         // Only the player's own answer, not an error that reads like one.
         assert!(!not_available(&anyhow::anyhow!("ERROR: This video is not available")));
+    }
+
+    #[test]
+    fn only_youtubes_not_available_answer_counts_as_gone() {
+        assert!(gone(&refused("ERROR", "This video is not available").context("visionOS player")));
+        assert!(gone(&anyhow::anyhow!("ERROR: [youtube] cy5_wOUTsfU: Video unavailable. This video is not available")));
+        // Other failures keep their own words, even for an upload without Premium.
+        assert!(!gone(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
+        assert!(!gone(&anyhow::anyhow!("HTTP status client error (429 Too Many Requests)")));
+        assert!(!gone(&anyhow::anyhow!("operation timed out")));
+        assert!(!gone(&anyhow::anyhow!("tunnel error: proxy authorization required")));
+        assert!(!gone(&anyhow::anyhow!("ERROR: [youtube] x: n challenge solving failed")));
     }
 
     /// Read-only, signed in to an account with a podcast added by RSS (NPR's Planet

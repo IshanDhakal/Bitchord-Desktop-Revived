@@ -1,6 +1,7 @@
 //! Songs saved to disk: the audio as YouTube serves it (AAC in an .m4a, at the best
-//! quality the account gets), tagged with title, artists, album and cover, in the
-//! downloads folder. A downloaded song plays from its file, so it works offline.
+//! quality the account gets), or converted to an .mp3 (`mp3.rs`) when the File format
+//! setting says so, tagged with title, artists, album and cover, in the downloads
+//! folder. A downloaded song plays from its file, so it works offline.
 //!
 //! `downloads.json` in the data dir maps video ids to their files; a file that was
 //! moved or deleted just stops counting as downloaded.
@@ -36,6 +37,8 @@ struct State {
     /// Where the index is saved (the data dir's downloads.json).
     file: PathBuf,
     folder: PathBuf,
+    /// The format songs are downloaded in from now on.
+    format: FileFormat,
     /// Songs whose file wasn't there when last looked for. They stay in the index: a
     /// folder on a drive that's away has them back when it's back.
     gone: HashSet<String>,
@@ -60,7 +63,17 @@ impl State {
 }
 
 static STATE: LazyLock<RwLock<State>> =
-    LazyLock::new(|| RwLock::new(State { index: HashMap::new(), file: PathBuf::new(), folder: default_folder(), gone: HashSet::new(), saved: Vec::new(), by_video: HashMap::new() }));
+    LazyLock::new(|| RwLock::new(State { index: HashMap::new(), file: PathBuf::new(), folder: default_folder(), format: FileFormat::Aac, gone: HashSet::new(), saved: Vec::new(), by_video: HashMap::new() }));
+
+/// The format songs are downloaded in.
+pub fn format() -> FileFormat {
+    STATE.read().unwrap().format
+}
+
+/// For songs downloaded from now on; those downloaded already stay as they are.
+pub fn set_format(f: FileFormat) {
+    STATE.write().unwrap().format = f;
+}
 
 /// Music\BitChord.
 pub fn default_folder() -> PathBuf {
@@ -70,8 +83,34 @@ pub fn default_folder() -> PathBuf {
     base.join("BitChord")
 }
 
-/// Load the index; `folder` is the saved setting (empty for the default).
-pub fn init(data_dir: &Path, folder: &str) {
+/// The format songs are downloaded in: as YouTube sends it, or converted to MP3.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileFormat {
+    /// AAC in an .m4a, which nearly every player plays.
+    Aac,
+    /// Converted to an .mp3 from the AAC stream downloads take: plays everywhere,
+    /// a step down in quality.
+    Mp3,
+}
+
+impl FileFormat {
+    pub const ALL: [Self; 2] = [Self::Aac, Self::Mp3];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Aac => "aac",
+            Self::Mp3 => "mp3",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL.into_iter().find(|f| f.key() == key).unwrap_or(Self::Aac)
+    }
+}
+
+/// Load the index; `folder` is the saved setting (empty for the default), `format` the
+/// file format one.
+pub fn init(data_dir: &Path, folder: &str, format: FileFormat) {
     let file = data_dir.join("downloads.json");
     let index = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut st = STATE.write().unwrap();
@@ -79,6 +118,7 @@ pub fn init(data_dir: &Path, folder: &str) {
     st.relink();
     st.file = file;
     st.folder = if folder.is_empty() { default_folder() } else { PathBuf::from(folder) };
+    st.format = format;
     drop(st);
     // Which files are gone: disk work, off the UI thread.
     std::thread::spawn(|| {
@@ -349,8 +389,93 @@ fn file_of(id: &str) -> Option<PathBuf> {
 /// colours when the art can't be fetched, as offline. Reads the file: disk work.
 pub fn cover(id: &str) -> Option<Vec<u8>> {
     let path = file_of(id)?;
+    // An .mp3's ID3 tag first: the MP4 reader below reads only .m4a files, and MP3
+    // downloads carry their art in an APIC frame (see `tag_mp3`).
+    if let Some(img) = id3_cover(&path) {
+        return Some(img);
+    }
     let tag = mp4ameta::Tag::read_from_path(&path).inspect_err(|e| log::debug!("no cover from {}: {e}", path.display())).ok()?;
     tag.artwork().map(|img| img.data.to_vec())
+}
+
+/// Four bytes of a size the way ID3 writes them: seven bits each, most significant
+/// first.
+fn syncsafe(bytes: &[u8]) -> usize {
+    (0..4).fold(0usize, |n, i| (n << 7) | usize::from(bytes[i] & 0x7f))
+}
+
+/// The front cover out of the ID3v2 tag at the head of an .mp3 download: the frame
+/// `tag_mp3` writes and other taggers' — v2.3 and v2.4, either description encoding.
+/// Not v2.2 (another frame grammar) or an unsynchronized tag: neither is written here.
+/// The ten-byte header is read first — an .m4a or .webm answers here without its whole
+/// audio being read — and then only the tag's own bytes.
+fn id3_cover(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 10];
+    file.read_exact(&mut header).ok()?;
+    let tag = header.strip_prefix(b"ID3")?;
+    let (version, flags) = (tag[0], tag[2]);
+    if !matches!(version, 3 | 4) || flags & 0x80 != 0 {
+        return None;
+    }
+    // An extended header before the frames is rare enough that reading one isn't worth
+    // its two versioned size fields; a tag that has one gives no cover.
+    if flags & 0x40 != 0 {
+        return None;
+    }
+    let size = syncsafe(&tag[3..7]);
+    // A size past the file is a corrupt header, not a tag to read.
+    if size as u64 > file.metadata().ok()?.len().saturating_sub(10) {
+        return None;
+    }
+    let mut rest = vec![0u8; size];
+    file.read_exact(&mut rest).ok()?;
+    let mut at = 0;
+    while rest.len() - at > 10 {
+        // The padding after the frames starts with a zero.
+        if rest[at] == 0 {
+            return None;
+        }
+        let (id, frame_flags) = (&rest[at..at + 4], &rest[at + 8..at + 10]);
+        let size = if version == 4 { syncsafe(&rest[at + 4..at + 8]) } else { u32::from_be_bytes(rest[at + 4..at + 8].try_into().ok()?) as usize };
+        let Some(body) = rest.get(at + 10..at + 10 + size) else {
+            return None;
+        };
+        // A frame needing treatment we don't undo — v2.3's compression, encryption or
+        // group byte in front; v2.4's per-frame unsync or data length there — is
+        // skipped, not misread.
+        let readable = if version == 3 { frame_flags[1] & 0xE0 == 0 } else { frame_flags[1] & 0x43 == 0 };
+        if readable && id == b"APIC" && let Some(img) = apic_cover(body) {
+            return Some(img);
+        }
+        at += 10 + size;
+    }
+    None
+}
+
+/// An APIC frame's picture when it's the front cover: the frame says a picture type
+/// and the parse says the bytes, and only the front cover is the cover.
+fn apic_cover(body: &[u8]) -> Option<Vec<u8>> {
+    let encoding = *body.first()?;
+    let mime_end = 1 + body[1..].iter().position(|&b| b == 0)?;
+    // 3 is the front cover; a back cover or a leaflet isn't what's looked for.
+    if *body.get(mime_end + 1)? != 3 {
+        return None;
+    }
+    let after_kind = body.get(mime_end + 2..)?;
+    // The description ends the way its encoding writes it: one zero, or a doubled one
+    // inside UTF-16 — where the pair must be the alignment's, not any two zero bytes
+    // (the high byte of a letter is one too).
+    let start = if encoding == 1 || encoding == 2 {
+        after_kind.chunks_exact(2).position(|c| c == [0, 0])? * 2 + 2
+    } else {
+        after_kind.iter().position(|&b| b == 0)? + 1
+    };
+    let img = after_kind.get(start..)?;
+    // JPEG or PNG by its first bytes — the check the parse landed right, not the
+    // frame's word for it. These are the two `tag` embeds too.
+    (img.starts_with(&[0xff, 0xd8]) || img.starts_with(&[0x89, b'P', b'N', b'G'])).then(|| img.to_vec())
 }
 
 /// The downloaded song `song_id` is the song version of the music video `video_id` too.
@@ -403,7 +528,8 @@ pub fn open(video_id: &str) -> Option<Arc<Shared>> {
 pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>, cover: Option<Vec<u8>>, stands_for: Option<String>) -> anyhow::Result<PathBuf> {
     let folder = folder();
     std::fs::create_dir_all(&folder)?;
-    let ext = if audio.get(4..8) == Some(b"ftyp") { "m4a" } else { "webm" };
+    // MP3 arrives converted (the File format setting); the rest as YouTube sends it.
+    let ext = if audio.get(4..8) == Some(b"ftyp") { "m4a" } else if crate::mp3::is_mp3(audio) { "mp3" } else { "webm" };
     // A file already there for this song is replaced; another song's isn't.
     let mine = STATE.read().unwrap().index.get(&t.id).map(|e| e.path.clone());
     let stem = file_stem(t);
@@ -422,9 +548,12 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
         audio[8..12].copy_from_slice(b"M4A ");
     }
     std::fs::write(&part, &audio)?;
-    if ext == "m4a"
-        && let Err(e) = tag(&part, t, cover)
-    {
+    let tagged = match ext {
+        "m4a" => tag(&part, t, cover),
+        "mp3" => tag_mp3(&part, t, cover),
+        _ => Ok(()),
+    };
+    if let Err(e) = tagged {
         // Untagged audio still plays; keep it.
         log::warn!("couldn't tag {}: {e:#}", path.display());
     }
@@ -589,6 +718,107 @@ fn tag(path: &Path, t: &Track, cover: Option<Vec<u8>>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `tag`, for an .mp3 file: an ID3v2.3 tag — the one Windows' Explorer and its players
+/// read — written ahead of the encoded audio, its text frames in UTF-16, the artists
+/// joined in one TPE1 as Windows writes and reads them, and the cover as a front-cover
+/// picture.
+fn tag_mp3(path: &Path, t: &Track, cover: Option<Vec<u8>>) -> anyhow::Result<()> {
+    let mut frames = Vec::new();
+    frames.extend(text_frame(b"TIT2", &t.title));
+    if !t.artists.is_empty() {
+        frames.extend(text_frame(b"TPE1", &t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join("; ")));
+    }
+    if let Some(a) = t.artists.first() {
+        frames.extend(text_frame(b"TPE2", &a.name));
+    }
+    if let Some(album) = &t.album {
+        frames.extend(text_frame(b"TALB", &album.name));
+    }
+    if let Some(n) = t.track_nr {
+        frames.extend(text_frame(b"TRCK", &n.to_string()));
+    }
+    // The "E" other players show, as an .opus's tag carries it.
+    if t.explicit {
+        frames.extend(user_text("ITUNESADVISORY", "1"));
+    }
+    let mime = cover.as_ref().and_then(|c| match c.get(..4) {
+        Some([0xff, 0xd8, ..]) => Some(("image/jpeg", c)),
+        Some([0x89, b'P', b'N', b'G']) => Some(("image/png", c)),
+        _ => None,
+    });
+    if let Some((mime, c)) = mime {
+        frames.extend(picture_frame(c, mime));
+    }
+    // The audio the encoder wrote carries no tag of its own, so this one is all that
+    // stands in front of it.
+    let audio = std::fs::read(path)?;
+    let mut file = Vec::with_capacity(10 + frames.len() + audio.len());
+    file.extend_from_slice(b"ID3");
+    // Version 2.3, no flags.
+    file.extend_from_slice(&[3, 0, 0]);
+    let size = frames.len();
+    // The tag's size is syncsafe — 7 bits a byte, most significant first.
+    file.extend_from_slice(&[(size >> 21) as u8 & 0x7f, (size >> 14) as u8 & 0x7f, (size >> 7) as u8 & 0x7f, size as u8 & 0x7f]);
+    file.extend_from_slice(&frames);
+    file.extend_from_slice(&audio);
+    // Through a temp file: a plain write truncates the audio first, and a rewrite cut
+    // short by disk space would leave nothing for `save` to keep as the untagged file.
+    crate::cache::write_atomic(path, &file)?;
+    Ok(())
+}
+
+/// A v2.3 text frame: the value in UTF-16 with a BOM after the encoding byte, ended by
+/// a null; its size is a plain 32-bit one.
+fn text_frame(id: &[u8; 4], text: &str) -> Vec<u8> {
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut frame = Vec::with_capacity(10 + 5 + utf16.len());
+    frame.extend_from_slice(id);
+    frame.extend_from_slice(&((5 + utf16.len()) as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.push(1);
+    frame.extend_from_slice(&[0xff, 0xfe]);
+    frame.extend_from_slice(&utf16);
+    frame.extend_from_slice(&[0, 0]);
+    frame
+}
+
+/// A TXXX frame: a description and its value, each in UTF-16 with a BOM.
+fn user_text(desc: &str, value: &str) -> Vec<u8> {
+    let d: Vec<u8> = desc.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let v: Vec<u8> = value.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"TXXX");
+    frame.extend_from_slice(&((9 + d.len() + v.len()) as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.push(1);
+    frame.extend_from_slice(&[0xff, 0xfe]);
+    frame.extend_from_slice(&d);
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&[0xff, 0xfe]);
+    frame.extend_from_slice(&v);
+    frame.extend_from_slice(&[0, 0]);
+    frame
+}
+
+/// An APIC frame: the cover as a front-cover picture, its MIME type naming the format
+/// the bytes are.
+fn picture_frame(data: &[u8], mime: &str) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(10 + 16 + data.len());
+    frame.extend_from_slice(b"APIC");
+    frame.extend_from_slice(&((4 + mime.len() + data.len()) as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    // The encoding is ISO-8859-1: the frame's own strings are the MIME type and an
+    // empty description, and the picture bytes follow as they are.
+    frame.push(0);
+    frame.extend_from_slice(mime.as_bytes());
+    frame.push(0);
+    // A front cover.
+    frame.push(3);
+    frame.push(0);
+    frame.extend_from_slice(data);
+    frame
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,7 +866,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bitchord-downloads-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        init(&dir, &dir.join("music").display().to_string());
+        init(&dir, &dir.join("music").display().to_string(), FileFormat::Aac);
         let song = |id: &str, title: &str| Track { id: id.into(), title: title.into(), ..Default::default() };
         let from = saves();
 
@@ -706,6 +936,104 @@ mod tests {
         assert!(list().is_empty() && count() == 0);
         assert!(!a.is_file() && !b.is_file());
 
+        // A converted download: an MP3's frame header stands in for the encoder's
+        // file, saved as a tagged .mp3 (the File format setting's other choice).
+        let link = |name: &str| Link { name: name.into(), id: None };
+        let t = Track { id: "m".into(), title: "M".into(), artists: vec![link("A"), link("B")], album: Some(link("Album")), track_nr: Some(2), explicit: true, ..Default::default() };
+        let mp3: Vec<u8> = [0xff, 0xfb, 0x90, 0x64].into_iter().chain([0; 64].into_iter()).collect();
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let file = save(&t, &mp3, 1_010, None, Some(png.clone()), None).unwrap();
+        assert_eq!(file, dir.join("music").join("A, B - M.mp3"));
+        let written = std::fs::read(&file).unwrap();
+        // ID3v2.3, and the tag in front of the audio as it was encoded.
+        assert_eq!(&written[..6], b"ID3\x03\x00\x00");
+        let size = syncsafe(&written[6..10]);
+        assert_eq!(&written[10 + size..], &mp3[..]);
+        assert_eq!(utf16(id3_frame(&written, b"TIT2").unwrap()), "M");
+        assert_eq!(utf16(id3_frame(&written, b"TPE1").unwrap()), "A; B");
+        assert_eq!(utf16(id3_frame(&written, b"TPE2").unwrap()), "A");
+        assert_eq!(utf16(id3_frame(&written, b"TALB").unwrap()), "Album");
+        assert_eq!(utf16(id3_frame(&written, b"TRCK").unwrap()), "2");
+        // The explicit rating, a TXXX: its description, then its value.
+        let advisory = id3_frame(&written, b"TXXX").unwrap();
+        assert_eq!(utf16(advisory), "ITUNESADVISORY");
+        assert!(advisory.ends_with(&[0xff, 0xfe, 0x31, 0x00, 0x00, 0x00]), "the rating is 1");
+        // The cover: a front-cover picture, the bytes as they were.
+        let picture = id3_frame(&written, b"APIC").unwrap();
+        assert!(picture.starts_with(&[0, b'i', b'm', b'a', b'g', b'e', b'/', b'p', b'n', b'g', 0, 3, 0]) && picture.ends_with(&png));
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_mp3s_tagged_cover_reads_back() {
+        let dir = std::env::temp_dir().join(format!("bitchord-id3-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpeg = [vec![0xff, 0xd8, 0xff, 0xe0], vec![0; 12]].concat();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let tag = |version: u8, frames: &[u8]| {
+            let mut out = b"ID3".to_vec();
+            out.extend_from_slice(&[version, 0, 0, (frames.len() >> 21) as u8 & 0x7f, (frames.len() >> 14) as u8 & 0x7f, (frames.len() >> 7) as u8 & 0x7f, frames.len() as u8 & 0x7f]);
+            out.extend_from_slice(frames);
+            out
+        };
+
+        // The tag `tag_mp3` writes: v2.3, an APIC front cover in front of the audio.
+        let ours = [picture_frame(&jpeg, "image/jpeg"), vec![0xff, 0xfb, 0, 0]].concat();
+        assert_eq!(id3_cover(&write("ours.mp3", &tag(3, &ours))), Some(jpeg.clone()));
+
+        // Another tagger's: v2.4, the frame size syncsafe too, and a UTF-16
+        // description ended by a doubled null.
+        let mut body = vec![1u8];
+        body.extend_from_slice(b"image/jpeg\0");
+        body.push(3);
+        body.extend_from_slice(&[0xff, 0xfe]);
+        body.extend("front".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&jpeg);
+        let mut theirs = b"APIC".to_vec();
+        theirs.extend_from_slice(&[(body.len() >> 21) as u8 & 0x7f, (body.len() >> 14) as u8 & 0x7f, (body.len() >> 7) as u8 & 0x7f, body.len() as u8 & 0x7f]);
+        theirs.extend_from_slice(&[0, 0]);
+        theirs.extend_from_slice(&body);
+        assert_eq!(id3_cover(&write("theirs.mp3", &tag(4, &theirs))), Some(jpeg));
+
+        // A back cover isn't the cover, and neither is padding where a frame should be.
+        let mut back = vec![0u8];
+        back.extend_from_slice(b"image/jpeg\0");
+        back.extend_from_slice(&[4, 0]);
+        back.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0]);
+        let mut frame = b"APIC".to_vec();
+        frame.extend_from_slice(&(back.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&back);
+        assert_eq!(id3_cover(&write("back.mp3", &tag(3, &frame))), None);
+        assert_eq!(id3_cover(&write("pad.mp3", &tag(3, &[0; 4]))), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first frame with this id in a saved .mp3's ID3v2.3 tag.
+    fn id3_frame<'a>(file: &'a [u8], id: &[u8; 4]) -> Option<&'a [u8]> {
+        let end = 10 + syncsafe(&file[6..10]);
+        let mut at = 10;
+        while at + 10 <= end {
+            let Some(len) = file.get(at + 4..at + 8).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])) else { break };
+            if file.get(at..at + 4).is_some_and(|f| f == id.as_slice()) {
+                return file.get(at + 10..at + 10 + len as usize);
+            }
+            at += 10 + len as usize;
+        }
+        None
+    }
+
+    /// A frame's text: the encoding byte and BOM off, up to its terminating null.
+    fn utf16(body: &[u8]) -> String {
+        let words: Vec<u16> = body[3..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+        String::from_utf16(&words).unwrap()
     }
 }

@@ -48,6 +48,9 @@ fn is_http(uri: &str) -> bool {
     uri.starts_with("https://") || uri.starts_with("http://")
 }
 
+/// A downloaded song's cover, read from its file: this and the song's id.
+pub const FILE_COVER: &str = "song-cover://";
+
 pub struct HttpImages {
     backend: Backend,
     cache: Arc<Mutex<HashMap<String, Entry>>>,
@@ -102,10 +105,10 @@ impl BytesLoader for HttpImages {
     }
 
     fn load(&self, _ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        // Local music's covers load by their own scheme (see `local.rs`); everything
-        // else here is a fetch.
+        // Local music's covers load by their own scheme (see `local.rs`), a downloaded
+        // one's from its file (see `downloads.rs`); everything else here is a fetch.
         let local = uri.strip_prefix(crate::local::COVER).map(str::to_owned);
-        if local.is_none() && !is_http(uri) {
+        if local.is_none() && !uri.starts_with(FILE_COVER) && !is_http(uri) {
             return Err(LoadError::NotSupported);
         }
         let mut cache = self.cache.lock().unwrap();
@@ -130,6 +133,18 @@ impl BytesLoader for HttpImages {
         let file = disk_path(&self.dir, &uri);
         let local = local.and_then(|name| crate::local::cover_in(&self.covers, &name));
         self.backend.spawn(async move {
+            // From the song's file, which is kept anyway: not copied to the disk cache.
+            if let Some(id) = uri.strip_prefix(FILE_COVER).map(str::to_owned) {
+                let entry = match tokio::task::spawn_blocking(move || crate::downloads::cover(&id)).await {
+                    Ok(Some(bytes)) => Entry::Ready(Arc::from(bytes), None, Instant::now()),
+                    _ => Entry::Failed("no cover in the file".into(), Instant::now()),
+                };
+                if let Some(slot) = cache.lock().unwrap().get_mut(&uri) {
+                    *slot = entry;
+                }
+                backend.wake();
+                return;
+            }
             // A local cover is a file on this computer: read it, no fetch and no
             // second copy in the thumbs cache (it already is on disk).
             if let Some(path) = local {
@@ -253,7 +268,7 @@ struct TextureKey {
 
 impl TextureKey {
     fn new(uri: &str, size_hint: SizeHint) -> Self {
-        Self { uri: uri.to_owned(), size_hint: uri.starts_with(crate::local::COVER).then_some(size_hint) }
+        Self { uri: uri.to_owned(), size_hint: (uri.starts_with(crate::local::COVER) || uri.starts_with(FILE_COVER)).then_some(size_hint) }
     }
 }
 
@@ -283,10 +298,10 @@ impl TextureLoader for Textures {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, options: TextureOptions, size_hint: SizeHint) -> TextureLoadResult {
-        // Also the bundled theme covers, the icon previews and local music's covers:
-        // egui's own loader would keep each one decoded, as well as its texture, until
-        // the app closes.
-        if !is_http(uri) && !uri.starts_with(crate::local::COVER) && !uri.starts_with("bytes://theme-cover/") && !uri.starts_with("bytes://app-icon/") {
+        // Also the bundled theme covers, the icon previews, local music's covers and a
+        // downloaded song's file cover: egui's own loader would keep each one decoded,
+        // as well as its texture, until the app closes.
+        if !is_http(uri) && !uri.starts_with(crate::local::COVER) && !uri.starts_with(FILE_COVER) && !uri.starts_with("bytes://theme-cover/") && !uri.starts_with("bytes://app-icon/") {
             return Err(LoadError::NotSupported);
         }
         {
@@ -302,7 +317,7 @@ impl TextureLoader for Textures {
         match ctx.try_load_image(uri, size_hint)? {
             ImagePoll::Pending { size } => Ok(TexturePoll::Pending { size }),
             ImagePoll::Ready { image } => {
-                let image = if uri.starts_with(crate::local::COVER) {
+                let image = if uri.starts_with(crate::local::COVER) || uri.starts_with(FILE_COVER) {
                     match downscaled_size(image.size, size_hint) {
                         Some(size) => Arc::new(downscale_cover(&image, size)),
                         None => image,

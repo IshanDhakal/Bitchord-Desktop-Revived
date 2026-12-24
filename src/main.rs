@@ -18,6 +18,7 @@ mod recognize;
 mod airplay;
 mod art;
 mod audio;
+mod audio_cache;
 mod backend;
 mod bidi;
 mod cache;
@@ -33,6 +34,7 @@ mod dash;
 mod native_atmos;
 mod downloads;
 mod hires;
+mod heatmap;
 mod images;
 mod jam;
 mod innertube;
@@ -49,6 +51,7 @@ mod lyrics;
 mod media;
 mod model;
 mod motion;
+mod mp3;
 mod node;
 mod notify;
 mod occluded;
@@ -215,7 +218,7 @@ fn main() -> eframe::Result {
         .with_fullsize_content_view(ui::titlebar_inset())
         .with_titlebar_shown(!ui::titlebar_inset())
         .with_title_shown(!ui::titlebar_inset())
-        .with_icon(appicon::get(appicon::load(&data_dir())).icon_data().expect("bundled icons are valid PNGs"));
+        .with_icon(appicon::get(appicon::load(&data_dir())).icon_data().expect("bundled icons decode"));
     if background {
         viewport = viewport.with_position([-4000.0, 0.0]).with_inner_size([1920.0, 1057.0]).with_active(false).with_taskbar(false);
     }

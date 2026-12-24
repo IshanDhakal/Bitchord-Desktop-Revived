@@ -370,6 +370,7 @@ mod tests {
                             selected: None,
                             remove: None,
                             queue_remove: None,
+                            dur_w: 52.0,
                             hide_duration_hover: false,
                             album_artists: false,
                             replays: false,

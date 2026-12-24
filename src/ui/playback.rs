@@ -513,6 +513,7 @@ impl App {
         self.queue.adopt(s.queue, s.index, s.unshuffled);
         self.queue_list = s.list;
         self.queue_source = self.queue_list.as_ref().and_then(|l| l.target());
+        self.played_title = self.queue_source.clone().zip(s.source_title);
         let shown = s.playing_as.clone().unwrap_or_else(|| track.clone());
         self.playing_as = s.playing_as.map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         let dur = shown.duration.map_or(s.duration_ms, |d| d as u64 * 1000);
@@ -523,6 +524,7 @@ impl App {
         self.request_art();
         self.show_in_media(&shown);
         self.want_lyrics(shown);
+        self.request_heatmap();
     }
 
     /// Settings › Resume playback when the app opens: last session's song plays on, once,
@@ -587,6 +589,15 @@ impl App {
         self.audio.send(AudioCmd::Stop);
         self.hold_at_start(&track);
         self.toast(format!("Picked up \"{}\" from your other device. Press play to carry on.", track.title));
+    }
+
+    /// Nothing plays on from the current song (the queue ran out, only hidden songs are
+    /// left, or it wouldn't play) and the player has let go of it: it waits at its start.
+    /// Play or its row starts it again as a new play; the seek bar moves where it starts.
+    pub(super) fn park_at_start(&mut self) {
+        self.audio.status.position_ms.store(0, Ordering::Relaxed);
+        self.resume_at = Some(Duration::ZERO);
+        self.resume_counts = true;
     }
 
     /// `track` (the current one) waits at its start, paused, without loading audio: Play
@@ -706,6 +717,7 @@ impl App {
             playing_as,
             unshuffled,
             list: self.queue_list.clone(),
+            source_title: self.queue_source.as_ref().and_then(|s| self.source_label_and_name(s)).map(|(_, name)| name),
         })
         .ok()
     }
@@ -926,11 +938,39 @@ impl App {
         }
     }
 
-    /// Lyrics and SponsorBlock segments for `playing`, which timing is its own.
+    /// Lyrics, SponsorBlock segments and the "Most replayed" graph for `playing`, which
+    /// timing is its own.
     pub(super) fn refresh_lyrics(&mut self, playing: Track) {
         self.want_lyrics(playing);
         self.segments = None;
         self.request_segments();
+        self.request_heatmap();
+    }
+
+    /// Ask YouTube for what plays' "Most replayed" graph, once a run. Not while a music
+    /// video's song version is being looked up: what plays isn't known yet.
+    fn request_heatmap(&mut self) {
+        if self.song_lookup() {
+            return;
+        }
+        let Some(id) = self.playing_id().filter(|id| crate::jam::is_video_id(id) && !self.heatmaps.contains_key(*id)).map(str::to_owned) else { return };
+        // A few hundred bytes each: a long run's worth is let go at once.
+        if self.heatmaps.len() >= 500 {
+            self.heatmaps.clear();
+        }
+        self.heatmaps.insert(id.clone(), None);
+        self.backend.request(Req::Heatmap { video_id: id });
+    }
+
+    /// What plays' "Most replayed" graph, when YouTube has one made for `secs` of it.
+    /// During an Automix hold the screen still shows the outgoing song and its timeline,
+    /// so the graph is its own too; the incoming one comes with the handoff that ends it.
+    pub(super) fn heatmap(&self, secs: f32) -> Option<&crate::heatmap::Heatmap> {
+        let id = match self.mix_hold() {
+            Some(h) => h.track.id.as_str(),
+            None => self.playing_id()?,
+        };
+        self.heatmaps.get(id)?.as_ref().filter(|h| h.fits(secs))
     }
 
     /// `playing`'s lyrics are the ones to show, asked for when `ask_lyrics` says. The same
@@ -1197,8 +1237,11 @@ impl App {
         self.generation = self.alloc_generation();
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         self.audio.send(AudioCmd::Stop);
-        if !self.jam.follows() && self.queue.at_end() {
-            self.top_up();
+        if !self.jam.follows() {
+            self.park_at_start();
+            if self.queue.at_end() {
+                self.top_up();
+            }
         }
     }
 
@@ -1391,20 +1434,7 @@ impl App {
         if !self.home_videos
             && let Some(h) = &mut self.home
         {
-            for s in &mut h.shelves {
-                match &mut s.kind {
-                    crate::model::ShelfKind::Cards(cards) => {
-                        cards.retain(|c| !matches!(&c.target, crate::model::Target::Song(t) if t.has_video()));
-                    }
-                    crate::model::ShelfKind::Songs { tracks, .. } => {
-                        tracks.retain(|t| !t.has_video());
-                    }
-                }
-            }
-            h.shelves.retain(|s| match &s.kind {
-                crate::model::ShelfKind::Cards(cards) => !cards.is_empty(),
-                crate::model::ShelfKind::Songs { tracks, .. } => !tracks.is_empty(),
-            });
+            strip_home_videos(&mut h.shelves);
         }
         super::HomeCache::store(self.backend.data_dir(), None);
         self.home_mood = false;
@@ -1429,6 +1459,8 @@ impl App {
             self.prefetch_next();
         }
         self.backend.set_hide_explicit(self.hide_explicit, self.restricted_mode);
+        // Restricted Mode changes what Home is sent: the next visit asks for it again.
+        self.invalidate_home();
     }
 
     fn clear_filtered_suggestions(&mut self) {
@@ -1729,6 +1761,31 @@ impl App {
     }
 }
 
+/// Drops music videos from the loaded Home feed when "Show music videos on Home" is
+/// turned off, keeping Listen again's videos only when nothing else is left (matching
+/// `ytm::shelf_with`).
+fn strip_home_videos(shelves: &mut Vec<crate::model::Shelf>) {
+    for s in shelves.iter_mut() {
+        let keep_if_empty = s.speed_dial || s.own;
+        match &mut s.kind {
+            crate::model::ShelfKind::Cards(cards) => {
+                if !keep_if_empty || cards.iter().any(|c| !matches!(&c.target, crate::model::Target::Song(t) if t.has_video())) {
+                    cards.retain(|c| !matches!(&c.target, crate::model::Target::Song(t) if t.has_video()));
+                }
+            }
+            crate::model::ShelfKind::Songs { tracks, .. } => {
+                if !keep_if_empty || tracks.iter().any(|t| !t.has_video()) {
+                    tracks.retain(|t| !t.has_video());
+                }
+            }
+        }
+    }
+    shelves.retain(|s| match &s.kind {
+        crate::model::ShelfKind::Cards(cards) => !cards.is_empty(),
+        crate::model::ShelfKind::Songs { tracks, .. } => !tracks.is_empty(),
+    });
+}
+
 /// A position moved by `ms` milliseconds, which can be negative.
 pub(super) fn shifted(pos: Duration, ms: i64) -> Duration {
     if ms >= 0 {
@@ -1742,8 +1799,8 @@ pub(super) fn shifted(pos: Duration, ms: i64) -> Duration {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, needs_extras, plan_extras, segments_for, shows_video_switch, video_on, wait_left};
-    use crate::model::Track;
+    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, needs_extras, plan_extras, segments_for, shows_video_switch, strip_home_videos, video_on, wait_left};
+    use crate::model::{Card, Shelf, ShelfKind, Target, Track};
 
     fn segment_track(id: &str, music_video: bool, video: bool) -> Track {
         Track { id: id.to_owned(), music_video, video, ..Track::default() }
@@ -1938,4 +1995,38 @@ mod tests {
         assert!(!needs_extras(&lyrics, "en", true, false));
     }
 
+    #[test]
+    fn turning_off_home_videos_keeps_listen_again_videos() {
+        let card = |id: &str, video: bool| Card {
+            title: id.to_owned(),
+            subtitle: "Artist".into(),
+            thumbs: vec![],
+            target: Target::Song(segment_track(id, false, video)),
+            round: false,
+            links: vec![],
+            album: None,
+        };
+        let shelf = |title: &str, own: bool, speed_dial: bool, cards: Vec<Card>| Shelf {
+            title: title.into(),
+            strapline: None,
+            strap_thumb: None,
+            own,
+            speed_dial,
+            kind: ShelfKind::Cards(cards),
+        };
+        let mut shelves = vec![
+            shelf("Listen again", true, true, vec![card("v1", true), card("v2", true)]),
+            shelf("Listen again (mixed)", true, true, vec![card("s0", false), card("v0", true)]),
+            shelf("Music videos for you", false, false, vec![card("v3", true)]),
+            shelf("Mixed", false, false, vec![card("s1", false), card("v4", true)]),
+        ];
+        strip_home_videos(&mut shelves);
+        assert_eq!(shelves.len(), 3);
+        assert_eq!(shelves[0].title, "Listen again");
+        assert!(matches!(&shelves[0].kind, ShelfKind::Cards(c) if c.len() == 2));
+        assert_eq!(shelves[1].title, "Listen again (mixed)");
+        assert!(matches!(&shelves[1].kind, ShelfKind::Cards(c) if c.len() == 1 && c[0].title == "s0"));
+        assert_eq!(shelves[2].title, "Mixed");
+        assert!(matches!(&shelves[2].kind, ShelfKind::Cards(c) if c.len() == 1 && c[0].title == "s1"));
+    }
 }

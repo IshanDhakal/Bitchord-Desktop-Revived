@@ -281,9 +281,13 @@ pub struct Shelf {
     /// Small line above the title ("GRAPE JUICE" on Listen again).
     pub strapline: Option<String>,
     pub strap_thumb: Option<String>,
+    /// Listen again: its thumbnail is the account's own channel. Told by that, not the
+    /// title, which comes in the language asked for.
+    #[serde(default)]
+    pub own: bool,
     /// The speed dial shelf (Listen again): told by its More button or its title opening
-    /// `FEmusic_listen_again`, not the title, which comes translated. Drawn in two rows
-    /// when it arrives as cards.
+    /// `FEmusic_listen_again`, or by its thumbnail being the account's own channel (`own`),
+    /// not the title, which comes translated. Drawn in two rows when it arrives as cards.
     #[serde(default)]
     pub speed_dial: bool,
     pub kind: ShelfKind,

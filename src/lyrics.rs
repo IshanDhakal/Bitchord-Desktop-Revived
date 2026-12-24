@@ -2795,9 +2795,153 @@ pub fn parse_ttml(text: &str, song_ms: i32) -> Ttml {
     Ttml { lines: insert_instrumentals(lines, song), word_synced, language, songwriters }
 }
 
+fn latin(s: &str) -> bool {
+    s.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_ascii() || matches!(c, '\u{C0}'..='\u{24F}' | '\u{1E00}'..='\u{1EFF}'))
+}
+
+/// The title before its translation: "晴天" for "晴天 (Sunny Day)", "孤勇者" for "孤勇者 -
+/// Warrior of the Darkness", and for "孤勇者 (《英雄聯盟》主題曲) - Warrior of the Darkness"
+/// too, one at a time from the end. Only a title in another script has one, and a bracket
+/// or dash naming a version ("(Live)", "- Slowed") or a guest ("(feat. Someone)") isn't a
+/// translation. After a dash it's Latin letters alone, as "A - B" can be all of a title.
+/// What's left is as YouTube wrote it, full-width letters and all.
+///
+/// The fork has no NetEase matching to use it at run time (upstream's lrc.red lookups
+/// differ); it stays for the tests.
+#[cfg(test)]
+fn title_before_translation(title: &str) -> Option<String> {
+    before_translation(title, false)
+}
+
+/// The title to scrobble: the song's own, without the romanized or English one YouTube adds
+/// after it ("夜に駆ける" for "夜に駆ける (Yoru ni Kakeru)"). A bracket in the title's own
+/// script ("(TVサイズ)") is part of it.
+pub(crate) fn scrobble_title(title: &str) -> String {
+    before_translation(title, true).unwrap_or_else(|| title.to_owned())
+}
+
+/// `title_before_translation`, or with `latin_only` taking off only what's in Latin letters.
+fn before_translation(title: &str, latin_only: bool) -> Option<String> {
+    const VERSION_WORDS: &[&str] =
+        &["live", "remix", "mix", "edit", "slowed", "sped", "speed", "nightcore", "daycore", "reverb", "acoustic", "unplugged", "orchestral", "instrumental", "inst", "version", "ver", "cover", "demo", "karaoke", "remaster", "remastered", "piano", "tv", "short", "vocal", "from"];
+    const GUEST_WORDS: &[&str] = &["feat", "ft", "featuring", "with", "w", "prod"];
+    const OPEN: [char; 5] = ['(', '[', '（', '［', '【'];
+    const CLOSE: [char; 5] = [')', ']', '）', '］', '】'];
+    // In one width, so "（Ｌｉｖｅ）" reads as "(Live)".
+    let fold = |s: &str| s.nfkc().collect::<String>();
+    let t = title.trim_end();
+    let (base, extra) = match t.rfind(OPEN) {
+        Some(open) if t.ends_with(CLOSE) => t.split_at(open),
+        _ => [" - ", " – ", " — ", " － "].into_iter().find_map(|dash| t.rsplit_once(dash)).filter(|(_, extra)| extra.chars().any(char::is_alphabetic) && latin(&fold(extra)))?,
+    };
+    // A bracket inside another ("曲 (Foo (Bar))") isn't cut in two.
+    if extra.matches(CLOSE).count() > 1 || base.matches(OPEN).count() != base.matches(CLOSE).count() {
+        return None;
+    }
+    let extra = fold(extra).to_lowercase();
+    if latin_only && !(extra.chars().any(char::is_alphabetic) && latin(&extra)) {
+        return None;
+    }
+    let mut words = extra.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    let guest = words.clone().next().is_some_and(|w| GUEST_WORDS.contains(&w));
+    // A version phrase is headed or closed by its qualifier word — "(Live at Budokan)",
+    // "(Orchestral)", "(MTV Unplugged)". One named inside a translation — "(A Night of
+    // Orchestral Music)" — is the translation's own word, not the recording's kind.
+    let version = {
+        let (first, last) = (words.next(), words.last());
+        first.is_some_and(|w| VERSION_WORDS.contains(&w)) || last.is_some_and(|w| VERSION_WORDS.contains(&w))
+    } || ["版", "现场", "現場", "伴奏", "翻唱"].iter().any(|w| extra.contains(w));
+    let base = (!guest && !version && base.chars().any(char::is_alphabetic) && !latin(&fold(base))).then(|| base.trim_end().to_owned())?;
+    Some(before_translation(&base, latin_only).unwrap_or(base))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_before_its_translation_keeps_versions_and_guests() {
+        for (title, base) in [
+            ("夜に駆ける (Yoru ni Kakeru)", "夜に駆ける"),
+            ("夜に駆ける（Yoru ni Kakeru）", "夜に駆ける"),
+            ("夜に駆ける 【Yoru ni Kakeru】", "夜に駆ける"),
+            ("夜に駆ける [Yoru ni Kakeru]", "夜に駆ける"),
+            ("孤勇者 - Warrior of the Darkness", "孤勇者"),
+            ("夜［Yoru］", "夜"),
+            ("夜 － Ｙｏｒｕ", "夜"),
+            ("夜 (Yoru)\u{3000} ", "夜"),
+            // As it was written, not in one width.
+            ("すき！ (Suki!)", "すき！"),
+        ] {
+            assert_eq!(title_before_translation(title).as_deref(), Some(base), "{title}");
+        }
+        // A title in Latin letters, a version, a guest, and the translation first stay whole.
+        for title in [
+            "Lemon",
+            "Lemon (Remix)",
+            "夜に駆ける (Live)",
+            "夜に駆ける（Ｌｉｖｅ）",
+            "夜に駆ける (Unplugged)",
+            "夜に駆ける (Orchestral)",
+            "夜に駆ける (feat. Someone)",
+            "夜に駆ける (Feat Someone)",
+            "夜に駆ける (featuring Someone)",
+            "夜に駆ける (with Someone)",
+            "夜に駆ける [Prod. Someone]",
+            "夜に駆ける - feat. Someone",
+            "アイドル (ft. X)",
+            "夜 (w/ Someone)",
+            // A bracket inside another, or one that never opened.
+            "曲 (Foo (Bar))",
+            "曲 [Yoru (Night)]",
+            "曲 (Foo [Bar)",
+            "夜)",
+            "Yoru ni Kakeru (夜に駆ける)",
+            "(Yoru ni Kakeru)",
+            // A translation closing in a qualifier word reads as a version phrase: kept
+            // whole, for the title to err long rather than short.
+            "夜 (Yoru ni Kakeru Live)",
+        ] {
+            assert_eq!(title_before_translation(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn scrobbles_take_the_title_without_its_romanization() {
+        for (title, own) in [
+            ("夜に駆ける (Yoru ni Kakeru)", "夜に駆ける"),
+            ("夜に駆ける（Yoru ni Kakeru）", "夜に駆ける"),
+            ("夜に駆ける 【Yoru ni Kakeru】", "夜に駆ける"),
+            ("孤勇者 - Warrior of the Darkness", "孤勇者"),
+            // A qualifier named inside a translation is the translation's word, not the
+            // recording's kind — the romanization still comes off.
+            ("交響楽の夜 (A Night of Orchestral Music)", "交響楽の夜"),
+            // A bracket in the title's own script is part of it, and so is a number.
+            ("曲名 (TVサイズ)", "曲名 (TVサイズ)"),
+            ("曲名 (弾き語り)", "曲名 (弾き語り)"),
+            ("曲名 (2)", "曲名 (2)"),
+            ("曲 (Foo (Bar))", "曲 (Foo (Bar))"),
+            ("曲 [Yoru (Night)]", "曲 [Yoru (Night)]"),
+            ("夜 (w/ Someone)", "夜 (w/ Someone)"),
+            ("夜)", "夜)"),
+            ("孤勇者 (《英雄聯盟》主題曲) - Warrior of the Darkness", "孤勇者 (《英雄聯盟》主題曲)"),
+            ("夜に駆ける (Live)", "夜に駆ける (Live)"),
+            // A recording qualifier the romanization doesn't carry: it stays too —
+            // headed or closed by its own word, wherever in the phrase the venue goes.
+            ("夜に駆ける (Unplugged)", "夜に駆ける (Unplugged)"),
+            ("夜に駆ける (Orchestral)", "夜に駆ける (Orchestral)"),
+            ("夜に駆ける (Live at Budokan)", "夜に駆ける (Live at Budokan)"),
+            ("夜に駆ける (MTV Unplugged)", "夜に駆ける (MTV Unplugged)"),
+            ("夜に駆ける (feat. Someone)", "夜に駆ける (feat. Someone)"),
+            ("Yoru ni Kakeru (夜に駆ける)", "Yoru ni Kakeru (夜に駆ける)"),
+            ("Lemon (Remix)", "Lemon (Remix)"),
+            ("Lemon", "Lemon"),
+        ] {
+            assert_eq!(scrobble_title(title), own, "{title}");
+        }
+        // For lyrics it comes off too.
+        assert_eq!(title_before_translation("曲名 (弾き語り)").as_deref(), Some("曲名"));
+    }
 
     #[test]
     fn speed_markers_leave_the_original_title() {

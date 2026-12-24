@@ -128,7 +128,12 @@ impl App {
                         } else if self.repeats_one() {
                             self.play_current();
                         } else {
+                            let before = self.generation;
                             self.next();
+                            // Nothing started (the last song, or only hidden ones after it).
+                            if self.generation == before {
+                                self.park_at_start();
+                            }
                         }
                     }
                 }
@@ -429,6 +434,9 @@ impl App {
                 // shows where it now belongs, and one unpinned that isn't played anymore goes.
                 if self.page == Page::Home && !self.home_mood {
                     self.request_home(None);
+                } else {
+                    // Picked up by the next visit to Home.
+                    self.invalidate_home();
                 }
             }
             Resp::Suggest { query, round, terms, mut hits } => {
@@ -695,6 +703,22 @@ impl App {
                     self.segments = Some((video_id, segments));
                 }
             }
+            Resp::Heatmap { video_id, heatmap } => {
+                match heatmap {
+                    Ok(heatmap) => {
+                        match &heatmap {
+                            Some(h) => log::info!("most replayed {video_id}: {:.0} s, peak {:?}", h.secs, h.peak.map(|p| (p * h.secs).round())),
+                            None => log::info!("most replayed {video_id}: none"),
+                        }
+                        self.heatmaps.insert(video_id, heatmap);
+                    }
+                    // Asked again the next time it plays.
+                    Err(e) => {
+                        log::warn!("most replayed {video_id}: {e}");
+                        self.heatmaps.remove(&video_id);
+                    }
+                }
+            }
             Resp::LyricsExtras { video_id, source, target, extras, generation } => {
                 // The lyrics may have been picked anew (or reset) while this was on its
                 // way, so an answer about the ones shown before is dropped.
@@ -835,8 +859,12 @@ impl App {
                 // would line up behind rows the phone never queued, and its own
                 // autoplay (a setting that follows) keeps it going instead.
                 if self.steered().is_none() {
+                    // Held is buffering or playing — not a park at the queue's end
+                    // (`park_at_start`), which is exhaustion, not a listener's hold: it
+                    // keeps its resume point for Play without standing in the way of this
+                    // reply. An explicit hold mid-song never finished its generation.
                     let exhausted = radio_can_continue(self.finished_generation, self.generation,
-                        self.resume_at.is_some() || self.buffering || self.playing(),
+                        self.buffering || self.playing(),
                         self.sleep_blocked_generation, self.sleep, std::time::Instant::now());
                     if self.queue.extend_radio(&seed, tracks, exhausted) {
                         // The track ended while radio was loading: continue now.
@@ -1103,7 +1131,7 @@ impl App {
             Resp::MusicVideo { song, video } => {
                 self.music_videos.insert(song, video);
             }
-            Resp::PlayError { generation, msg, offer_backup_at } => self.on_play_error(generation, msg, offer_backup_at),
+            Resp::PlayError { generation, msg, offer_backup_at, without_premium } => self.on_play_error(generation, msg, offer_backup_at, without_premium),
             Resp::AudioInfo { generation, info } => {
                 // The stream that answered may already have been skipped past.
                 if generation == self.generation {
@@ -1334,7 +1362,7 @@ impl App {
         self.home_gen = self.home_gen.wrapping_add(1);
         // Until the account menu answers (Req::Account).
         if self.account_avatar.is_none() {
-            self.account_avatar = page.shelves.iter().find(|s| s.title == "Listen again").and_then(|s| s.strap_thumb.clone());
+            self.account_avatar = page.shelves.iter().find(|s| s.own).and_then(|s| s.strap_thumb.clone());
         }
         let mut chips = page.chips;
         // The feed marks the active mood itself; keep the bar when it doesn't send chips.
@@ -1350,6 +1378,12 @@ impl App {
             picks_expanded: false,
         });
         self.home_loading = false;
+        // Only a reply covering every invalidation so far clears staleness: one asked
+        // before a newer invalidation (a speed-dial change, Restricted Mode) leaves the
+        // feed due again, so the next visit asks for it as it did before.
+        if self.home_revision == self.home_asked {
+            self.home_stale = false;
+        }
         if self.page == Page::Home {
             self.loading = false;
         }
@@ -1504,7 +1538,7 @@ impl App {
 
     /// A song couldn't play: skip it, or stop when skipping can't help. A bot-checked
     /// stream refused is the backup stream's to offer first.
-    fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
+    fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>, without_premium: bool) {
         if generation == self.generation {
             if super::connect::handle_local_play_error(self, generation) {
                 return;
@@ -1519,25 +1553,31 @@ impl App {
                 self.release_mix();
             }
             let title = self.current().map(|t| t.title.clone()).unwrap_or_default();
-            let reason = if msg.contains("age-restricted") || msg.contains("confirm your age") {
-                tr!("status-age-restricted").to_owned()
-            } else {
-                msg
-            };
             let has_next = !self.queue.at_end() && self.queue.index.is_some();
             // Skipping can't help when the account is the problem: the rest of
-            // an album like this needs it too. Stop on the song instead.
-            if let Some(why) = account_block(&reason, self.logged_in) {
+            // an album like this needs it too. Stop on the song instead. The raw
+            // answer decides — the reason below is words for the toast, and an upload
+            // without Premium says "Premium" in them without being an account block.
+            if let Some(why) = account_block(&msg, self.logged_in) {
                 self.skip_streak = 0;
                 self.toast(why.replace("{title}", &title));
-            } else if has_next && self.skip_streak < MAX_SKIPS {
-                // Don't stall the queue on one unplayable song.
-                self.skip_streak += 1;
-                self.toast(format!("Skipped \"{title}\": {reason}"));
-                self.next();
             } else {
-                self.skip_streak = 0;
-                self.toast(format!("Can't play \"{title}\": {reason}"));
+                let upload = self.current().is_some_and(crate::ytm::is_upload);
+                let reason = failure_reason(&msg, upload, without_premium && self.logged_in).to_owned();
+                if has_next && self.skip_streak < MAX_SKIPS {
+                    // Don't stall the queue on one unplayable song.
+                    self.skip_streak += 1;
+                    self.toast(format!("Skipped \"{title}\": {reason}"));
+                    self.next();
+                } else {
+                    self.skip_streak = 0;
+                    // The last song (or one that can't be skipped past) waits at its start:
+                    // Play or its row starts it again as a new play.
+                    if !self.jam.follows() {
+                        self.park_at_start();
+                    }
+                    self.toast(format!("Can't play \"{title}\": {reason}"));
+                }
             }
         }
     }
@@ -1749,6 +1789,20 @@ fn close_upgrade_ask(asked: &mut Option<u64>, ask: u64, upgraded: bool) -> bool 
     !upgraded
 }
 
+/// Why a song didn't play, as its toast says it. Without Premium, YouTube answers for the
+/// account's own uploads as it does for a video that's gone ("Video unavailable"), so
+/// that's said as what it is: only for an upload, as a video that is gone says the same.
+/// `without_premium` is set only for that answer; an age restriction still says so.
+fn failure_reason(msg: &str, upload: bool, without_premium: bool) -> &str {
+    if msg.contains("age-restricted") || msg.contains("confirm your age") {
+        tr!("status-age-restricted")
+    } else if upload && without_premium {
+        tr!("status-upload-premium")
+    } else {
+        msg
+    }
+}
+
 /// When a song failed because of the account (Premium-only, or needs signing in),
 /// the message to show instead of skipping: the rest of an album like that fails the
 /// same way.
@@ -1765,7 +1819,37 @@ fn account_block(msg: &str, logged_in: bool) -> Option<&'static str> {
 
 #[cfg(test)]
 mod account_block_tests {
-    use super::account_block;
+    use super::{account_block, failure_reason};
+
+    #[test]
+    fn an_upload_without_premium_says_it_needs_premium() {
+        let gone = "[youtube] cy5_wOUTsfU: Video unavailable. This video is not available";
+        // An upload the account can't play without Premium: not "unavailable", nor a stop.
+        let reason = failure_reason(gone, true, true);
+        assert_eq!(reason, crate::tr!("status-upload-premium"));
+        // The reason is words for the toast; the decision reads the raw answer, which stays
+        // a skip — classified off the reason, the "Premium" in it would stop the queue.
+        assert!(account_block(gone, true).is_none());
+        assert!(account_block(reason, true).is_some());
+        // A song that's gone, or blocked here, keeps YouTube's words, Premium or not.
+        assert_eq!(failure_reason(gone, false, true), gone);
+        assert_eq!(failure_reason(gone, false, false), gone);
+        // An upload with Premium (or not known to be without it) failed for another reason.
+        assert_eq!(failure_reason(gone, true, false), gone);
+        assert_eq!(failure_reason("Sign in to confirm your age", false, false), crate::tr!("status-age-restricted"));
+    }
+
+    #[test]
+    fn an_upload_without_premium_keeps_other_reasons() {
+        // An age restriction says so, upload or not.
+        assert_eq!(failure_reason("LOGIN_REQUIRED: Sign in to confirm your age", true, true), crate::tr!("status-age-restricted"));
+        assert_eq!(failure_reason("This video is age-restricted", true, true), crate::tr!("status-age-restricted"));
+        // Rate limits, timeouts and network errors never set `without_premium` (backend `gone`),
+        // so they keep their own words.
+        for msg in ["HTTP status client error (429 Too Many Requests)", "operation timed out", "error sending request: connection reset"] {
+            assert_eq!(failure_reason(msg, true, false), msg);
+        }
+    }
 
     #[test]
     fn account_errors_stop_instead_of_skipping() {
@@ -1885,9 +1969,9 @@ mod drop_banned_shelves_tests {
 
     #[test]
     fn banned_songs_leave_the_feed_and_emptied_shelves_leave_the_page() {
-        // `speed_dial` came to `Shelf` after this test was written (ytm-rs b7d406c3's
-        // port): a plain shelf here has always meant it off.
-        let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, speed_dial: false, kind };
+        // `speed_dial` and `own` came to `Shelf` after this test was written (ytm-rs
+        // b7d406c3's port, and #1049's): a plain shelf here has always meant both off.
+        let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, own: false, speed_dial: false, kind };
         let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![], album: None };
         let shelves = vec![
             shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2, episodes: false }),

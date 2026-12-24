@@ -703,6 +703,15 @@ pub struct App {
     // page data
     home: Option<HomeState>,
     home_loading: bool,
+    /// Home is asked for on the next visit: none has arrived yet, the last request
+    /// failed, or something changed it.
+    home_stale: bool,
+    /// Home's invalidation count, bumped whenever the feed goes stale, so a reply can
+    /// tell whether it covers every invalidation yet (`home_asked`).
+    home_revision: u64,
+    /// The revision Home was last asked at: a reply clears staleness only when nothing
+    /// has invalidated the feed since.
+    home_asked: u64,
     /// The Home feed's generation, advanced whenever a fresh Home arrives or the music
     /// videos switch flips: a next page asked of an older feed is answered past its time.
     home_gen: u64,
@@ -859,6 +868,9 @@ pub struct App {
     skip_silence: bool,
     high_quality: bool,
     backup_stream: bool,
+    /// Settings › Storage › Keep played songs on disk, and the size it's kept to (GB).
+    audio_cache: bool,
+    audio_cache_gb: u32,
     /// Settings › Playback › Find speakers on your network, which network speakers need.
     local_network: bool,
     backup_prompt: BackupPrompt,
@@ -1132,6 +1144,9 @@ pub struct App {
     /// SponsorBlock segments for a video, and when one was last skipped.
     segments: Option<(String, Vec<crate::sponsorblock::Segment>)>,
     segment_skipped: Option<std::time::Instant>,
+    /// YouTube's "Most replayed" graphs this run, by video id: `None` while one is on its
+    /// way, or when the video has none.
+    heatmaps: HashMap<String, Option<crate::heatmap::Heatmap>>,
     /// Background animation clock: advances only while music plays, so pausing
     /// freezes the motion instead of jumping when resumed.
     bg_time: f64,
@@ -1476,10 +1491,10 @@ impl App {
         });
         let app_icon = crate::appicon::load(backend.data_dir());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
-        // Updates reinstall the shortcuts with the classic icon: always put ours back,
-        // and keep the Start menu link pointing at this exe.
+        // Updates reinstall the shortcuts with the chosen icon, which the installer
+        // gives them now: this keeps them pointed at this exe's icon file (appicon.rs).
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
-        crate::downloads::init(backend.data_dir(), &get("download_dir").unwrap_or_default());
+        crate::downloads::init(backend.data_dir(), &get("download_dir").unwrap_or_default(), crate::downloads::FileFormat::from_key(&get("download_format").unwrap_or_default()));
         crate::lastfm::init(backend.data_dir());
         crate::listenbrainz::init(backend.data_dir());
         crate::local::init(backend.data_dir());
@@ -1489,6 +1504,9 @@ impl App {
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
         backend.set_backup_stream(backup_stream);
+        let audio_cache = get("audio_cache").is_some_and(|v| v == "1");
+        let audio_cache_gb = get("audio_cache_gb").and_then(|v| v.parse().ok()).filter(|g| crate::audio_cache::CAPS_GB.contains(g)).unwrap_or(crate::audio_cache::DEFAULT_GB);
+        backend.set_audio_cache(if audio_cache { crate::audio_cache::cap_bytes(audio_cache_gb) } else { 0 });
         let hide_explicit = get("hide_explicit").is_some_and(|v| v == "1");
         let restricted_mode = get("restricted_mode").is_some_and(|v| v == "1");
         backend.set_hide_explicit(hide_explicit, restricted_mode);
@@ -1646,6 +1664,11 @@ impl App {
             suggest_due: None,
             home: None,
             home_loading: true,
+            home_stale: true,
+            home_revision: 1,
+            // The startup request (Req::Home, above) is asked at that revision, so its
+            // reply clears the startup staleness instead of asking for the feed twice.
+            home_asked: 1,
             home_gen: 0,
             home_mood: false,
             reco: Default::default(),
@@ -1724,6 +1747,8 @@ impl App {
             skip_silence: get("skip_silence").is_some_and(|v| v == "1"),
             high_quality: get("high_quality").is_none_or(|v| v == "1"),
             backup_stream,
+            audio_cache,
+            audio_cache_gb,
             local_network: get("local_network").is_some_and(|v| v == "1"),
             backup_prompt: BackupPrompt::default(),
             reveal_backup_setting: false,
@@ -1917,6 +1942,7 @@ impl App {
             reverb: 0,
             reverb_room: get("reverb_room").map(|v| crate::audio::reverb::RoomSize::from_key(&v)).unwrap_or_default(),
             segments: None,
+            heatmaps: HashMap::new(),
             segment_skipped: None,
             bg_time: 0.0,
             last_frame: 0.0,
@@ -2167,8 +2193,11 @@ impl App {
             self.search_all = None;
         }
         if page == self.page {
-            // Clicking the page you're on refreshes it.
-            self.refresh();
+            // Clicking the page you're on refreshes it. Not Home, which only the refresh
+            // button reloads, unless a visit would load it.
+            if page != Page::Home || self.home_due() {
+                self.refresh();
+            }
             return;
         }
         // Leaving a page deloads its motion clips: no decoder keeps running unseen.
@@ -2233,9 +2262,24 @@ impl App {
     /// Reload the current page's data in place: no page transition, the page stays as
     /// it is until the new data arrives.
     fn refresh(&mut self) {
+        if self.page == Page::Home {
+            self.invalidate_home();
+        }
         let changed = self.page_changed;
         self.page_loaded();
         self.page_changed = changed;
+    }
+
+    /// The Home feed is no longer what it shows: the next visit asks for it again. Each
+    /// invalidation bumps the count a reply must cover (`home_asked`).
+    fn invalidate_home(&mut self) {
+        self.home_stale = true;
+        self.home_revision = self.home_revision.wrapping_add(1);
+    }
+
+    /// Whether a visit to Home asks for it.
+    fn home_due(&self) -> bool {
+        home_due(self.home_loading, self.home_stale, self.home.as_ref().map(|h| h.shelves.len()))
     }
 
     /// The search box holds the query of the search page you're on, and is empty elsewhere.
@@ -2249,9 +2293,10 @@ impl App {
         self.suggest_sel = None;
     }
 
-    /// Start the page transition and (re)load the page's data. Every page refreshes on
-    /// each visit (things change outside the app: likes, other devices, new releases),
-    /// showing the cached copy meanwhile.
+    /// Start the page transition and (re)load the page's data. A page refreshes on each
+    /// visit (things change outside the app: likes, other devices, new releases), showing
+    /// the cached copy meanwhile. Home doesn't: its feed stays until it's refreshed, and a
+    /// visit asks for it only when it's due (`home_stale`).
     fn page_loaded(&mut self) {
         self.page_changed = -1.0; // stamped with the frame time on the next pass
         // A new visit may ask again for colours a fetch missed last time; within the
@@ -2265,7 +2310,8 @@ impl App {
             self.lists.move_to_front(&id);
         }
         let req = match &self.page.clone() {
-            Page::Home if !self.home_loading => {
+            Page::Home if self.home_due() => {
+                self.home_asked = self.home_revision;
                 self.home_loading = true;
                 self.home_mood = false;
                 Some(Req::Home(None, self.home_videos))
@@ -2372,6 +2418,8 @@ impl App {
 
     /// Ask for Home (`params`: a mood's): Home waits for this one now.
     pub(super) fn request_home(&mut self, params: Option<String>) {
+        self.invalidate_home();
+        self.home_asked = self.home_revision;
         self.home_load = self.next_load();
         self.backend.request_load(Req::Home(params, self.home_videos), self.home_load);
     }
@@ -2854,11 +2902,7 @@ impl App {
         let secs = track
             .duration
             .or_else(|| self.audio.status.duration().map(|d| d.as_secs() as u32).filter(|&s| s > 0));
-        let duration = match secs {
-            Some(s) if s >= 3600 => format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60),
-            Some(s) => format!("{}:{:02}", s / 60, s % 60),
-            None => String::new(),
-        };
+        let duration = secs.map(fmt_time).unwrap_or_default();
         // A day at most: no song is longer, and it keeps the milliseconds in range.
         let track_duration_ms = secs.map_or(0, |s| s.min(86_400) as i32 * 1000);
         self.dialog = Some(Dialog::ManualLyrics(dialogs::ManualLyrics {
@@ -2898,6 +2942,12 @@ impl App {
     /// folder, if it has one.
     fn toast_hold(&self) -> f32 {
         if self.undo.is_some() || self.shown_folder().is_some() { 7.0 } else { 4.1 }
+    }
+
+    /// Settings › Storage › Keep played songs on disk, as set now, to the backend; a smaller
+    /// size is trimmed to at once.
+    pub(super) fn apply_audio_cache(&mut self) {
+        self.backend.set_audio_cache(if self.audio_cache { crate::audio_cache::cap_bytes(self.audio_cache_gb) } else { 0 });
     }
 
     /// Settings › Storage's Clear cache, once asked. An update that's downloading or
@@ -3911,6 +3961,8 @@ impl App {
         storage.set_string("skip_silence", b(self.skip_silence));
         storage.set_string("high_quality", b(self.high_quality));
         storage.set_string("backup_stream", b(self.backup_stream));
+        storage.set_string("audio_cache", b(self.audio_cache));
+        storage.set_string("audio_cache_gb", self.audio_cache_gb.to_string());
         storage.set_string("local_network", b(self.local_network));
         storage.set_string("play_songs", b(self.play_songs));
         storage.set_string("show_video", b(self.show_video));
@@ -3931,6 +3983,7 @@ impl App {
         storage.set_string("restricted_mode", b(self.restricted_mode));
         let folder = crate::downloads::folder();
         storage.set_string("download_dir", if folder == crate::downloads::default_folder() { String::new() } else { folder.display().to_string() });
+        storage.set_string("download_format", crate::downloads::format().key().to_owned());
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
         let (pa, pa_name) = self.pinned_a.clone().unzip();
@@ -4194,6 +4247,9 @@ struct Session {
     /// The list the queue was started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     list: Option<queue::QueueList>,
+    /// Title of that list, so "Playing from" still has a name before it's opened again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_title: Option<String>,
 }
 
 /// The song playing now, for the event it's owed when it stops being current.
@@ -4374,7 +4430,11 @@ fn updatable() -> bool {
 }
 
 pub fn fmt_time(secs: u32) -> String {
-    format!("{}:{:02}", secs / 60, secs % 60)
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
 }
 
 /// The time still to go ("-0:51"), with `left` and a length to count down from. Whole
@@ -4484,13 +4544,25 @@ pub fn fmt_running(pos: f32, total: f32, left: bool) -> String {
 
 #[cfg(test)]
 mod time_tests {
-    use super::{fmt_end, fmt_running};
+    use super::{fmt_end, fmt_running, fmt_time};
+
+    #[test]
+    fn hours_are_shown_from_sixty_minutes_up() {
+        assert_eq!(fmt_time(0), "0:00");
+        assert_eq!(fmt_time(3599), "59:59");
+        assert_eq!(fmt_time(3600), "1:00:00");
+        assert_eq!(fmt_time(3725), "1:02:05");
+        assert_eq!(fmt_time(5160), "1:26:00");
+        assert_eq!(fmt_time(36_000), "10:00:00");
+        assert_eq!(fmt_running(3665.0, 5160.0, false), "1:01:05 / 1:26:00");
+        assert_eq!(fmt_running(3665.0, 5160.0, true), "-24:55 / 1:26:00");
+    }
 
     #[test]
     fn the_time_left_adds_up_to_the_length() {
         assert_eq!(fmt_end(36.7, 87.9, false), "1:27");
         assert_eq!(fmt_end(36.7, 87.9, true), "-0:51");
-        assert_eq!(fmt_end(0.0, 3725.0, true), "-62:05");
+        assert_eq!(fmt_end(0.0, 3725.0, true), "-1:02:05");
         // At the very end, and a position a hair past it.
         assert_eq!(fmt_end(87.9, 87.9, true), "-0:00");
         assert_eq!(fmt_end(90.0, 87.9, true), "-0:00");
@@ -4511,6 +4583,31 @@ mod time_tests {
     }
 }
 
+/// Whether a visit to Home asks for its feed: not while one is on its way, and otherwise
+/// only when it's stale or there's none to show (`shelves`: how many the one kept has).
+fn home_due(loading: bool, stale: bool, shelves: Option<usize>) -> bool {
+    !loading && (stale || shelves.is_none_or(|n| n == 0))
+}
+
+#[cfg(test)]
+mod home_due_tests {
+    use super::home_due;
+
+    #[test]
+    fn a_visit_asks_for_home_only_when_it_is_due() {
+        // Loaded: a visit shows the feed as it is.
+        assert!(!home_due(false, false, Some(8)));
+        // Stale (the last request failed, or something changed it): asked for again.
+        assert!(home_due(false, true, Some(8)));
+        // One on its way is waited for, stale or not.
+        assert!(!home_due(true, true, Some(8)));
+        assert!(!home_due(true, true, None));
+        // Nothing to show: asked for.
+        assert!(home_due(false, false, None));
+        assert!(home_due(false, false, Some(0)));
+    }
+}
+
 #[cfg(test)]
 mod session_tests {
     use super::*;
@@ -4523,7 +4620,7 @@ mod session_tests {
         // A song (or a session without a song version) saves as before, so an older
         // version, or a jam guest on one, reads it too.
         let saved = serde_json::to_string(&s).unwrap();
-        assert!(!saved.contains("music_video") && !saved.contains("explicit") && !saved.contains("episode") && !saved.contains("playing_as"), "{saved}");
+        assert!(!saved.contains("music_video") && !saved.contains("explicit") && !saved.contains("episode") && !saved.contains("playing_as") && !saved.contains("source_title"), "{saved}");
         let video = Track { music_video: true, explicit: true, ..s.queue[0].clone() };
         let back: Track = serde_json::from_str(&serde_json::to_string(&video).unwrap()).unwrap();
         assert!(back.music_video && back.explicit);

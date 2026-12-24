@@ -179,6 +179,12 @@ impl SeekWheel {
 
 impl App {
     fn seek_length(&self) -> f32 {
+        // A steered phone's own song is what plays: its length is the seek's before the
+        // local engine's, which keeps the last song's while steering (the player bar
+        // takes it from the same place).
+        if let Some(remote) = self.steered() {
+            return remote.duration as f32;
+        }
         let status = &self.audio.status;
         status.duration().map(|d| d.as_secs_f32()).or(self.current().and_then(|t| t.duration).map(|d| d as f32)).unwrap_or(0.0)
     }
@@ -254,6 +260,27 @@ impl App {
         if let Some(wait) = self.seek_wheel.wait(now) {
             ctx.request_repaint_after_secs(wait);
         }
+    }
+
+    /// Whether a key may seek: a song is on, no seek bar is being dragged (it has the
+    /// position, as it does from the wheel), in a jam only with the host's say-so, and
+    /// not over an Automix hold, whose bar is the outgoing song's — the seek bar is
+    /// off for it, and a key that ended the crossfade wouldn't say so.
+    fn key_can_seek(&self, ctx: &egui::Context) -> bool {
+        let down = ctx.input(|i| i.pointer.any_down());
+        self.current().is_some() && !down && !self.jam.locked() && self.mix_hold().is_none()
+    }
+
+    /// 0 to 9: straight to that tenth of the song, as a click on the seek bar would.
+    pub(super) fn seek_to_tenth(&mut self, ctx: &egui::Context, tenth: u8) {
+        if !self.key_can_seek(ctx) {
+            return;
+        }
+        let Some(t) = super::actions::tenth_of(tenth, self.seek_length()) else { return };
+        // Instead of where the wheel or the arrows were headed.
+        self.seek_wheel_drop();
+        self.apply(Action::Seek(t));
+        ctx.request_repaint();
     }
 }
 

@@ -4,6 +4,8 @@
 player-full-screen = Full screen
 player-pip = Picture in picture
 player-comments = Comments
+# YouTube's graph of the parts of a song people play again, shown over the seek line.
+player-most-replayed = Most replayed
 player-no-lyrics = No lyrics for this song
 player-loading-lyrics = Loading lyrics…
 player-lyrics-unsynced = These lyrics aren't synced

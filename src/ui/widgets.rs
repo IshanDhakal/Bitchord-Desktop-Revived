@@ -823,6 +823,112 @@ fn paint_cover_px_wide(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom:
     }
 }
 
+/// [`paint_cover`] for a song: a downloaded one whose cover can't be fetched, as offline,
+/// shows the one in its file.
+pub fn paint_song_cover(ui: &Ui, rect: Rect, t: &Track, radius: f32) {
+    let px = (rect.width() * ui.ctx().pixels_per_point()) as u32;
+    paint_song_cover_px(ui, rect, t, radius, px);
+}
+
+/// [`paint_song_cover`] fetching the image at `px` (see [`paint_cover_px`]).
+pub fn paint_song_cover_px(ui: &Ui, rect: Rect, t: &Track, radius: f32, px: u32) {
+    paint_song_cover_zoomed(ui, rect, t, radius, 1.0, px);
+}
+
+/// [`paint_song_cover_px`] showing the middle of the cover, `zoom` times its size.
+fn paint_song_cover_zoomed(ui: &Ui, rect: Rect, t: &Track, radius: f32, zoom: f32, px: u32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    match file_cover(ui, t, px) {
+        Some((texture, uv)) => paint_texture(ui, texture, rect, radius, Rect::from_center_size(uv.center(), uv.size() / zoom.max(1.0)), Color32::WHITE),
+        None => paint_cover_px(ui, rect, &t.thumbs, radius, zoom, px),
+    }
+}
+
+/// How a cover's own picture is doing, at the size it's drawn.
+#[derive(Clone, Copy)]
+enum CoverLoad {
+    Ready,
+    Pending,
+    Failed,
+}
+
+/// Whether a cover drawn from `url`, now at `load`, can't be had; `failed` is the sizes of
+/// that cover that failed to load and haven't since, kept up here (true when it changed).
+/// A size still loading counts when any size has failed, so the cover doesn't blank while
+/// a failed download is tried again or when it's first drawn at another size; none has
+/// when everything loads, so a first load is never replaced. A failed size that loads
+/// after all means they can be fetched again and clears the lot; one that never failed
+/// (kept from before) clears nothing, so two sizes on screen can't undo each other.
+fn cover_failed(failed: &mut Vec<egui::Id>, url: egui::Id, load: CoverLoad) -> (bool, bool) {
+    match load {
+        CoverLoad::Ready if failed.contains(&url) => {
+            failed.clear();
+            (false, true)
+        }
+        CoverLoad::Ready => (false, false),
+        CoverLoad::Pending => (!failed.is_empty(), false),
+        CoverLoad::Failed if failed.contains(&url) => (true, false),
+        CoverLoad::Failed => {
+            failed.push(url);
+            (true, true)
+        }
+    }
+}
+
+/// The cover in a downloaded song's file and the square of it to show, when the song's
+/// own cover at `px` can't be had (see [`cover_failed`]). `None` for a song that isn't
+/// downloaded, and until the file's cover is read.
+fn file_cover(ui: &Ui, t: &Track, px: u32) -> Option<(egui::load::SizedTexture, Rect)> {
+    let px = fetch_px(px);
+    let url = pick_thumb(&t.thumbs, px.min(544)).map(|thumb| steady_url(ui.ctx(), &thumb.url, px));
+    file_cover_for(ui, t, url.as_deref(), px)
+}
+
+/// [`file_cover`] where the song's own cover is drawn from `url`, `px` across: for the
+/// covers that pick theirs another way. `None` for a song that has none to fetch.
+pub fn file_cover_for(ui: &Ui, t: &Track, url: Option<&str>, px: u32) -> Option<(egui::load::SizedTexture, Rect)> {
+    let ctx = ui.ctx();
+    let failed = match url {
+        Some(url) => {
+            let load = match egui::Image::new(url).load_for_size(ctx, Vec2::splat(px as f32)) {
+                Ok(egui::load::TexturePoll::Ready { .. }) => CoverLoad::Ready,
+                Ok(egui::load::TexturePoll::Pending { .. }) => CoverLoad::Pending,
+                Err(_) => CoverLoad::Failed,
+            };
+            // By song, not by URL: every size of its cover, however it was picked.
+            let id = egui::Id::unique(("cover-failed", &t.id));
+            let mut sizes = ctx.data(|d| d.get_temp::<Vec<egui::Id>>(id)).unwrap_or_default();
+            let (failed, changed) = cover_failed(&mut sizes, egui::Id::unique(url), load);
+            // Written only when it changes, not every frame the cover is drawn.
+            if changed && sizes.is_empty() {
+                ctx.data_mut(|d| d.remove::<Vec<egui::Id>>(id));
+            } else if changed {
+                ctx.data_mut(|d| d.insert_temp(id, sizes));
+            }
+            failed
+        }
+        None => true,
+    };
+    if !failed || !crate::downloads::is_listed(t) {
+        return None;
+    }
+    // By its height alone, so a wide picture's middle square is still `px` across. One
+    // fixed size: every new size of it is scaled down again from the file's.
+    let size = vec2(f32::INFINITY, fetch_px(px) as f32 / ctx.pixels_per_point());
+    match egui::Image::new(format!("{}{}", crate::images::FILE_COVER, t.id)).load_for_size(ctx, size) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => Some((texture, file_cover_uv(texture.size))),
+        _ => None,
+    }
+}
+
+/// The centered square of a file's cover `size` pixels, which may be a video's wide or
+/// letterboxed thumbnail: cropped like a fetched one, never stretched.
+fn file_cover_uv(size: Vec2) -> Rect {
+    Thumb { url: String::new(), width: size.x.round() as u32, height: size.y.round() as u32 }.square_uv()
+}
+
 /// `url` over what's painted at `rect`, once it has loaded: nothing meanwhile, nor if it
 /// fails, so what's under it shows.
 pub fn paint_when_ready(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect) {
@@ -833,15 +939,32 @@ pub fn paint_when_ready(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect) {
 
 /// Paint the cover cropped to fill `rect` (any aspect), tinted, for full-bleed backdrops.
 pub fn paint_cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], tint: Color32) {
+    cover_fill(ui, rect, thumbs, None, tint);
+}
+
+/// [`paint_cover_fill`] for a song: the cover in its file when its own can't be fetched,
+/// like [`paint_song_cover`].
+pub fn paint_song_cover_fill(ui: &Ui, rect: Rect, t: &Track, tint: Color32) {
+    cover_fill(ui, rect, &t.thumbs, Some(t), tint);
+}
+
+fn cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], song: Option<&Track>, tint: Color32) {
     let ppp = ui.ctx().pixels_per_point();
     let px = fetch_px((rect.width().max(rect.height()) * ppp) as u32).clamp(200, 1200);
-    let Some(t) = pick_thumb(thumbs, px) else { return };
-    let uv = t.square_uv();
-    // Crop the square to the rect's aspect ratio, keeping the centre.
-    let aspect = rect.width() / rect.height().max(1.0);
+    let thumb = pick_thumb(thumbs, px);
+    let url = thumb.map(|t| steady_url(ui.ctx(), &t.url, px));
+    if let Some((texture, uv)) = song.and_then(|song| file_cover_for(ui, song, url.as_deref(), px)) {
+        egui::Image::from_texture(texture).uv(fill_uv(uv, rect.size())).tint(tint).paint_at(ui, rect);
+    } else if let (Some(t), Some(url)) = (thumb, url) {
+        paint_remote(ui, &url, rect, 0.0, fill_uv(t.square_uv(), rect.size()), tint);
+    }
+}
+
+/// The middle of a cover's square `uv` that fills a rect of `size`, whatever its shape.
+fn fill_uv(uv: Rect, size: Vec2) -> Rect {
+    let aspect = size.x / size.y.max(1.0);
     let size = if aspect >= 1.0 { vec2(uv.width(), uv.height() / aspect) } else { vec2(uv.width() * aspect, uv.height()) };
-    let url = steady_url(ui.ctx(), &t.url, px);
-    paint_remote(ui, &url, rect, 0.0, Rect::from_center_size(uv.center(), size), tint);
+    Rect::from_center_size(uv.center(), size)
 }
 
 /// Melt a full-bleed image's edges into the page: ramps of the page's own colour on
@@ -873,24 +996,33 @@ pub fn preload_cover(ctx: &egui::Context, thumbs: &[Thumb], px: u32) {
 }
 
 /// The cover as a disc rotated by `angle` (radians): a textured triangle fan, since
-/// egui's image rotation doesn't round corners. Fetched at `px` (see [`paint_cover_px`]).
+/// egui's image rotation doesn't round corners. Fetched at `px` (see [`paint_cover_px`]);
+/// the song's cover, or the one in its file like [`paint_song_cover`].
 /// Dissolves between tracks like [`paint_cover_xfade`].
 #[allow(clippy::too_many_arguments)]
-pub fn paint_disc(ui: &Ui, site: egui::Id, center: Pos2, r: f32, thumbs: &[Thumb], angle: f32, tint: Color32, px: u32) {
+pub fn paint_disc(ui: &Ui, site: egui::Id, center: Pos2, r: f32, t: &Track, angle: f32, tint: Color32, px: u32) {
     ui.painter().circle_filled(center, r, theme::glass(0.07));
     let px = fetch_px(px);
-    let Some(t) = pick_thumb(thumbs, px.min(544)) else { return };
-    let url = steady_url(ui.ctx(), &t.url, px);
+    if let Some((texture, uv)) = file_cover(ui, t, px) {
+        disc_at(ui, center, r, &texture, uv, angle, tint);
+        shown_file_cover(ui, site, t, uv, texture);
+        return;
+    }
+    let Some(thumb) = pick_thumb(&t.thumbs, px.min(544)) else { return };
+    let url = steady_url(ui.ctx(), &thumb.url, px);
     let ready = matches!(egui::Image::new(&url).load_for_size(ui.ctx(), Vec2::splat(r * 2.0)), Ok(egui::load::TexturePoll::Ready { .. }));
-    let uv = t.square_uv();
-    dissolve(ui, site, &url, uv, ready, &mut |u, uv, a| {
-        disc_at(ui, center, r, u, uv, angle, tint.gamma_multiply(a));
+    let uv = thumb.square_uv();
+    dissolve(ui, site, &url, uv, ready, &mut |u, uv, a, file| {
+        if let Some(t) = file {
+            disc_at(ui, center, r, &t, uv, angle, tint.gamma_multiply(a));
+        } else {
+            disc_url_at(ui, center, r, u, uv, angle, tint.gamma_multiply(a));
+        }
     });
 }
 
-/// One disc, if its texture is ready; false while it downloads (the loader wakes the UI).
-fn disc_at(ui: &Ui, center: Pos2, r: f32, url: &str, uv: Rect, angle: f32, tint: Color32) -> bool {
-    let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), Vec2::splat(r * 2.0)) else { return false };
+/// One disc, of a texture already in hand.
+fn disc_at(ui: &Ui, center: Pos2, r: f32, texture: &egui::load::SizedTexture, uv: Rect, angle: f32, tint: Color32) {
     let (uc, uh) = (uv.center(), uv.width() / 2.0);
     let mut mesh = egui::Mesh::with_texture(texture.id);
     mesh.colored_vertex(center, tint);
@@ -906,6 +1038,12 @@ fn disc_at(ui: &Ui, center: Pos2, r: f32, url: &str, uv: Rect, angle: f32, tint:
         }
     }
     ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// One disc, if its texture is ready; false while it downloads (the loader wakes the UI).
+fn disc_url_at(ui: &Ui, center: Pos2, r: f32, url: &str, uv: Rect, angle: f32, tint: Color32) -> bool {
+    let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), Vec2::splat(r * 2.0)) else { return false };
+    disc_at(ui, center, r, &texture, uv, angle, tint);
     true
 }
 
@@ -923,25 +1061,29 @@ struct Shown {
     swap_at: f64,
     /// When the dissolve started; None while the incoming image downloads.
     fade_from: Option<f64>,
+    /// The file cover's ready texture, when `url` is one: the url painters load with
+    /// their own size hint and miss the file's load, so the outgoing art reuses it.
+    texture: Option<egui::load::SizedTexture>,
 }
 
 /// Paint `url` into this slot, dissolving from the cover `site` showed last when it
 /// changes. The last cover stays up until the new one has downloaded, so a track
-/// change never blinks through the placeholder.
-fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &mut dyn FnMut(&str, Rect, f32)) {
+/// change never blinks through the placeholder. The painter gets the outgoing cover's
+/// ready texture when it's a file's, for the reason `Shown::texture` gives.
+fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &mut dyn FnMut(&str, Rect, f32, Option<egui::load::SizedTexture>)) {
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
     let key = site.with("cover-shown");
     let Some(mut s) = ctx.data(|d| d.get_temp::<Shown>(key)) else {
-        paint(url, uv, 1.0);
-        ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None }));
+        paint(url, uv, 1.0, None);
+        ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None, texture: None }));
         return;
     };
     if s.url == url {
         // Back to what's on screen (or never left): drop any dissolve in flight.
-        paint(url, uv, 1.0);
+        paint(url, uv, 1.0, s.texture.clone());
         if s.to.is_some() {
-            ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None }));
+            ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None, texture: s.texture.clone() }));
         }
         return;
     }
@@ -953,33 +1095,74 @@ fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &m
     }
     if !ready {
         if now - s.swap_at < 3.0 {
-            paint(&s.url, s.uv, 1.0);
+            paint(&s.url, s.uv, 1.0, s.texture.clone());
             ctx.data_mut(|d| d.insert_temp(key, s));
             ctx.request_repaint();
             return;
         }
         // A cover that never arrives: its placeholder beats freezing the old one.
-        paint(url, uv, 1.0);
-        ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None }));
+        paint(url, uv, 1.0, None);
+        ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None, texture: None }));
         return;
     }
     let from = *s.fade_from.get_or_insert(now);
     let p = (((now - from) / COVER_XFADE) as f32).clamp(0.0, 1.0);
     let e = theme::ease_in_out(p);
-    paint(&s.url, s.uv, 1.0 - e);
-    paint(url, uv, e);
+    paint(&s.url, s.uv, 1.0 - e, s.texture.clone());
+    paint(url, uv, e, None);
     if p >= 1.0 {
-        s = Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None };
+        s = Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None, texture: None };
     } else {
         ctx.request_repaint();
     }
     ctx.data_mut(|d| d.insert_temp(key, s));
 }
 
+/// A file's cover painted straight, without the dissolve: the site's history takes it as
+/// what's on screen, so the next track's change starts from it — not from the remote one
+/// before it, which would fade back up over the file's own cover. Its ready texture is
+/// kept with it: the dissolve's painters would otherwise load the uri again under their
+/// own size hint and miss, leaving the outgoing art blank while the re-read runs.
+/// Rewritten only when it isn't already what's said: the file's cover paints every frame.
+fn shown_file_cover(ui: &Ui, site: egui::Id, t: &Track, uv: Rect, texture: egui::load::SizedTexture) {
+    let ctx = ui.ctx();
+    let now = ctx.input(|i| i.time);
+    let key = site.with("cover-shown");
+    let url = format!("{}{}", crate::images::FILE_COVER, t.id);
+    if ctx.data(|d| d.get_temp::<Shown>(key)).as_ref().is_none_or(|s| s.url != url || s.to.is_some()) {
+        ctx.data_mut(|d| d.insert_temp(key, Shown { url, uv, to: None, swap_at: now, fade_from: None, texture: Some(texture) }));
+    }
+}
+
 /// [`paint_remote`] for a sleeve that dissolves between tracks instead of swapping.
 fn cover_xfade(ui: &Ui, site: egui::Id, rect: Rect, radius: f32, url: &str, uv: Rect, tint: Color32) {
     let ready = matches!(egui::Image::new(url).load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. }));
-    dissolve(ui, site, url, uv, ready, &mut |u, uv, a| paint_remote(ui, u, rect, radius, uv, tint.gamma_multiply(a)));
+    dissolve(ui, site, url, uv, ready, &mut |u, uv, a, file| {
+        if let Some(t) = file {
+            egui::Image::from_texture(t).uv(uv).corner_radius(CornerRadius::same(radius as u8)).tint(tint.gamma_multiply(a)).paint_at(ui, rect);
+        } else {
+            paint_remote(ui, u, rect, radius, uv, tint.gamma_multiply(a));
+        }
+    });
+}
+
+/// [`paint_cover_xfade`] for a song: a downloaded one whose cover can't be fetched, as
+/// offline, shows the one in its file.
+pub fn paint_song_cover_xfade(ui: &Ui, site: egui::Id, rect: Rect, t: &Track, radius: f32, zoom: f32) {
+    let px = (rect.width() * ui.ctx().pixels_per_point()) as u32;
+    paint_song_cover_xfade_px(ui, site, rect, t, radius, zoom, px);
+}
+
+/// [`paint_song_cover_xfade`] fetching the image at `px` (see [`paint_cover_xfade_px`]):
+/// offline, the file's cover paints at once.
+pub fn paint_song_cover_xfade_px(ui: &Ui, site: egui::Id, rect: Rect, t: &Track, radius: f32, zoom: f32, px: u32) {
+    if let Some((texture, uv)) = file_cover(ui, t, px) {
+        let uv = if zoom > 1.0 { Rect::from_center_size(uv.center(), uv.size() / zoom) } else { uv };
+        egui::Image::from_texture(texture.clone()).uv(uv).corner_radius(CornerRadius::same(radius as u8)).paint_at(ui, rect);
+        shown_file_cover(ui, site, t, uv, texture);
+        return;
+    }
+    paint_cover_xfade_px(ui, site, rect, &t.thumbs, radius, zoom, px);
 }
 
 /// Album/playlist/artist/song card with hover zoom, scrim and a play button. `pin`: see
@@ -1019,7 +1202,14 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
     let h = if active.is_some() { 1.0 } else { h };
     let mut play_hit = false;
     if h > 0.01 {
-        let center = img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h));
+        // A round card's button sits on the circle's diagonal, far enough in that the
+        // whole button stays inside it; a square one's rises into its corner.
+        let center = if c.round {
+            let d = (img.width().min(img.height()) / 2.0 - 22.0 - 6.0).max(0.0);
+            img.center() + Vec2::splat(d * std::f32::consts::FRAC_1_SQRT_2) + vec2(0.0, 8.0 * (1.0 - h))
+        } else {
+            img.right_bottom() + vec2(-30.0, -30.0 + 8.0 * (1.0 - h))
+        };
         let prect = Rect::from_center_size(center, Vec2::splat(44.0));
         let p = ui.interact(prect, resp.id.with("play"), Sense::click());
         let playing = active == Some(true);
@@ -1206,7 +1396,7 @@ pub fn download_veil(ui: &Ui, img: Rect, radius: f32, id: &str) {
 
 /// The album Go to album opens for `t`: its own, or the one `card` (a song card's) names.
 /// Neither, and the menu has no Go to album.
-fn go_to_album(t: &Track, card: Option<&str>) -> Option<String> {
+pub(super) fn go_to_album(t: &Track, card: Option<&str>) -> Option<String> {
     t.album.as_ref().and_then(|a| a.id.clone()).or_else(|| card.map(str::to_owned))
 }
 
@@ -1379,9 +1569,7 @@ pub fn menu_submenu(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui)) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(need), 34.0), Sense::click());
     let response = named(response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     // A row that opens a flyout stays lit while it's open, and isn't picked itself.
-    let flyout = egui::containers::menu::SubMenu::id_from_widget_id(response.id);
-    let open = egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(flyout));
-    let lit = response.hovered() || open;
+    let lit = response.hovered() || submenu_open(ui, &response);
     if lit {
         ui.painter().rect_filled(rect, theme::menu_row_radius(), theme::glass(0.12));
     }
@@ -1389,6 +1577,16 @@ pub fn menu_submenu(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui)) {
     icon_at(ui, pos2(rect.right() - 18.0, rect.center().y), icon::CHEVRON_RIGHT, 14.0, color);
     ui.painter().galley(pos2(rect.left() + 12.0, rect.center().y - text.size().y / 2.0), text, theme::text());
     super::glass::sub_menu(ui, &response, contents);
+}
+
+/// Whether the submenu that the row `response` opens is open.
+pub(super) fn submenu_open(ui: &Ui, response: &Response) -> bool {
+    submenu_open_id(ui, egui::containers::menu::SubMenu::id_from_widget_id(response.id))
+}
+
+/// Whether the submenu `id` is open: egui keeps that in the menu, not with its popups.
+fn submenu_open_id(ui: &Ui, id: egui::Id) -> bool {
+    egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(id))
 }
 
 /// A thin line between groups of menu rows.
@@ -1764,6 +1962,9 @@ pub struct RowOpts {
     /// The row's index in the queue: its menu moves it up or takes it out instead of
     /// queueing it in again.
     pub queue_remove: Option<usize>,
+    /// The duration column's width, whether or not this song has one: set for a whole list
+    /// (`list_dur_w`), so its album column lines up from row to row.
+    pub dur_w: f32,
     /// On an album page, the song is by the album's own artists: its artist line would
     /// repeat the header on every row, so it's left out.
     pub album_artists: bool,
@@ -1850,11 +2051,13 @@ fn double_click_to_play(ui: &Ui) -> bool {
 }
 
 /// Whether `resp` should play the track row. With Double-click to play on (unless `pick`
-/// is choosing a song for another action): a double click, or Enter or a screen reader's
-/// press on the row, as those have no second click. Otherwise any click.
+/// is choosing a song for another action): a double click, a single click on the cover's
+/// play icon, or Enter or a screen reader's press on the row, as those have no second click.
+/// Otherwise any click. The cover plays on its first click only: the second of a double one
+/// would play the song again, which pauses it.
 pub fn row_activated(ui: &Ui, resp: &Response, pick: bool) -> bool {
     if !pick && double_click_to_play(ui) {
-        resp.double_clicked() || keyed(resp)
+        if on_play_icon(ui, resp) { !resp.double_clicked() } else { resp.double_clicked() || keyed(resp) }
     } else {
         resp.clicked()
     }
@@ -1894,6 +2097,8 @@ pub struct Click {
     pub double: bool,
     /// On the row's checkbox.
     pub on_box: bool,
+    /// On the cover's (or track number's) play icon while not selecting.
+    pub on_play: bool,
     pub command: bool,
     pub shift: bool,
 }
@@ -1906,13 +2111,16 @@ pub fn row_click(ui: &Ui, resp: &Response, pick: bool, selecting: bool, mode: bo
     // Only the mouse clicks the checkbox: Enter or a screen reader's press plays the row
     // wherever the pointer rests.
     let on_box = selecting && resp.clicked_by(egui::PointerButton::Primary) && on_checkbox(ui, resp);
-    let click = Click { clicked: resp.clicked(), mouse: resp.clicked_by(egui::PointerButton::Primary), double: resp.double_clicked(), on_box, command: mods.command, shift: mods.shift };
+    let on_play = !selecting && on_play_icon(ui, resp);
+    let click = Click { clicked: resp.clicked(), mouse: resp.clicked_by(egui::PointerButton::Primary), double: resp.double_clicked(), on_box, on_play, command: mods.command, shift: mods.shift };
     row_click_does(click, !pick && double_click_to_play(ui), selecting, mode)
 }
 
 /// What `c` does on a song row: with Double-click to play (`double_to_play`) a mouse click
-/// picks the row alone and a double one plays it, as in a file list, and Ctrl and Shift
-/// still add to the picks. Without, a click plays unless songs are being picked.
+/// picks the row alone and a double one plays it, as in a file list, except clicking the
+/// cover's play icon plays at once (its first click only: a second play of the song playing
+/// pauses it); Ctrl and Shift still add to the picks. Without, a click plays unless songs are
+/// being picked.
 pub fn row_click_does(c: Click, double_to_play: bool, selecting: bool, mode: bool) -> RowClick {
     let plain = !c.command && !c.shift;
     // The checkbox takes the mouse's clicks only, and with Double-click to play not the
@@ -1927,16 +2135,55 @@ pub fn row_click_does(c: Click, double_to_play: bool, selecting: bool, mode: boo
     if !plain {
         RowClick::default()
     } else if double_to_play {
-        RowClick { pick: c.mouse.then_some(RowPick::Only), play: c.double || (c.clicked && !c.mouse) }
+        if c.on_play && !selecting {
+            RowClick { pick: None, play: !c.double }
+        } else {
+            RowClick { pick: c.mouse.then_some(RowPick::Only), play: c.double || (c.clicked && !c.mouse) }
+        }
     } else {
         RowClick { pick: None, play: c.clicked && !selecting }
     }
+}
+
+/// Whether the pointer clicked the cover's (or track number's) play icon on `resp`.
+fn on_play_icon(ui: &Ui, resp: &Response) -> bool {
+    resp.clicked_by(egui::PointerButton::Primary)
+        && ui.data(|d| d.get_temp::<bool>(resp.id.with("on-play"))).unwrap_or(false)
 }
 
 /// Whether the pointer is on a picking song row's checkbox, which leads the row: the fork's
 /// sits 10 in from the row's left edge and is 30 wide.
 fn on_checkbox(ui: &Ui, resp: &Response) -> bool {
     ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x < resp.rect.left() + 40.0)
+}
+
+/// A song lasting this long or more shows "10:00:00", which needs a wider column.
+const TEN_HOURS: u32 = 36_000;
+
+/// A song row's duration column: room for "59:59" and "9:59:59", and a little more for a
+/// length of ten hours or more ("10:00:00"), which would run into the like button.
+fn time_col_w(secs: u32) -> f32 {
+    if secs >= TEN_HOURS { 64.0 } else { 52.0 }
+}
+
+/// Space for a song row's duration or the queue's `×` that takes its place: the list's
+/// `dur_w` (see `list_dur_w`), and the usual room for the × in a list without durations.
+fn row_duration_width(dur_w: f32, queue_remove: bool) -> f32 {
+    if queue_remove { dur_w.max(time_col_w(0)) } else { dur_w }
+}
+
+/// A list's `RowOpts::dur_w`: room for its longest duration, the same on every row so its
+/// columns line up, and none when no song has one, so titles aren't cut off by an empty gap
+/// after the like button (#1092).
+pub fn list_dur_w<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> f32 {
+    let mut w = 0.0_f32;
+    for d in tracks.into_iter().filter_map(|t| t.duration) {
+        w = w.max(time_col_w(d));
+        if d >= TEN_HOURS {
+            break;
+        }
+    }
+    w
 }
 
 /// Song row: cover (or index), title, artists, album, duration. Click plays.
@@ -1976,7 +2223,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         checkbox(ui, base.id.with("pick"), pos2(x + 10.0, cy), on, resp.hovered(), resp.is_pointer_button_down_on());
         x += 30.0;
     }
-    if let Some(n) = o.number {
+    let play_rect = if let Some(n) = o.number {
         let slot = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 24.0));
         if bars {
             equalizer(ui, slot.shrink(4.0), o.time, o.playing, o.accent);
@@ -1989,10 +2236,11 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
             ui.painter().text(slot.center(), Align2::CENTER_CENTER, n.to_string(), theme::regular(14.0), theme::text_dim());
         }
         x += if o.rank { 44.0 } else { 36.0 };
+        slot
     } else {
         let img = Rect::from_min_size(pos2(x, cy - 20.0), Vec2::splat(40.0));
         let tr = theme::thumb_radius();
-        paint_cover(ui, img, &t.thumbs, tr, 1.0);
+        paint_song_cover(ui, img, t, tr);
         if o.hidden {
             ui.painter().rect_filled(img, tr, theme::panel(1.0 - opacity));
         }
@@ -2010,9 +2258,16 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
             play_triangle(ui, img.center(), 7.0, theme::with_alpha(Color32::WHITE, h));
         }
         x += 54.0;
+        img
+    };
+    if resp.clicked_by(egui::PointerButton::Primary) {
+        let on_play = o.selected.is_none()
+            && !o.pick
+            && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| play_rect.contains(p));
+        ui.data_mut(|d| d.insert_temp(resp.id.with("on-play"), on_play));
     }
     let right = rect.right() - 51.0;
-    let dur_w = 52.0;
+    let dur_w = row_duration_width(o.dur_w, o.queue_remove.is_some());
     // A star for the song's rating, when the list shows them.
     let (rating, show_rating) = super::ratings::row(ui, t, o.liked, pointer_on(&base) && ui.ctx().dragged_id().is_none() && !o.pick && o.selected.is_none());
     let rating_w = if show_rating { 28.0 } else { 0.0 };
@@ -2686,6 +2941,11 @@ fn paint_remote_uv_for(ui: &Ui, url: &str, rect: Rect, radius: f32, tint: Color3
     }
 }
 
+/// A loaded picture into `rect`, its corners rounded the way the theme rounds them.
+fn paint_texture(ui: &Ui, texture: egui::load::SizedTexture, rect: Rect, radius: f32, uv: Rect, tint: Color32) {
+    egui::Image::from_texture(texture).uv(uv).corner_radius(CornerRadius::same(radius as u8)).tint(tint).paint_at(ui, rect);
+}
+
 /// The newest decoded frame of a motion sleeve, uploaded by the player.
 pub struct MotionSprite {
     pub id: egui::TextureId,
@@ -2783,6 +3043,34 @@ mod elided_tests {
 #[cfg(test)]
 mod time_tests {
     #[test]
+    fn a_song_row_has_room_for_hours() {
+        // Every bundled font: the duration, right-aligned, stays clear of the like button.
+        for bytes in [
+            &include_bytes!("../../assets/fonts/Inter-Regular.ttf")[..],
+            &include_bytes!("../../assets/fonts/DMSans-Regular.ttf")[..],
+            &include_bytes!("../../assets/fonts/Figtree-Regular.ttf")[..],
+            &include_bytes!("../../assets/fonts/GoogleSansFlex-Regular.ttf")[..],
+            &include_bytes!("../../assets/fonts/InstrumentSans-Regular.ttf")[..],
+        ] {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("f".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes.to_vec())));
+            fonts.families.insert(egui::FontFamily::Proportional, vec!["f".into()]);
+            ctx.set_fonts(fonts);
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let font = egui::FontId::proportional(13.0);
+                let width = |s: &str| super::time_galley(ui, s, font.clone(), egui::Color32::WHITE).rows[0].row.size.x;
+                for (secs, s) in [(3599, "59:59"), (35_999, "9:59:59"), (36_000, "10:00:00"), (86_399, "23:59:59")] {
+                    let room = super::time_col_w(secs);
+                    assert!(width(s) + 2.0 <= room, "{s}: {} in {room}", width(s));
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn running_times_keep_their_width() {
         let ctx = egui::Context::default();
         // Inter, the app's own font, whose figures are proportional unless asked otherwise.
@@ -2821,6 +3109,66 @@ mod wide_cover_tests {
         assert!(!wants_bigger(px, &t, true));
         assert!(wants_bigger(px, &t, false));
         assert!(wants_bigger(fetch_px(640), &t, true));
+    }
+}
+
+#[cfg(test)]
+mod file_cover_tests {
+    use super::{cover_failed, file_cover_uv, fill_uv, CoverLoad};
+
+    /// A cover that can't be fetched stays so through each retry and at a size it's first
+    /// drawn at, and a first load with nothing failed never counts as one.
+    #[test]
+    fn file_cover_stands_in_through_retries_and_new_sizes() {
+        let (small, big, kept) = (egui::Id::unique("small"), egui::Id::unique("big"), egui::Id::unique("kept"));
+        let mut failed = Vec::new();
+        assert_eq!(cover_failed(&mut failed, small, CoverLoad::Pending), (false, false));
+        assert_eq!(cover_failed(&mut failed, small, CoverLoad::Ready), (false, false));
+        assert_eq!(cover_failed(&mut failed, small, CoverLoad::Failed), (true, true));
+        // The same again changes nothing, so nothing is written.
+        assert_eq!(cover_failed(&mut failed, small, CoverLoad::Failed), (true, false));
+        assert_eq!(cover_failed(&mut failed, small, CoverLoad::Pending), (true, false));
+        assert_eq!(cover_failed(&mut failed, big, CoverLoad::Pending), (true, false));
+        assert_eq!(cover_failed(&mut failed, big, CoverLoad::Failed), (true, true));
+        // A size kept from before is shown as it is, and doesn't make the others load.
+        assert_eq!(cover_failed(&mut failed, kept, CoverLoad::Ready), (false, false));
+        assert_eq!(cover_failed(&mut failed, big, CoverLoad::Pending), (true, false));
+        // One that failed and loads after all: every size is fetched afresh.
+        assert_eq!(cover_failed(&mut failed, big, CoverLoad::Ready), (false, true));
+        assert!(failed.is_empty());
+        assert_eq!(cover_failed(&mut failed, small, CoverLoad::Pending), (false, false));
+    }
+
+    /// A file's cover behind a whole window: the middle of its square, as wide or as tall
+    /// as the window is, so a wide picture's square isn't squeezed into it.
+    #[test]
+    fn file_cover_fills_a_rect_from_the_middle_of_its_square() {
+        let square = file_cover_uv(egui::vec2(1280.0, 720.0));
+        let wide = fill_uv(square, egui::vec2(1600.0, 900.0));
+        assert_eq!(wide.center(), square.center());
+        assert!((wide.width() - square.width()).abs() < 1e-6);
+        assert!((wide.height() - 9.0 / 16.0).abs() < 1e-4);
+        // On screen 16:9, as the part of the 1280×720 picture it shows is.
+        assert!((wide.width() * 1280.0 / (wide.height() * 720.0) - 16.0 / 9.0).abs() < 1e-3);
+        let tall = fill_uv(square, egui::vec2(300.0, 600.0));
+        assert!((tall.height() - 1.0).abs() < 1e-6 && (tall.width() - square.width() / 2.0).abs() < 1e-6);
+        assert_eq!(fill_uv(square, egui::vec2(500.0, 500.0)), square);
+    }
+
+    /// The part of a file's cover that's shown is a centered square of its pixels,
+    /// whatever its shape: a wide one loses its sides rather than being squeezed.
+    #[test]
+    fn file_covers_are_cropped_square_not_stretched() {
+        let square = file_cover_uv(egui::vec2(1200.0, 1200.0));
+        assert_eq!(square, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)));
+        let wide = file_cover_uv(egui::vec2(1280.0, 720.0));
+        assert!((wide.center().x - 0.5).abs() < 1e-4 && (wide.center().y - 0.5).abs() < 1e-4);
+        assert!((wide.width() * 1280.0 - wide.height() * 720.0).abs() < 0.5);
+        assert!((wide.height() - 1.0).abs() < 1e-4);
+        // A 4:3 video thumbnail: its bars go too, and what's left is square.
+        let boxed = file_cover_uv(egui::vec2(480.0, 360.0));
+        assert!((boxed.width() * 480.0 - boxed.height() * 360.0).abs() < 0.5);
+        assert!((boxed.min.y - 0.125).abs() < 1e-4);
     }
 }
 
@@ -3475,6 +3823,7 @@ mod double_click_tests {
             selected,
             remove: None,
             queue_remove: None,
+            dur_w: 52.0,
             album_artists: false,
             hide_duration_hover: false,
             replays: false,
@@ -3565,13 +3914,29 @@ mod double_click_tests {
     }
 
     #[test]
-    fn with_double_click_to_play_a_double_click_on_the_cover_plays_and_keeps_the_row_picked() {
+    fn with_double_click_to_play_a_click_on_the_cover_plays_without_picking() {
         let mut h = Harness::new(true);
-        let at = h.on_box();
-        assert!(!h.click_at(at, Modifiers::NONE), "the first click picks the row, which shows its checkbox there");
+        let at = Pos2::new(h.mid.x - 170.0, h.mid.y);
+        assert!(h.click_at(at, Modifiers::NONE), "clicking the cover's play icon plays on a single click");
+        assert!(h.sel.rows.is_empty(), "and does not enter selection mode");
+    }
+
+    #[test]
+    fn with_double_click_to_play_a_double_click_on_the_cover_plays_once() {
+        let mut h = Harness::new(true);
+        let at = Pos2::new(h.mid.x - 170.0, h.mid.y);
+        assert!(h.click_at(at, Modifiers::NONE), "the first click plays");
+        // A second Play of the song playing would pause it.
+        assert!(!h.click_at(at, Modifiers::NONE), "the second click of the double one doesn't play it again");
+        assert!(h.sel.rows.is_empty(), "nor picks it");
+    }
+
+    #[test]
+    fn with_double_click_to_play_ctrl_click_on_the_cover_still_picks() {
+        let mut h = Harness::new(true);
+        let at = Pos2::new(h.mid.x - 170.0, h.mid.y);
+        assert!(!h.click_at(at, Modifiers::COMMAND), "Ctrl-click on the cover still picks");
         assert_eq!(h.sel.rows, [0].into());
-        assert!(h.click_at(at, Modifiers::NONE), "the second click lands on the new checkbox, yet plays");
-        assert_eq!(h.sel.rows, [0].into(), "and doesn't take the row back out");
     }
 
     #[test]
@@ -3652,10 +4017,15 @@ mod double_click_tests {
         let shift = Click { shift: true, ..mouse() };
         let keyed = Click { clicked: true, ..Click::default() };
         let on_box = Click { on_box: true, ..mouse() };
-        // Double-click to play: a click picks the row alone, a double one plays it.
+        let on_play = Click { on_play: true, ..mouse() };
+        // Double-click to play: a click picks the row alone, a double one plays it, and
+        // clicking the cover's play icon plays on a single click when not selecting.
         assert_eq!(row_click_does(mouse(), true, false, false), RowClick { pick: only, play: false });
         assert_eq!(row_click_does(mouse(), true, true, false), RowClick { pick: only, play: false });
         assert_eq!(row_click_does(double, true, true, false), RowClick { pick: only, play: true });
+        assert_eq!(row_click_does(on_play, true, false, false), RowClick { pick: None, play: true });
+        assert_eq!(row_click_does(Click { double: true, ..on_play }, true, false, false), RowClick { pick: None, play: false });
+        assert_eq!(row_click_does(Click { command: true, ..on_play }, true, false, false), RowClick { pick: toggle, play: false });
         assert_eq!(row_click_does(keyed, true, true, false), RowClick { pick: None, play: true });
         // Ctrl and Shift add to the picks, the checkbox toggles, and the Select button's
         // mode picks with every click, a double one too.
@@ -3834,5 +4204,31 @@ mod artist_column_tests {
         for x in xs {
             assert_eq!(click_at(x, false), (false, true), "at {x}");
         }
+    }
+
+    #[test]
+    fn duration_space_is_reserved_only_when_used() {
+        assert_eq!(super::row_duration_width(0.0, false), 0.0);
+        assert_eq!(super::row_duration_width(52.0, false), 52.0);
+        assert_eq!(super::row_duration_width(0.0, true), 52.0);
+        assert_eq!(super::row_duration_width(52.0, true), 52.0);
+        assert_eq!(super::row_duration_width(64.0, true), 64.0);
+    }
+
+    #[test]
+    fn a_list_with_some_durations_keeps_its_columns_lined_up() {
+        use crate::model::Track;
+        let timed = Track { duration: Some(200), ..Track::default() };
+        let untimed = Track { duration: None, ..Track::default() };
+        let long = Track { duration: Some(36_000), ..Track::default() };
+        // Any song with a duration: every row keeps the space, so the album column lines up.
+        assert_eq!(super::list_dur_w([&timed, &untimed]), 52.0);
+        assert_eq!(super::list_dur_w([&untimed, &timed]), 52.0);
+        // One of ten hours or more: every row gets its wider column, before it or after.
+        assert_eq!(super::list_dur_w([&timed, &long, &untimed]), 64.0);
+        assert_eq!(super::list_dur_w([&long, &timed]), 64.0);
+        // None has one (the home page's songs with play counts): no row keeps it.
+        assert_eq!(super::list_dur_w([&untimed, &untimed]), 0.0);
+        assert_eq!(super::list_dur_w(std::iter::empty::<&Track>()), 0.0);
     }
 }

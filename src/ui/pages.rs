@@ -198,6 +198,7 @@ impl Rows {
             selected: None,
             remove: None,
             queue_remove: None,
+            dur_w: widgets::list_dur_w([t]),
             hide_duration_hover: false,
             album_artists: false,
             hidden: false,
@@ -344,6 +345,7 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
 #[allow(clippy::too_many_arguments)]
 fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize, play_all: bool, more: bool, hide: Option<&mut bool>) -> bool {
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
+    let dur_w = widgets::list_dur_w(tracks.iter().copied());
     let g = arrive::group(ui, id);
     let action = (play_all && !tracks.is_empty()).then_some(tr!("ui-play-all"));
     let (l, r, _, play) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, title, strap, None, Some(widgets::shelf_arrows(ui, id, more)), false, action, hide));
@@ -360,7 +362,7 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
                 ui.set_width(col_w);
                 ui.vertical(|ui| {
                     for (i, t) in col.iter().enumerate() {
-                        let o = rows_ctx.opts(liked, t, None, false);
+                        let o = RowOpts { dur_w, ..rows_ctx.opts(liked, t, None, false) };
                         let resp = arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts));
                         if widgets::row_activated(ui, &resp, rows_ctx.transfer_pick) {
                             picked = Some(c * rows + i);
@@ -412,6 +414,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
     let ListCtx { sel, page, own, album_artists } = cx;
     let selecting = sel.on(page);
     let count = order.map_or(tracks.len(), |o| o.len());
+    let dur_w = widgets::list_dur_w(tracks);
     let height = count as f32 * widgets::ROW_H + count.saturating_sub(1) as f32 * ui.spacing().item_spacing.y;
     let g = arrive::group_in(ui, ("list", page), height);
     widgets::visible_rows(ui, count, |ui, k| {
@@ -424,6 +427,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
             row_drag::grip(ui, drag, drag_list, i, t);
             let (album_artists, artist_col) = row_artists(&t.artists, album_artists, rows.artist_column);
             let o = RowOpts {
+                dur_w,
                 selected: selecting.then(|| sel.rows.contains(&i)),
                 remove: own.then_some(widgets::PlaylistRemove::PageRow(i)),
                 album_artists,
@@ -861,6 +865,7 @@ fn ranked_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut
     let nudge = r as i32 - l as i32;
     let col_w = feed_tile(ui, false);
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
+    let dur_w = widgets::list_dur_w(tracks.iter().copied());
     let mut picked = None;
     h_scroll(ui, id, nudge, tracks.len().div_ceil(3), col_w, 20.0, |ui| {
         ui.spacing_mut().item_spacing.x = 20.0;
@@ -870,8 +875,7 @@ fn ranked_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut
                 ui.vertical(|ui| {
                     for (i, t) in col.iter().enumerate() {
                         // the rank, not a track number: 1 to 20 in front of each song
-                        let o = rows_ctx.opts(liked, t, Some(c * 3 + i + 1), false);
-                        let o = RowOpts { rank: true, ..o };
+                        let o = RowOpts { rank: true, dur_w, ..rows_ctx.opts(liked, t, Some(c * 3 + i + 1), false) };
                         let resp = arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts));
                         if widgets::row_activated(ui, &resp, rows_ctx.transfer_pick) {
                             picked = Some(c * 3 + i);
@@ -936,6 +940,12 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         return;
     }
     let col_w = feed_tile(ui, false);
+    // Rows only here (the covers above are cards): the shelf's own songs say whether
+    // the duration column stays.
+    let dur_w = widgets::list_dur_w(mixed.iter().filter_map(|m| match m {
+        crate::recommend::Mixed::Song(s) => Some(tracks[*s]),
+        _ => None,
+    }));
     let mut picked = None;
     h_scroll(ui, id, nudge, mixed.len().div_ceil(3), col_w, 20.0, |ui| {
         ui.spacing_mut().item_spacing.x = 20.0;
@@ -947,7 +957,7 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
                         match m {
                             crate::recommend::Mixed::Song(song) => {
                                 let t = tracks[*song];
-                                let o = rows_ctx.opts(liked, t, None, false);
+                                let o = RowOpts { dur_w, ..rows_ctx.opts(liked, t, None, false) };
                                 let resp = arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts));
                                 if widgets::row_activated(ui, &resp, rows_ctx.transfer_pick) {
                                     picked = Some(*song);
@@ -1215,12 +1225,13 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             });
             ui.add_space(8.0);
             let g = arrive::group(ui, "search-songs");
+            let dur_w = widgets::list_dur_w(tracks.iter().copied().take(4));
             for (i, t) in tracks.iter().copied().take(4).enumerate() {
                 // Its own scope, so a picked-up row dims alone.
                 ui.push_id(i, |ui| {
                     row_drag::grip(ui, drag, ids("songs"), i, t);
                     // The album beside the artist, as every other song row shows it.
-                    let o = RowOpts { pick, ..rows.opts(liked, t, None, true) };
+                    let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, true) };
                     let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
                     if widgets::row_activated(ui, &resp, pick) {
                         acts.push(play(t));
@@ -1243,10 +1254,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         ui.add_space(10.0);
         let g = arrive::group(ui, "search-videos");
+        let dur_w = widgets::list_dur_w(videos.iter().copied().take(VIDEOS_SHOWN));
         for (i, t) in videos.iter().copied().take(VIDEOS_SHOWN).enumerate() {
             ui.push_id(("videos", i), |ui| {
                 row_drag::grip(ui, drag, ids("videos"), i, t);
-                let o = RowOpts { pick, ..rows.opts(liked, t, None, false) };
+                let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, false) };
                 let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
                 if widgets::row_activated(ui, &resp, pick) {
                     acts.push(play(t));
@@ -1262,10 +1274,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         ui.add_space(10.0);
         let g = arrive::group(ui, "search-more");
+        let dur_w = widgets::list_dur_w(tracks.iter().copied().skip(4));
         for (i, t) in tracks.iter().copied().skip(4).enumerate() {
             ui.push_id(("more", i), |ui| {
                 row_drag::grip(ui, drag, ids("more"), i, t);
-                let o = RowOpts { pick, ..rows.opts(liked, t, None, true) };
+                let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, true) };
                 let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
                 if widgets::row_activated(ui, &resp, pick) {
                     acts.push(play(t));
@@ -1284,10 +1297,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         ui.label(RichText::new(tr!("nav-episodes")).font(theme::bold(24.0)));
         ui.add_space(10.0);
         let g = arrive::group(ui, "search-episodes");
+        let dur_w = widgets::list_dur_w(episodes.iter().copied().take(6));
         for (i, t) in episodes.iter().copied().take(6).enumerate() {
             ui.push_id(("episodes", i), |ui| {
                 row_drag::grip(ui, drag, ids("episodes"), i, t);
-                let o = RowOpts { pick, ..rows.opts(liked, t, None, false) };
+                let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, false) };
                 let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
                 if widgets::row_activated(ui, &resp, pick) {
                     // An episode plays alone: a radio from it would queue songs after it.
@@ -1422,11 +1436,12 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
     });
     ui.add_space(10.0);
     let list = egui::Id::unique(("search-all", section));
+    let dur_w = widgets::list_dur_w(found.iter().copied());
     let g = arrive::group(ui, ("search-all", section));
     for (i, t) in found.iter().copied().enumerate() {
         ui.push_id(i, |ui| {
             row_drag::grip(ui, drag, list, i, t);
-            let o = RowOpts { pick, ..rows.opts(liked, t, None, section == SearchSection::Songs) };
+            let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, section == SearchSection::Songs) };
             let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
             if widgets::row_activated(ui, &resp, pick) {
                 acts.push(search_play(t, pick, &current));
@@ -1684,15 +1699,16 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             }
             ui.add_space(16.0);
             let target = if is_album { Target::Album(id.to_owned()) } else { Target::Playlist(id.to_owned()) };
-            // Liked Music and Episodes for later are the account's own lists: they can't be
-            // saved, removed, edited or deleted.
-            let auto = matches!(id, "LM" | "SE");
+            // Liked Music, Episodes for later and an artist's songs in the library are the
+            // account's own lists: they can't be saved, removed, edited or deleted.
+            let auto = matches!(id, "LM" | "SE") || crate::ytm::library_artist(id);
             let saved = app.library.as_ref().is_some_and(|l| {
                 let cards = if is_album { &l.albums } else { &l.playlists };
                 cards.iter().any(|card| card.target == target)
             });
-            // Saving only applies to someone else's playlist or an album.
-            let save_id = if is_album { c.save_id.clone() } else { (!c.owned).then(|| id.to_owned()) };
+            // Saving only applies to someone else's playlist or an album — an automatic
+            // list isn't savable even though it isn't owned either.
+            let save_id = if is_album { c.save_id.clone() } else { (!c.owned && !auto).then(|| id.to_owned()) };
             let owned = !is_album && c.owned;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
@@ -1973,8 +1989,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // The listener's signature service stands in for the name where it has one.
     let signature = app.signature_texture(ui.ctx(), &name);
     let Some(a) = &app.artist else { return };
-    let top: Vec<Track> = a.top.iter().filter(|t| rows.shows(t)).cloned().collect();
-    let top = &top;
+    let top: Vec<&Track> = a.top.iter().filter(|t| rows.shows(t)).collect();
     // Videos stand in for Top songs on a channel with none shown (a user channel, a cover
     // artist), whose page would be empty without them; an artist's page has its songs.
     let videos: Vec<Card> = if top.is_empty() {
@@ -1982,14 +1997,12 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     } else {
         Vec::new()
     };
-    let header_tracks: Vec<Track> = if !top.is_empty() {
-        top.clone()
-    } else {
-        videos.iter().filter_map(|c| match &c.target {
-            Target::Song(t) => Some(t.clone()),
-            _ => None,
-        }).collect()
-    };
+    // Only a click needs an owned queue. Radio just needs the first playable song.
+    let songs = || top.iter().copied().chain(videos.iter().filter_map(|c| match &c.target {
+        Target::Song(t) => Some(t),
+        _ => None,
+    }));
+    let queue = || songs().cloned().collect::<Vec<_>>();
     // The hero, full-bleed at the header aspect the artist pages use (about 1.93:1),
     // fading into the page at the bottom. YouTube's banner draws it — out to the
     // window's own edges: no gutter against the sidebar, none above or right.
@@ -2047,6 +2060,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let ink = if theme::light() { theme::text() } else { Color32::WHITE };
     let active = widgets::active_state(ui, &Target::Artist(id.to_owned()));
     let (play_glyph, play_name) = if active == Some(true) { (icon::PAUSE, "Pause") } else { (icon::PLAY, "Play") };
+    let first = songs().next();
     let prect = Rect::from_center_size(pos2(cx, cy), Vec2::splat(play_r * 2.0));
     let presp = ui.interact(prect, egui::Id::unique(("artist-play", id)), Sense::click());
     let presp = widgets::named(presp, play_name).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2057,9 +2071,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if presp.clicked() {
         if active.is_some() {
             acts.push(Action::TogglePlay);
-        } else if !header_tracks.is_empty() {
+        } else if first.is_some() {
             // All of it from the top.
-            acts.push(Action::Play(header_tracks.clone(), 0));
+            acts.push(Action::Play(queue(), 0));
         }
     }
     let srect = Rect::from_center_size(pos2(cx - gap, cy), Vec2::splat(side_r * 2.0));
@@ -2071,8 +2085,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         ui.painter().circle_filled(sr.center(), sr.width() / 2.0 + 1.5 * sh, theme::glass(0.1 * sh));
     }
     widgets::icon_at(ui, sr.center(), icon::SHUFFLE, 17.0, ink);
-    if sresp.clicked() && !header_tracks.is_empty() {
-        let mut t = header_tracks.clone();
+    if sresp.clicked() && first.is_some() {
+        let mut t = queue();
         super::shuffle(&mut t);
         acts.push(Action::Play(t, 0));
     }
@@ -2134,7 +2148,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // The radio, pinned to the image's bottom-right edge where the website keeps its
     // corner button. The About card stacks above it, ending short of it.
     let mut radio_top = None;
-    if let Some(first) = header_tracks.first() {
+    if let Some(first) = first {
         let text = ui.painter().layout_no_wrap(tr!("ui-radio").to_owned(), theme::semibold(14.0), Color32::PLACEHOLDER);
         let rw = text.size().x + 24.0 + 36.0;
         let rect = Rect::from_min_size(pos2(bleed.right() - PAGE_INSET as f32 - rw, bleed.bottom() - 24.0 - 38.0), vec2(rw, 38.0));
@@ -2212,14 +2226,15 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         // They can be dragged onto a playlist in the sidebar.
         let drag = &mut app.row_drag;
         let list = egui::Id::unique(("artist-top", id));
+        let dur_w = widgets::list_dur_w(top.iter().copied().take(if uploaded { top.len() } else { 5 }));
         for (i, t) in top.iter().enumerate().take(if uploaded { top.len() } else { 5 }) {
             // Its own scope, so a picked-up row dims alone.
             ui.push_id(i, |ui| {
                 row_drag::grip(ui, drag, list, i, t);
-                let o = rows.opts(&app.liked, t, None, true);
+                let o = RowOpts { dur_w, ..rows.opts(&app.liked, t, None, true) };
                 let resp = track_row(ui, t, &o, acts);
                 if widgets::row_activated(ui, &resp, rows.transfer_pick) {
-                    acts.push(rows.play(Action::Play(top.clone(), i)));
+                    acts.push(rows.play(Action::Play(queue(), i)));
                 }
             });
         }
@@ -2236,6 +2251,34 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let library: Vec<Card> = a.library.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).cloned().collect();
     if !library.is_empty() {
         card_row(ui, &format!("a-lib-{id}"), tr!("nav-from-library"), &library, acts);
+        // All of them as one queue: the cards only play one each, and the shelf only has
+        // some of them. Without the list they're on, the shelf's.
+        let songs: Vec<Track> = library.iter().filter_map(|c| if let Target::Song(t) = &c.target { Some(t.clone()) } else { None }).collect();
+        if !songs.is_empty() {
+            ui.push_id(("a-lib-play", id), |ui| ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let list = a.library_list.clone().map(Target::Playlist);
+                if pill(ui, tr!("ui-play"), Some(icon::PLAY), false).clicked() {
+                    acts.push(list.clone().map_or_else(|| Action::Play(songs.clone(), 0), |l| Action::PlayCollection(l, false)));
+                }
+                if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                    // The fork has no Shuffle action: its shuffle is the shuffled queue.
+                    acts.push(list.clone().map_or_else(
+                        || {
+                            let mut t = songs.clone();
+                            super::shuffle(&mut t);
+                            Action::Play(t, 0)
+                        },
+                        |l| Action::PlayCollection(l, true),
+                    ));
+                }
+                if let Some(list) = list
+                    && pill(ui, tr!("nav-show-all"), None, false).clicked()
+                {
+                    acts.push(Action::Open(list));
+                }
+            }));
+        }
     }
     card_row(ui, &format!("a-pl-{id}"), tr!("nav-featured-on"), &a.playlists, acts);
     card_row(ui, &format!("a-sim-{id}"), tr!("nav-similar-artists"), &a.similar, acts);
@@ -2759,9 +2802,13 @@ thread_local! {
     static FILTER: std::cell::RefCell<SettingsFilter> = std::cell::RefCell::default();
 }
 
-/// Every word is in `text` or the name of its section. `words` are lowercase.
+fn settings_words(query: &str) -> Vec<String> {
+    super::sorts::fold(query).split_whitespace().map(str::to_owned).collect()
+}
+
+/// Every word is in the text or section name, ignoring case and accents.
 fn words_match(words: &[String], section: &str, text: &str) -> bool {
-    let (section, text) = (section.to_lowercase(), text.to_lowercase());
+    let (section, text) = (super::sorts::fold(section), super::sorts::fold(text));
     words.iter().all(|w| section.contains(w.as_str()) || text.contains(w.as_str()))
 }
 
@@ -2817,7 +2864,7 @@ pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
         }
         return;
     }
-    let words: Vec<String> = app.settings_search.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let words = settings_words(&app.settings_search);
     FILTER.set(SettingsFilter { words, ..Default::default() });
     let narrow = region.width() < SETTINGS_NARROW;
     // Clear of the window's own buttons, which stay over it.
@@ -4417,6 +4464,10 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut app.mini.lyrics_autohide, tr!("settings-mini-autohide"));
             });
             divider(ui);
+            setting_row(ui, tr!("settings-mini-translation"), Some(tr!("settings-mini-translation-desc")), |ui| {
+                toggle(ui, &mut app.mini.translation, tr!("settings-mini-translation"));
+            });
+            divider(ui);
             setting_row(ui, "Transparent lyrics background", Some("In card lyrics mode, hide the background and border so only the lyrics float on screen."), |ui| {
                 toggle(ui, &mut app.mini.transparent_lyrics, "Transparent lyrics background");
             });
@@ -4481,6 +4532,28 @@ fn settings_downloads(ui: &mut Ui) {
             if pill(ui, tr!("settings-open"), Some(icon::FOLDER_OPEN), false).clicked() {
                 crate::downloads::open_folder();
             }
+        });
+        divider(ui);
+        let label = |f: crate::downloads::FileFormat| match f {
+            crate::downloads::FileFormat::Aac => tr!("settings-file-format-aac"),
+            crate::downloads::FileFormat::Mp3 => tr!("settings-file-format-mp3"),
+        };
+        let now = crate::downloads::format();
+        // MP3 isn't YouTube's own: what that costs is said once it's picked.
+        let desc = if now == crate::downloads::FileFormat::Mp3 { tr!("settings-file-format-mp3-desc") } else { tr!("settings-file-format-desc") };
+        setting_row(ui, tr!("settings-file-format"), Some(desc), |ui| {
+            let btn = dropdown_button(ui, label(now), 160.0, tr!("settings-file-format"));
+            glass::popup(egui::Popup::menu(&btn), |ui| {
+                ui.set_width(160.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(4.0);
+                for f in crate::downloads::FileFormat::ALL {
+                    if option_row(ui, label(f), f == now).clicked() {
+                        crate::downloads::set_format(f);
+                        ui.close();
+                    }
+                }
+            });
         });
     });
 }
@@ -5009,20 +5082,36 @@ fn settings_language(app: &mut App, ui: &mut Ui) {
     });
 }
 
+struct LyricsLanguage {
+    code: &'static str,
+    name: String,
+    folded: String,
+}
+
+impl LyricsLanguage {
+    fn new(code: &'static str, name: String) -> Self {
+        Self { code, folded: super::sorts::fold(&name), name }
+    }
+
+    fn matches(&self, filter: &str) -> bool {
+        self.code.starts_with(filter) || self.folded.contains(filter)
+    }
+}
+
 /// Keep the menu open for several picks. The interface language changes only on restart.
 fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_prefs::Prefs) {
-    static LANGUAGES: std::sync::OnceLock<Vec<(&str, String)>> = std::sync::OnceLock::new();
+    static LANGUAGES: std::sync::OnceLock<Vec<LyricsLanguage>> = std::sync::OnceLock::new();
     let languages = LANGUAGES.get_or_init(|| {
         let mut names: Vec<_> = super::lyric_prefs::source_languages().map(|(code, key)| {
             // The song info picker distinguishes regions, but these choices cover all of them.
             let name = crate::i18n::content_language_name(key);
-            (code, name.split(['(', '（']).next().unwrap_or(&name).trim().to_owned())
+            LyricsLanguage::new(code, name.split(['(', '（']).next().unwrap_or(&name).trim().to_owned())
         }).collect();
-        names.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        names.sort_by_cached_key(|lang| lang.name.to_lowercase());
         names
     });
     let selected = &mut prefs.skip_translation;
-    let names = languages.iter().filter(|(code, _)| selected.contains(code)).map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ");
+    let names = languages.iter().filter(|lang| selected.contains(lang.code)).map(|lang| lang.name.as_str()).collect::<Vec<_>>().join(", ");
     let button = dropdown_button(ui, if names.is_empty() { tr!("ui-none") } else { &names }, 210.0, label);
     glass::popup(egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         ui.set_width(260.0);
@@ -5040,19 +5129,19 @@ fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_pre
         if button.clicked() {
             search.request_focus();
         }
-        let filter = query.trim().to_lowercase();
+        let filter = super::sorts::fold(query.trim());
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             // Otherwise a short result list can flip the popup below the button as you type.
             ui.set_min_height(280.0);
             let mut found = false;
-            for (code, name) in languages {
-                if !filter.is_empty() && !name.to_lowercase().contains(&filter) && !code.starts_with(&filter) {
+            for lang in languages {
+                if !lang.matches(&filter) {
                     continue;
                 }
                 found = true;
-                if option_row(ui, name, selected.contains(code)).clicked() {
-                    if !selected.remove(code) {
-                        selected.insert(code);
+                if option_row(ui, &lang.name, selected.contains(lang.code)).clicked() {
+                    if !selected.remove(lang.code) {
+                        selected.insert(lang.code);
                     }
                     query.clear();
                     search.request_focus();
@@ -5415,7 +5504,9 @@ fn network(app: &mut App, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     save = pill(ui, if saved { tr!("settings-saved") } else { tr!("settings-save") }, None, !saved).clicked() && !saved;
                     ui.add_space(8.0);
-                    ui.label(RichText::new(format!("A password in the address is kept in {}.", super::secret_store())).font(theme::regular(12.5)).color(theme::text_dim()));
+                    // Wrapped to the room left in the row: egui's label in a horizontal
+                    // row runs on past the edge, widening the whole Network card.
+                    ui.add(egui::Label::new(RichText::new(format!("A password in the address is kept in {}.", super::secret_store())).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
                 });
                 if save {
                     match proxy::save(app.backend.data_dir(), &custom) {
@@ -6005,9 +6096,10 @@ fn hint_row(ui: &mut Ui, mark: char, label: &str, hint: &str) -> egui::Response 
 fn normalization_desc(app: &App) -> String {
     use crate::audio::Normalize;
     let what = match app.normalize {
-        Normalize::Off => return "Songs play as loud as they were made. Normal brings them all to the same level, and Quiet to the same, lower one.".to_owned(),
-        Normalize::Normal => "Songs play at the same level: loud ones turned down, as on YouTube Music, and quiet ones up by as much as 6 dB.",
-        Normalize::Quiet => "Songs play at the same, lower level: loud ones turned down further, so quiet ones rarely need turning up.",
+        Normalize::Off => return tr!("settings-normalization-off-desc").to_owned(),
+        Normalize::Loud => tr!("settings-normalization-loud-desc"),
+        Normalize::Normal => tr!("settings-normalization-normal-desc"),
+        Normalize::Quiet => tr!("settings-normalization-quiet-desc"),
     };
     match (app.current().is_some(), super::shell::normalization_note(app)) {
         (true, Some(note)) => format!("{what} This song: {note}."),
@@ -6656,5 +6748,37 @@ mod pinned_device_tests {
         assert_eq!(ids(Some(&(Destination::Local(Some("b".into())), "USB Headset".into()))), ["a", "c"]);
         // A pin on something that isn't a listed card hides nothing.
         assert_eq!(ids(Some(&(Destination::Local(None), String::new()))), ["a", "b", "c"]);
+    }
+}
+
+#[cfg(test)]
+mod lyrics_language_tests {
+    use super::*;
+
+    /// Typing without accents, and by language code, finds the language (upstream #1052).
+    #[test]
+    fn lyrics_language_search_ignores_accents_and_accepts_codes() {
+        let ro = LyricsLanguage::new("ro", "Română".into());
+        let de = LyricsLanguage::new("de", "Germană".into());
+        assert!(ro.matches("romana"));
+        assert!(ro.matches(&super::super::sorts::fold("MÂNĂ")));
+        assert!(de.matches("germana"));
+        assert!(de.matches("de"));
+        assert!(de.matches(""));
+        assert!(!de.matches("romana"));
+    }
+}
+
+#[cfg(test)]
+mod settings_search_tests {
+    use super::{settings_words as words, words_match};
+
+    /// Typing without accents finds the sections and rows that carry them (upstream #1088).
+    #[test]
+    fn settings_ignore_accents_in_queries_sections_and_labels() {
+        assert!(words_match(&words("redare automata"), "Redare", "Redare automată"));
+        assert!(words_match(&words("tastatura ÎNAINTE"), "Comenzi rapide de la tastatură", "Înainte"));
+        assert!(words_match(&words("automată"), "Redare", "Automata"));
+        assert!(!words_match(&words("redare manuala"), "Redare", "Redare automată"));
     }
 }
