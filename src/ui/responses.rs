@@ -813,8 +813,12 @@ impl App {
                 // would line up behind rows the phone never queued, and its own
                 // autoplay (a setting that follows) keeps it going instead.
                 if self.steered().is_none() {
+                    // Held is buffering or playing — not a park at the queue's end
+                    // (`park_at_start`), which is exhaustion, not a listener's hold: it
+                    // keeps its resume point for Play without standing in the way of this
+                    // reply. An explicit hold mid-song never finished its generation.
                     let exhausted = radio_can_continue(self.finished_generation, self.generation,
-                        self.resume_at.is_some() || self.buffering || self.playing(),
+                        self.buffering || self.playing(),
                         self.sleep_blocked_generation, self.sleep, std::time::Instant::now());
                     if self.queue.extend_radio(&seed, tracks, exhausted) {
                         // The track ended while radio was loading: continue now.
