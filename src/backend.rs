@@ -1246,12 +1246,14 @@ struct PendingUpgrade {
 /// The pending answer to try now: the highest-priority source is taken once every
 /// source above it has finished its lookup, or once the copy has waited
 /// `UPGRADE_WAIT` for a higher-priority source still busy (a stuck addon must not
-/// keep a provider's copy from filling in forever). Within one source the finest
-/// copy goes first.
+/// keep a provider's copy from filling in forever). The addons' own answers are
+/// never held: a provider ranked above them in Settings must not park a ready
+/// addon copy behind its lookup — the finer copy installs as soon as it arrives.
+/// Within one source the finest copy goes first.
 fn ready_upgrade(pending: &[PendingUpgrade], finished: &[bool], now: tokio::time::Instant) -> Option<usize> {
     let tier = |p: &PendingUpgrade| std::cmp::Reverse(stream::upgrade_tier(p.stream.info.as_ref()));
     pending.iter().enumerate()
-        .filter(|(_, p)| finished[..p.rank].iter().all(|&done| done) || now.saturating_duration_since(p.at) >= UPGRADE_WAIT)
+        .filter(|(_, p)| p.source == Source::HiRes || finished[..p.rank].iter().all(|&done| done) || now.saturating_duration_since(p.at) >= UPGRADE_WAIT)
         .min_by_key(|(_, p)| (p.rank, tier(p)))
         .map(|(i, _)| i)
 }
@@ -6203,6 +6205,25 @@ mod source_upgrade_tests {
         // The addons' own answer is never held.
         let pending = vec![PendingUpgrade { rank: 0, source: Source::HiRes, stream: resolved(flac), at: now }];
         assert_eq!(ready_upgrade(&pending, &[false, false], now), Some(0));
+    }
+
+    #[test]
+    fn reversed_source_order_never_holds_the_addons_answer() {
+        let now = tokio::time::Instant::now();
+        let saavn = || info("AAC", Some(320), Some(44_100), None, false);
+        let flac = || info("FLAC", None, Some(44_100), Some(16), false);
+        // Settings lists JioSaavn above the addons: the addons' copy lands at
+        // rank 1 while JioSaavn's lookup (rank 0) is still busy, and must not
+        // be held behind it.
+        let pending = vec![PendingUpgrade { rank: 1, source: Source::HiRes, stream: resolved(flac()), at: now }];
+        assert_eq!(ready_upgrade(&pending, &[false, false], now), Some(0));
+        // With both answered, Settings' order still picks first; the install
+        // loop cuts that provider preparation short for the finer addon copy.
+        let pending = vec![
+            PendingUpgrade { rank: 1, source: Source::HiRes, stream: resolved(flac()), at: now },
+            PendingUpgrade { rank: 0, source: Source::Provider(MusicSource::JioSaavn), stream: resolved(saavn()), at: now },
+        ];
+        assert_eq!(ready_upgrade(&pending, &[false, false], now), Some(1));
     }
 
     #[test]
