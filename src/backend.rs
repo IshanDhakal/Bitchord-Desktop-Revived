@@ -1226,9 +1226,11 @@ impl PendingCommits {
     }
 }
 
-/// One source's answer for a background quality upgrade.
+/// One source's answer for a background quality upgrade. A candidate carries the
+/// moment its source produced it, so time queued behind a busy install still
+/// counts toward its hold.
 enum UpgradeAnswer {
-    Candidate { rank: usize, source: Source, stream: ResolvedStream },
+    Candidate { rank: usize, source: Source, stream: ResolvedStream, at: tokio::time::Instant },
     /// That source's lookup has ended; its place in the priority order is settled.
     Done { rank: usize },
 }
@@ -1240,6 +1242,8 @@ struct PendingUpgrade {
     rank: usize,
     source: Source,
     stream: ResolvedStream,
+    /// When the source produced the answer, not when the loop drained it: an
+    /// answer queued behind a busy install must not start its wait over.
     at: tokio::time::Instant,
 }
 
@@ -4565,7 +4569,7 @@ impl Backend {
                                 continue;
                             }
                         };
-                        if send.send(UpgradeAnswer::Candidate { rank, source: Source::HiRes, stream: Self::addon_stream(stream) }).is_err() {
+                        if send.send(UpgradeAnswer::Candidate { rank, source: Source::HiRes, stream: Self::addon_stream(stream), at: tokio::time::Instant::now() }).is_err() {
                             break;
                         }
                     }
@@ -4575,7 +4579,7 @@ impl Backend {
                         MusicSource::Youtube | MusicSource::Addons => None,
                     };
                     if let Some((source, stream)) = found {
-                        let _ = send.send(UpgradeAnswer::Candidate { rank, source, stream });
+                        let _ = send.send(UpgradeAnswer::Candidate { rank, source, stream, at: tokio::time::Instant::now() });
                     }
                 }
                 let _ = send.send(UpgradeAnswer::Done { rank });
@@ -4599,7 +4603,7 @@ impl Backend {
             // higher-priority source queued behind a lower-priority one wins.
             while channel_open {
                 match answers.try_recv() {
-                    Ok(UpgradeAnswer::Candidate { rank, source, stream }) => pending.push(PendingUpgrade { rank, source, stream, at: tokio::time::Instant::now() }),
+                    Ok(UpgradeAnswer::Candidate { rank, source, stream, at }) => pending.push(PendingUpgrade { rank, source, stream, at }),
                     Ok(UpgradeAnswer::Done { rank }) => finished[rank] = true,
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
@@ -4632,7 +4636,7 @@ impl Backend {
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 answer = answers.recv(), if channel_open => match answer {
-                    Some(UpgradeAnswer::Candidate { rank, source, stream }) => pending.push(PendingUpgrade { rank, source, stream, at: tokio::time::Instant::now() }),
+                    Some(UpgradeAnswer::Candidate { rank, source, stream, at }) => pending.push(PendingUpgrade { rank, source, stream, at }),
                     Some(UpgradeAnswer::Done { rank }) => finished[rank] = true,
                     None => {
                         channel_open = false;
