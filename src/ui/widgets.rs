@@ -1005,15 +1005,19 @@ pub fn paint_disc(ui: &Ui, site: egui::Id, center: Pos2, r: f32, t: &Track, angl
     let px = fetch_px(px);
     if let Some((texture, uv)) = file_cover(ui, t, px) {
         disc_at(ui, center, r, &texture, uv, angle, tint);
-        shown_file_cover(ui, site, t, uv);
+        shown_file_cover(ui, site, t, uv, texture);
         return;
     }
     let Some(thumb) = pick_thumb(&t.thumbs, px.min(544)) else { return };
     let url = steady_url(ui.ctx(), &thumb.url, px);
     let ready = matches!(egui::Image::new(&url).load_for_size(ui.ctx(), Vec2::splat(r * 2.0)), Ok(egui::load::TexturePoll::Ready { .. }));
     let uv = thumb.square_uv();
-    dissolve(ui, site, &url, uv, ready, &mut |u, uv, a| {
-        disc_url_at(ui, center, r, u, uv, angle, tint.gamma_multiply(a));
+    dissolve(ui, site, &url, uv, ready, &mut |u, uv, a, file| {
+        if let Some(t) = file {
+            disc_at(ui, center, r, &t, uv, angle, tint.gamma_multiply(a));
+        } else {
+            disc_url_at(ui, center, r, u, uv, angle, tint.gamma_multiply(a));
+        }
     });
 }
 
@@ -1057,25 +1061,29 @@ struct Shown {
     swap_at: f64,
     /// When the dissolve started; None while the incoming image downloads.
     fade_from: Option<f64>,
+    /// The file cover's ready texture, when `url` is one: the url painters load with
+    /// their own size hint and miss the file's load, so the outgoing art reuses it.
+    texture: Option<egui::load::SizedTexture>,
 }
 
 /// Paint `url` into this slot, dissolving from the cover `site` showed last when it
 /// changes. The last cover stays up until the new one has downloaded, so a track
-/// change never blinks through the placeholder.
-fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &mut dyn FnMut(&str, Rect, f32)) {
+/// change never blinks through the placeholder. The painter gets the outgoing cover's
+/// ready texture when it's a file's, for the reason `Shown::texture` gives.
+fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &mut dyn FnMut(&str, Rect, f32, Option<egui::load::SizedTexture>)) {
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
     let key = site.with("cover-shown");
     let Some(mut s) = ctx.data(|d| d.get_temp::<Shown>(key)) else {
-        paint(url, uv, 1.0);
-        ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None }));
+        paint(url, uv, 1.0, None);
+        ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None, texture: None }));
         return;
     };
     if s.url == url {
         // Back to what's on screen (or never left): drop any dissolve in flight.
-        paint(url, uv, 1.0);
+        paint(url, uv, 1.0, s.texture.clone());
         if s.to.is_some() {
-            ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None }));
+            ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None, texture: s.texture.clone() }));
         }
         return;
     }
@@ -1087,23 +1095,23 @@ fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &m
     }
     if !ready {
         if now - s.swap_at < 3.0 {
-            paint(&s.url, s.uv, 1.0);
+            paint(&s.url, s.uv, 1.0, s.texture.clone());
             ctx.data_mut(|d| d.insert_temp(key, s));
             ctx.request_repaint();
             return;
         }
         // A cover that never arrives: its placeholder beats freezing the old one.
-        paint(url, uv, 1.0);
-        ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None }));
+        paint(url, uv, 1.0, None);
+        ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None, texture: None }));
         return;
     }
     let from = *s.fade_from.get_or_insert(now);
     let p = (((now - from) / COVER_XFADE) as f32).clamp(0.0, 1.0);
     let e = theme::ease_in_out(p);
-    paint(&s.url, s.uv, 1.0 - e);
-    paint(url, uv, e);
+    paint(&s.url, s.uv, 1.0 - e, s.texture.clone());
+    paint(url, uv, e, None);
     if p >= 1.0 {
-        s = Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None };
+        s = Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None, texture: None };
     } else {
         ctx.request_repaint();
     }
@@ -1112,22 +1120,30 @@ fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &m
 
 /// A file's cover painted straight, without the dissolve: the site's history takes it as
 /// what's on screen, so the next track's change starts from it — not from the remote one
-/// before it, which would fade back up over the file's own cover. Rewritten only when it
-/// isn't already what's said: the file's cover paints every frame.
-fn shown_file_cover(ui: &Ui, site: egui::Id, t: &Track, uv: Rect) {
+/// before it, which would fade back up over the file's own cover. Its ready texture is
+/// kept with it: the dissolve's painters would otherwise load the uri again under their
+/// own size hint and miss, leaving the outgoing art blank while the re-read runs.
+/// Rewritten only when it isn't already what's said: the file's cover paints every frame.
+fn shown_file_cover(ui: &Ui, site: egui::Id, t: &Track, uv: Rect, texture: egui::load::SizedTexture) {
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
     let key = site.with("cover-shown");
     let url = format!("{}{}", crate::images::FILE_COVER, t.id);
     if ctx.data(|d| d.get_temp::<Shown>(key)).as_ref().is_none_or(|s| s.url != url || s.to.is_some()) {
-        ctx.data_mut(|d| d.insert_temp(key, Shown { url, uv, to: None, swap_at: now, fade_from: None }));
+        ctx.data_mut(|d| d.insert_temp(key, Shown { url, uv, to: None, swap_at: now, fade_from: None, texture: Some(texture) }));
     }
 }
 
 /// [`paint_remote`] for a sleeve that dissolves between tracks instead of swapping.
 fn cover_xfade(ui: &Ui, site: egui::Id, rect: Rect, radius: f32, url: &str, uv: Rect, tint: Color32) {
     let ready = matches!(egui::Image::new(url).load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. }));
-    dissolve(ui, site, url, uv, ready, &mut |u, uv, a| paint_remote(ui, u, rect, radius, uv, tint.gamma_multiply(a)));
+    dissolve(ui, site, url, uv, ready, &mut |u, uv, a, file| {
+        if let Some(t) = file {
+            egui::Image::from_texture(t).uv(uv).corner_radius(CornerRadius::same(radius as u8)).tint(tint.gamma_multiply(a)).paint_at(ui, rect);
+        } else {
+            paint_remote(ui, u, rect, radius, uv, tint.gamma_multiply(a));
+        }
+    });
 }
 
 /// [`paint_cover_xfade`] for a song: a downloaded one whose cover can't be fetched, as
@@ -1142,8 +1158,8 @@ pub fn paint_song_cover_xfade(ui: &Ui, site: egui::Id, rect: Rect, t: &Track, ra
 pub fn paint_song_cover_xfade_px(ui: &Ui, site: egui::Id, rect: Rect, t: &Track, radius: f32, zoom: f32, px: u32) {
     if let Some((texture, uv)) = file_cover(ui, t, px) {
         let uv = if zoom > 1.0 { Rect::from_center_size(uv.center(), uv.size() / zoom) } else { uv };
-        egui::Image::from_texture(texture).uv(uv).corner_radius(CornerRadius::same(radius as u8)).paint_at(ui, rect);
-        shown_file_cover(ui, site, t, uv);
+        egui::Image::from_texture(texture.clone()).uv(uv).corner_radius(CornerRadius::same(radius as u8)).paint_at(ui, rect);
+        shown_file_cover(ui, site, t, uv, texture);
         return;
     }
     paint_cover_xfade_px(ui, site, rect, &t.thumbs, radius, zoom, px);
