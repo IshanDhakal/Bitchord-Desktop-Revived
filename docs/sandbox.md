@@ -59,11 +59,14 @@ the truth.
 
   If the dependencies are already built with debuginfo, relink only the
   final test crate without it:
-  `CARGO_PROFILE_TEST_DEBUG=false CARGO_INCREMENTAL=0 cargo rustc --bin bitchord --profile test -- -C debuginfo=0`
-  (the env pair keeps the relink itself OOM-safe), and run
-  `target/debug/build/bitchord/<hash>/out/bitchord-<hash>` directly — under
-  `--profile test` that build out dir is where cargo leaves the binary, it is
-  not installed as `target/debug/bitchord`.
+  `CARGO_INCREMENTAL=0 cargo rustc --bin bitchord --profile test -- -C debuginfo=0`
+  (the `-C` flag rides only that crate's rustc, so the dependency test
+  profile's fingerprints stay untouched — `CARGO_PROFILE_TEST_DEBUG=false`
+  on this command would flip the whole profile and rebuild the very deps it
+  means to reuse; `CARGO_INCREMENTAL=0` keeps the relink's own codegen off
+  the disk), and run `target/debug/build/bitchord/<hash>/out/bitchord-<hash>`
+  directly — under `--profile test` that build out dir is where cargo leaves
+  the binary, it is not installed as `target/debug/bitchord`.
 
   The durable alternative is `[profile.test] debug = false` in Cargo.toml
   (costs backtrace line info in tests). Never retry a killed link with
