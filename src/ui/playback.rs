@@ -963,8 +963,14 @@ impl App {
     }
 
     /// What plays' "Most replayed" graph, when YouTube has one made for `secs` of it.
+    /// During an Automix hold the screen still shows the outgoing song and its timeline,
+    /// so the graph is its own too; the incoming one comes with the handoff that ends it.
     pub(super) fn heatmap(&self, secs: f32) -> Option<&crate::heatmap::Heatmap> {
-        self.heatmaps.get(self.playing_id()?)?.as_ref().filter(|h| h.fits(secs))
+        let id = match self.mix_hold() {
+            Some(h) => h.track.id.as_str(),
+            None => self.playing_id()?,
+        };
+        self.heatmaps.get(id)?.as_ref().filter(|h| h.fits(secs))
     }
 
     /// `playing`'s lyrics are the ones to show, asked for when `ask_lyrics` says. The same
