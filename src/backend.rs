@@ -4535,7 +4535,9 @@ impl Backend {
         // Open each useful answer as it comes in, but keep each source's place in
         // Settings' priority order: a lower-priority copy (JioSaavn's 320 kbps AAC)
         // is held while a higher-priority source (the addons) is still looking, so
-        // it neither preempts that source nor holds up its swap.
+        // it neither preempts that source nor holds up its swap. The addons' own
+        // answers are never held, whatever the order — and a provider install
+        // already preparing is cut short for one, so it never delays their swap.
         let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
         let mut asks = tokio::task::JoinSet::new();
         let lookup = match request {
@@ -4589,6 +4591,16 @@ impl Backend {
         let mut finished = vec![false; ranks];
         let mut pending: Vec<PendingUpgrade> = Vec::new();
         let mut channel_open = true;
+        // The one install allowed in flight — installs serialize on the engine's
+        // commit order and the publication locks — with the flag that can cut a
+        // provider's preparation short when a worthier addon answer arrives, and
+        // the source it carries (the addons' own installs are never cut).
+        let mut install: Option<(tokio::task::JoinHandle<bool>, Arc<std::sync::atomic::AtomicBool>, Source)> = None;
+        // A held answer is re-checked against what is playing before it installs,
+        // so a copy that aged out while waiting never replaces a finer one.
+        let worth = |stream: &ResolvedStream| self.current.lock().unwrap().as_ref().is_some_and(|(id, playing)| {
+            id == video_id && playing.accepts(stream.info.as_ref(), mode)
+        });
         loop {
             if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
                 || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
@@ -4596,8 +4608,21 @@ impl Backend {
                 || self.reverted.lock().unwrap().contains(video_id)
             {
                 asks.abort_all();
+                if let Some((task, ..)) = install.take() {
+                    // An install the engine may already have taken finishes its
+                    // publication; its own checks drop it if the song moved on.
+                    upgraded |= matches!(task.await, Ok(true));
+                }
                 log::debug!("hi-res upgrade for {video_id} cancelled while waiting");
                 return upgraded;
+            }
+            if install.as_ref().is_some_and(|(task, ..)| task.is_finished()) {
+                let (task, ..) = install.take().unwrap();
+                upgraded |= matches!(task.await, Ok(true));
+                if matches!(request, UpgradeRequest::Song(_)) && lossless && self.playing_lossless(video_id) {
+                    return upgraded;
+                }
+                log::debug!("hi-res upgrade candidate handled after {:?}", started.elapsed());
             }
             // Drain what has already arrived before picking: an answer from a
             // higher-priority source queued behind a lower-priority one wins.
@@ -4613,22 +4638,34 @@ impl Backend {
                     }
                 }
             }
-            if let Some(i) = ready_upgrade(&pending, &finished, tokio::time::Instant::now()) {
-                let PendingUpgrade { source, stream: stream_res, .. } = pending.remove(i);
-                let worth = self.current.lock().unwrap().as_ref().is_some_and(|(id, playing)| {
-                    id == video_id && playing.accepts(stream_res.info.as_ref(), mode)
-                });
-                if worth {
-                    upgraded |= self.install_upgrade(video_id, generation, (source, stream_res), recheck, revision, mode).await;
-                    if matches!(request, UpgradeRequest::Song(_)) && lossless && self.playing_lossless(video_id) {
-                        return upgraded;
-                    }
-                    log::debug!("hi-res upgrade candidate handled after {:?}", started.elapsed());
-                }
-                continue;
+            // A provider copy preparing while a worthier addon answer waits is cut
+            // short: the addon installs over whatever is playing instead, and
+            // waiting out the lesser copy's preparation only delays that swap.
+            if let Some((_, cut, flying)) = install.as_ref()
+                && !matches!(flying, Source::HiRes)
+                && let Some(i) = ready_upgrade(&pending, &finished, tokio::time::Instant::now())
+                && pending[i].source == Source::HiRes
+                && worth(&pending[i].stream)
+            {
+                cut.store(true, Ordering::Relaxed);
             }
-            if finished.iter().all(|&done| done) {
-                break;
+            if install.is_none() {
+                if let Some(i) = ready_upgrade(&pending, &finished, tokio::time::Instant::now()) {
+                    let PendingUpgrade { source, stream: stream_res, .. } = pending.remove(i);
+                    if worth(&stream_res) {
+                        let (this, id) = (self.clone(), video_id.to_owned());
+                        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let flown = cut.clone();
+                        let task = self.rt.spawn(async move {
+                            this.install_upgrade(&id, generation, (source, stream_res), recheck, revision, mode, &flown).await
+                        });
+                        install = Some((task, cut, source));
+                    }
+                    continue;
+                }
+                if finished.iter().all(|&done| done) {
+                    break;
+                }
             }
             let next_mature = pending.iter().map(|p| p.at + UPGRADE_WAIT).min();
             let wait = next_mature
@@ -4648,7 +4685,11 @@ impl Backend {
         upgraded
     }
 
-    async fn install_upgrade(&self, video_id: &str, generation: u64, (source, s): (Source, ResolvedStream), recheck: bool, revision: u64, mode: UpgradeMode) -> bool {
+    /// Prepare one answer (download and decode) and hand it to the engine, publishing
+    /// only once the engine says it committed. `cut` ends the preparation early: the
+    /// loop sets it when a worthier addon answer arrived while a provider copy
+    /// prepared — past the handoff the install always runs to its publication.
+    async fn install_upgrade(&self, video_id: &str, generation: u64, (source, s): (Source, ResolvedStream), recheck: bool, revision: u64, mode: UpgradeMode, cut: &std::sync::atomic::AtomicBool) -> bool {
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             log::debug!("hi-res upgrade for {video_id} dropped: generation changed");
             return false;
@@ -4709,6 +4750,13 @@ impl Backend {
             tokio::select! {
                 result = &mut prepare => break result,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                    // A worthier addon answer arrived while this provider copy
+                    // prepared: it installs over whatever is playing instead, so
+                    // the lesser preparation stops rather than delaying its swap.
+                    if cut.load(Ordering::Relaxed) {
+                        shared.cancel();
+                        return false;
+                    }
                     if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
                         || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
                         || tokio::time::Instant::now() >= deadline
