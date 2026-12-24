@@ -124,7 +124,9 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
         let gb = |g: u32| format!("{g} GB");
         let used = match usage.as_ref() {
             _ if busy => "Clearing…".to_owned(),
-            Some(u) => format!("{} of {} used", cache::format_size(u.kept), gb(app.audio_cache_gb)),
+            // The sizes agree with the picker beside them, whose "5 GB" is the 2³⁰ the
+            // cap is measured in — not the decimal GB the cards above speak.
+            Some(u) => format!("{} of {} used", size_text(u.kept), gb(app.audio_cache_gb)),
             None => "Working out how much is kept…".to_owned(),
         };
         ui.add_enabled_ui(app.audio_cache, |ui| {
@@ -383,5 +385,34 @@ fn percent_of(part: u64, total: u64) -> String {
         format!("{p:.1}%")
     } else {
         format!("{}%", p as u64)
+    }
+}
+
+/// A kept cache's size, as the setting's own numbers go: a GB here is the 2³⁰ `cap_bytes`
+/// measures and the picker picks, so "5 GB" stays the "5 GB" beside it. The cards above
+/// speak powers of 1000 (`cache::format_size`); this line must agree with the picker.
+fn size_text(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else if bytes > 0 && mb < 1.0 {
+        "Less than 1 MB".to_owned()
+    } else {
+        format!("{} MB", mb.round() as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size_text;
+
+    #[test]
+    fn kept_sizes_speak_the_picker_own_numbers() {
+        assert_eq!(size_text(0), "0 MB");
+        assert_eq!(size_text(1000), "Less than 1 MB");
+        assert_eq!(size_text(98 * 1024 * 1024 + 300_000), "98 MB");
+        assert_eq!(size_text(1536 * 1024 * 1024), "1.5 GB");
+        // The cap a 5 GB pick allows, named in the same numbers the picker does.
+        assert_eq!(size_text(crate::audio_cache::cap_bytes(5)), "5.0 GB");
     }
 }
