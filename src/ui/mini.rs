@@ -3310,7 +3310,8 @@ mod tests {
 
     #[test]
     fn pill_falls_back_to_romanization_or_original_per_line() {
-        use super::karaoke::Roman;
+        // A sibling of `mini`, not a child of it: from here it's the UI module's.
+        use crate::ui::karaoke::Roman;
         let mut lines = [Some(Roman::Text("asa")), Some(Roman::Text("yoru")), None, None];
         pill_lines(&mut lines, &[Some("morning"), None, Some(" "), Some("wind")]);
         assert_eq!(lines.map(|line| line.map(Roman::text)), [Some("morning"), Some("yoru"), None, Some("wind")]);
