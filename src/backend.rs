@@ -1235,6 +1235,70 @@ impl PendingCommits {
     }
 }
 
+/// One source's answer for a background quality upgrade. A candidate carries the
+/// moment its source produced it, so time queued behind a busy install still
+/// counts toward its hold.
+enum UpgradeAnswer {
+    Candidate { rank: usize, source: Source, stream: ResolvedStream, at: tokio::time::Instant },
+    /// That source's lookup has ended; its place in the priority order is settled.
+    Done { rank: usize },
+}
+
+/// An upgrade answer held until the sources above it in Settings' priority order
+/// have finished looking, so a faster lower-priority source (JioSaavn's AAC) never
+/// preempts a higher-priority one (the addons) that still has the song.
+struct PendingUpgrade {
+    rank: usize,
+    source: Source,
+    stream: ResolvedStream,
+    /// When the source produced the answer, not when the loop drained it: an
+    /// answer queued behind a busy install must not start its wait over.
+    at: tokio::time::Instant,
+}
+
+/// How one in-flight install ended: having run its course, or cut short by a
+/// worthier addon answer that installs instead.
+enum InstallOutcome {
+    /// Published, or dropped by one of the install's own checks.
+    Finished(bool),
+    /// A worthier addon answer cut the preparation short — the candidate was
+    /// already spending itself on a download that is now cancelled, so the
+    /// caller retries from its spare copy.
+    Cut,
+}
+
+/// The one install allowed in flight, so the engine's commit order and the
+/// publication locks never see two installs racing.
+struct FlyingInstall {
+    task: tokio::task::JoinHandle<InstallOutcome>,
+    /// Set when a worthier addon answer arrived: a provider's preparation ends
+    /// early so the finer copy installs without waiting it out. The addons'
+    /// own installs are never cut.
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    /// The source being installed, for the cut rule above.
+    source: Source,
+    /// A spare copy of the provider candidate the install is spending: if the
+    /// cut ends it, the candidate goes back in line — behind the addon that
+    /// won — and is retried against whatever is playing once that install is
+    /// done.
+    spare: Option<PendingUpgrade>,
+}
+
+/// The pending answer to try now: the highest-priority source is taken once every
+/// source above it has finished its lookup, or once the copy has waited
+/// `UPGRADE_WAIT` for a higher-priority source still busy (a stuck addon must not
+/// keep a provider's copy from filling in forever). The addons' own answers are
+/// never held: a provider ranked above them in Settings must not park a ready
+/// addon copy behind its lookup — the finer copy installs as soon as it arrives.
+/// Within one source the finest copy goes first.
+fn ready_upgrade(pending: &[PendingUpgrade], finished: &[bool], now: tokio::time::Instant) -> Option<usize> {
+    let tier = |p: &PendingUpgrade| std::cmp::Reverse(stream::upgrade_tier(p.stream.info.as_ref()));
+    pending.iter().enumerate()
+        .filter(|(_, p)| p.source == Source::HiRes || finished[..p.rank].iter().all(|&done| done) || now.saturating_duration_since(p.at) >= UPGRADE_WAIT)
+        .min_by_key(|(_, p)| (p.rank, tier(p)))
+        .map(|(i, _)| i)
+}
+
 /// Whether a stream's metadata describes a stereo lossless copy, the copy the
 /// Lossless choice can confirm without another lookup.
 fn lossless_stereo(info: Option<&hires::Info>) -> bool {
@@ -4629,8 +4693,12 @@ impl Backend {
         }
 
         let started = std::time::Instant::now();
-        // Open each useful answer as it comes in. Slower lookups stay alive
-        // so a better copy can still replace the one that starts first.
+        // Open each useful answer as it comes in, but keep each source's place in
+        // Settings' priority order: a lower-priority copy (JioSaavn's 320 kbps AAC)
+        // is held while a higher-priority source (the addons) is still looking, so
+        // it neither preempts that source nor holds up its swap. The addons' own
+        // answers are never held, whatever the order — and a provider install
+        // already preparing is cut short for one, so it never delays their swap.
         let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
         let mut asks = tokio::task::JoinSet::new();
         let lookup = match request {
@@ -4640,10 +4708,13 @@ impl Backend {
             UpgradeRequest::AtmosRecheck => hires::Lookup::AtmosRecheck,
             _ => hires::Lookup::Upgrade { fresh: matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)) },
         };
+        let mut ranks = 0usize;
         for (kind, on) in sources {
             if !on || kind == MusicSource::Youtube || (lossless && kind == MusicSource::JioSaavn) {
                 continue;
             }
+            let rank = ranks;
+            ranks += 1;
             let (this, track) = (self.clone(), track.clone());
             let send = send.clone();
             asks.spawn(async move {
@@ -4661,22 +4732,34 @@ impl Backend {
                                 continue;
                             }
                         };
-                        if send.send((Source::HiRes, Self::addon_stream(stream))).is_err() {
+                        if send.send(UpgradeAnswer::Candidate { rank, source: Source::HiRes, stream: Self::addon_stream(stream), at: tokio::time::Instant::now() }).is_err() {
                             break;
                         }
                     }
-                    return;
+                } else {
+                    let found = match kind {
+                        MusicSource::JioSaavn => tokio::time::timeout(UPGRADE_WAIT, this.from_jiosaavn(&track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                        MusicSource::Youtube | MusicSource::Addons => None,
+                    };
+                    if let Some((source, stream)) = found {
+                        let _ = send.send(UpgradeAnswer::Candidate { rank, source, stream, at: tokio::time::Instant::now() });
+                    }
                 }
-                let found = match kind {
-                    MusicSource::JioSaavn => tokio::time::timeout(UPGRADE_WAIT, this.from_jiosaavn(&track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
-                    MusicSource::Youtube | MusicSource::Addons => return,
-                };
-                if let Some(answer) = found {
-                    let _ = send.send(answer);
-                }
+                let _ = send.send(UpgradeAnswer::Done { rank });
             });
         }
         drop(send);
+        let mut finished = vec![false; ranks];
+        let mut pending: Vec<PendingUpgrade> = Vec::new();
+        let mut channel_open = true;
+        // The one install allowed in flight (see `FlyingInstall`), collected
+        // once it finishes so the next candidate can go.
+        let mut install: Option<FlyingInstall> = None;
+        // A held answer is re-checked against what is playing before it installs,
+        // so a copy that aged out while waiting never replaces a finer one.
+        let worth = |stream: &ResolvedStream| self.current.lock().unwrap().as_ref().is_some_and(|(id, playing)| {
+            id == video_id && playing.accepts(stream.info.as_ref(), mode)
+        });
         loop {
             if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
                 || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
@@ -4684,36 +4767,117 @@ impl Backend {
                 || self.reverted.lock().unwrap().contains(video_id)
             {
                 asks.abort_all();
+                if let Some(flying) = install.take() {
+                    // An install the engine may already have taken finishes its
+                    // publication; its own checks drop it if the song moved on.
+                    upgraded |= matches!(flying.task.await, Ok(InstallOutcome::Finished(true)));
+                }
                 log::debug!("hi-res upgrade for {video_id} cancelled while waiting");
                 return upgraded;
             }
-            let (source, stream_res) = match tokio::time::timeout(std::time::Duration::from_millis(250), answers.recv()).await {
-                Ok(Some(answer)) => answer,
-                Ok(None) => break,
-                Err(_) => continue,
-            };
-            let worth = self.current.lock().unwrap().as_ref().is_some_and(|(id, playing)| {
-                id == video_id && playing.accepts(stream_res.info.as_ref(), mode)
-            });
-            if worth {
-                upgraded |= self.install_upgrade(video_id, generation, (source, stream_res), recheck, revision, mode).await;
+            if install.as_ref().is_some_and(|flying| flying.task.is_finished()) {
+                let flying = install.take().unwrap();
+                match flying.task.await {
+                    // The worthier addon answer gets its install; the spared copy
+                    // goes back in line behind it, retried against whatever is
+                    // playing once that install is done.
+                    Ok(InstallOutcome::Cut) => {
+                        if let Some(spare) = flying.spare {
+                            pending.push(spare);
+                        }
+                    }
+                    Ok(InstallOutcome::Finished(done)) => upgraded |= done,
+                    Err(_) => {}
+                }
                 if matches!(request, UpgradeRequest::Song(_)) && lossless && self.playing_lossless(video_id) {
                     return upgraded;
                 }
                 log::debug!("hi-res upgrade candidate handled after {:?}", started.elapsed());
             }
+            // Drain what has already arrived before picking: an answer from a
+            // higher-priority source queued behind a lower-priority one wins.
+            while channel_open {
+                match answers.try_recv() {
+                    Ok(UpgradeAnswer::Candidate { rank, source, stream, at }) => pending.push(PendingUpgrade { rank, source, stream, at }),
+                    Ok(UpgradeAnswer::Done { rank }) => finished[rank] = true,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        channel_open = false;
+                        finished.fill(true);
+                        break;
+                    }
+                }
+            }
+            // A provider copy preparing while a worthier addon answer waits is cut
+            // short: the addon installs over whatever is playing instead, and
+            // waiting out the lesser copy's preparation only delays that swap.
+            if let Some(flying) = install.as_ref()
+                && !matches!(flying.source, Source::HiRes)
+                && let Some(i) = ready_upgrade(&pending, &finished, tokio::time::Instant::now())
+                && pending[i].source == Source::HiRes
+                && worth(&pending[i].stream)
+            {
+                flying.cut.store(true, Ordering::Relaxed);
+            }
+            if install.is_none() {
+                if let Some(i) = ready_upgrade(&pending, &finished, tokio::time::Instant::now()) {
+                    let PendingUpgrade { rank, source, stream: stream_res, at } = pending.remove(i);
+                    if worth(&stream_res) {
+                        // A provider install can be cut short for a worthier addon
+                        // answer; a spare copy keeps its candidate retryable, back
+                        // in line below every source — the addon that cut it has
+                        // taken its place at the front.
+                        let spare = if matches!(source, Source::HiRes) { None } else {
+                            stream_res.retriable().map(|stream| PendingUpgrade { rank: ranks, source, stream, at })
+                        };
+                        let (this, id) = (self.clone(), video_id.to_owned());
+                        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let flown = cut.clone();
+                        let task = self.rt.spawn(async move {
+                            this.install_upgrade(&id, generation, (source, stream_res), recheck, revision, mode, &flown).await
+                        });
+                        install = Some(FlyingInstall { task, cut, source, spare });
+                    }
+                    continue;
+                }
+                if finished.iter().all(|&done| done) {
+                    break;
+                }
+            }
+            // Matured answers need no wake-up: a deadline already in the past
+            // would pin the wait at zero, spinning the loop while an install
+            // keeps every candidate unpickable.
+            let now = tokio::time::Instant::now();
+            let next_mature = pending.iter().map(|p| p.at + UPGRADE_WAIT).filter(|at| *at > now).min();
+            let wait = next_mature
+                .map_or(std::time::Duration::from_millis(250), |at| at.saturating_duration_since(now).min(std::time::Duration::from_millis(250)));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                answer = answers.recv(), if channel_open => match answer {
+                    Some(UpgradeAnswer::Candidate { rank, source, stream, at }) => pending.push(PendingUpgrade { rank, source, stream, at }),
+                    Some(UpgradeAnswer::Done { rank }) => finished[rank] = true,
+                    None => {
+                        channel_open = false;
+                        finished.fill(true);
+                    }
+                },
+            }
         }
         upgraded
     }
 
-    async fn install_upgrade(&self, video_id: &str, generation: u64, (source, s): (Source, ResolvedStream), recheck: bool, revision: u64, mode: UpgradeMode) -> bool {
+    /// Prepare one answer (download and decode) and hand it to the engine, publishing
+    /// only once the engine says it committed. `cut` ends the preparation early: the
+    /// loop sets it when a worthier addon answer arrived while a provider copy
+    /// prepared — past the handoff the install always runs to its publication.
+    async fn install_upgrade(&self, video_id: &str, generation: u64, (source, s): (Source, ResolvedStream), recheck: bool, revision: u64, mode: UpgradeMode, cut: &std::sync::atomic::AtomicBool) -> InstallOutcome {
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             log::debug!("hi-res upgrade for {video_id} dropped: generation changed");
-            return false;
+            return InstallOutcome::Finished(false);
         }
         if self.reverted.lock().unwrap().contains(video_id) || (recheck && !self.atmos.load(Ordering::Relaxed)) {
             log::debug!("hi-res upgrade for {video_id} dropped: reverted to YouTube");
-            return false;
+            return InstallOutcome::Finished(false);
         }
 
         if let Some(info) = s.info.as_ref() {
@@ -4767,12 +4931,19 @@ impl Backend {
             tokio::select! {
                 result = &mut prepare => break result,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                    // A worthier addon answer arrived while this provider copy
+                    // prepared: it installs over whatever is playing instead, so
+                    // the lesser preparation stops rather than delaying its swap.
+                    if cut.load(Ordering::Relaxed) {
+                        shared.cancel();
+                        return InstallOutcome::Cut;
+                    }
                     if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
                         || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
                         || tokio::time::Instant::now() >= deadline
                     {
                         shared.cancel();
-                        return false;
+                        return InstallOutcome::Finished(false);
                     }
                 }
             }
@@ -4783,20 +4954,28 @@ impl Backend {
             Ok(Err(e)) => {
                 shared.cancel();
                 log::warn!("failed to decode hi-res stream for {video_id} ({e:#}); continuing with standard quality");
-                return false;
+                return InstallOutcome::Finished(false);
             }
             Err(e) => {
                 shared.cancel();
                 log::warn!("hi-res decoder task failed for {video_id} ({e:#}); continuing with standard quality");
-                return false;
+                return InstallOutcome::Finished(false);
             }
         };
+
+        // Preparation can finish between supervision ticks, after a worthier
+        // addon answer raised the flag: the cut still wins before the handoff,
+        // the point past which the engine's commit must run to its publication.
+        if cut.load(Ordering::Relaxed) {
+            shared.cancel();
+            return InstallOutcome::Cut;
+        }
 
         if mode == UpgradeMode::Lossless {
             let spec = decoder.source_spec(&shared);
             if !spec.lossless || spec.atmos || spec.downmixed {
                 shared.cancel();
-                return false;
+                return InstallOutcome::Finished(false);
             }
         }
         // What the badge will say, and the stats, read while the decoder is ours.
@@ -4814,7 +4993,7 @@ impl Backend {
             || self.reverted.lock().unwrap().contains(video_id)
         {
             shared.cancel();
-            return false;
+            return InstallOutcome::Finished(false);
         }
         // The engine is the one that can still reject (a seek landed, a gapless
         // track is queued, a better copy got there first); publish only once it
@@ -4834,7 +5013,7 @@ impl Backend {
             self.end_pending_commit(pending);
             shared.cancel();
             log::info!("{video_id}: the audio engine didn't take the upgrade, or couldn't open its output; keeping the playing copy");
-            return false;
+            return InstallOutcome::Finished(false);
         };
 
         let mut current = self.current.lock().unwrap();
@@ -4850,7 +5029,7 @@ impl Backend {
         {
             log::debug!("hi-res upgrade for {video_id} dropped after the engine took it: a better copy or another song won");
             self.end_pending_commit(pending);
-            return false;
+            return InstallOutcome::Finished(false);
         }
         *published = Some((generation, order));
         *current = Some((video_id.to_owned(), shared.clone()));
@@ -4866,7 +5045,7 @@ impl Backend {
         drop(reverted);
         drop(current);
         self.wake();
-        true
+        InstallOutcome::Finished(true)
     }
 
     /// Upgrade the active song if it isn't reverted: the swap is worth it only when
@@ -5410,6 +5589,30 @@ impl ResolvedStream {
             (None, stream::Media::Feed(_)) => Shared::feed(self.size, self.duration_ms, head_only),
             (None, _) => Shared::new(self.size, self.duration_ms, self.loudness_db, self.format.clone(), self.info.clone(), head_only),
         }
+    }
+
+    /// A copy for holding a provider answer back while a worthier addon answer
+    /// installs over it: provider answers never carry pre-decoded audio or an
+    /// addon fallback — the parts too heavy to duplicate — so those answers are
+    /// exactly the ones that can be spared.
+    fn retriable(&self) -> Option<ResolvedStream> {
+        if self.data.is_some() || self.fallback.is_some() {
+            return None;
+        }
+        Some(ResolvedStream {
+            media: self.media.clone(),
+            starts: self.starts.clone(),
+            size: self.size,
+            duration_ms: self.duration_ms,
+            user_agent: self.user_agent.clone(),
+            loudness_db: self.loudness_db,
+            format: self.format.clone(),
+            info: self.info.clone(),
+            ranging: self.ranging,
+            data: None,
+            selection: self.selection.clone(),
+            fallback: None,
+        })
     }
 
     /// For the log.
@@ -6256,6 +6459,106 @@ mod source_upgrade_tests {
         assert!(stream::upgrade_tier(Some(&flac)) > stream::upgrade_tier(Some(&saavn320)));
         assert!(stream::upgrade_tier(Some(&hires)) > stream::upgrade_tier(Some(&flac)));
         assert!(stream::upgrade_tier(Some(&atmos)) > stream::upgrade_tier(Some(&hires)));
+    }
+
+    fn resolved(info: hires::Info) -> ResolvedStream {
+        ResolvedStream {
+            media: stream::Media::File(String::new()),
+            starts: None,
+            size: 1,
+            duration_ms: 1,
+            user_agent: String::new(),
+            loudness_db: None,
+            format: stream::Format::Aac,
+            info: Some(info),
+            ranging: stream::Ranging::Query,
+            data: None,
+            selection: None,
+            fallback: None,
+        }
+    }
+
+    #[test]
+    fn lower_priority_upgrade_waits_for_higher_priority_source() {
+        let now = tokio::time::Instant::now();
+        let saavn = info("AAC", Some(320), Some(44_100), None, false);
+        let flac = info("FLAC", None, Some(44_100), Some(16), false);
+        // JioSaavn (rank 1) answered while addons (rank 0) still look: held.
+        let pending = vec![PendingUpgrade { rank: 1, source: Source::Provider(MusicSource::JioSaavn), stream: resolved(saavn), at: now }];
+        assert_eq!(ready_upgrade(&pending, &[false, false], now), None);
+        // Addons finished with no copy: JioSaavn may fill in.
+        assert_eq!(ready_upgrade(&pending, &[true, false], now), Some(0));
+        // Addons stuck past the provider window: the held copy still fills in.
+        assert_eq!(ready_upgrade(&pending, &[false, false], now + UPGRADE_WAIT), Some(0));
+        // The addons' own answer is never held.
+        let pending = vec![PendingUpgrade { rank: 0, source: Source::HiRes, stream: resolved(flac), at: now }];
+        assert_eq!(ready_upgrade(&pending, &[false, false], now), Some(0));
+    }
+
+    #[test]
+    fn reversed_source_order_never_holds_the_addons_answer() {
+        let now = tokio::time::Instant::now();
+        let saavn = || info("AAC", Some(320), Some(44_100), None, false);
+        let flac = || info("FLAC", None, Some(44_100), Some(16), false);
+        // Settings lists JioSaavn above the addons: the addons' copy lands at
+        // rank 1 while JioSaavn's lookup (rank 0) is still busy, and must not
+        // be held behind it.
+        let pending = vec![PendingUpgrade { rank: 1, source: Source::HiRes, stream: resolved(flac()), at: now }];
+        assert_eq!(ready_upgrade(&pending, &[false, false], now), Some(0));
+        // With both answered, Settings' order still picks first; the install
+        // loop cuts that provider preparation short for the finer addon copy.
+        let pending = vec![
+            PendingUpgrade { rank: 1, source: Source::HiRes, stream: resolved(flac()), at: now },
+            PendingUpgrade { rank: 0, source: Source::Provider(MusicSource::JioSaavn), stream: resolved(saavn()), at: now },
+        ];
+        assert_eq!(ready_upgrade(&pending, &[false, false], now), Some(1));
+    }
+
+    #[test]
+    fn a_cut_provider_copy_retries_behind_the_addon_that_won() {
+        let now = tokio::time::Instant::now();
+        let saavn = || info("AAC", Some(320), Some(44_100), None, false);
+        let flac = || info("FLAC", None, Some(44_100), Some(16), false);
+        // The spared copy goes back in line below every source and keeps its age
+        // (it already waited its window out once): the addon answer that cut its
+        // install still goes first, whatever Settings' order was when it was
+        // first picked.
+        let pending = vec![
+            PendingUpgrade { rank: 2, source: Source::Provider(MusicSource::JioSaavn), stream: resolved(saavn()), at: now - UPGRADE_WAIT },
+            PendingUpgrade { rank: 1, source: Source::HiRes, stream: resolved(flac()), at: now },
+        ];
+        assert_eq!(ready_upgrade(&pending, &[false, false], now), Some(1));
+        assert_eq!(ready_upgrade(&pending, &[true, true], now), Some(1));
+    }
+
+    #[test]
+    fn a_provider_answer_can_be_spared_for_a_retry() {
+        let mut stream = resolved(info("AAC", Some(320), Some(44_100), None, false));
+        stream.media = stream::Media::File("https://saavn.example/stream".into());
+        let spare = stream.retriable().expect("a provider answer spares a copy");
+        assert!(matches!(spare.media, stream::Media::File(url) if url == "https://saavn.example/stream"));
+        // An answer carrying an addon fallback (or pre-decoded audio) is too
+        // heavy to duplicate — but only provider answers are ever spared.
+        stream.fallback = Some(Box::new(resolved(info("FLAC", None, Some(44_100), Some(16), false))));
+        assert!(stream.retriable().is_none());
+    }
+
+    #[test]
+    fn upgrade_answers_follow_source_priority_then_quality() {
+        let now = tokio::time::Instant::now();
+        let saavn = || info("AAC", Some(320), Some(44_100), None, false);
+        let flac = || info("FLAC", None, Some(44_100), Some(16), false);
+        let hires = || info("FLAC", None, Some(96_000), Some(24), false);
+        let pending = |rank, source, info| PendingUpgrade { rank, source, stream: resolved(info), at: now };
+        // Both addon copies outrank the provider, and the finer addon copy goes first.
+        let answers = vec![
+            pending(1, Source::Provider(MusicSource::JioSaavn), saavn()),
+            pending(0, Source::HiRes, flac()),
+            pending(0, Source::HiRes, hires()),
+        ];
+        assert_eq!(ready_upgrade(&answers, &[false, false], now), Some(2));
+        let answers = vec![pending(1, Source::Provider(MusicSource::JioSaavn), saavn()), pending(0, Source::HiRes, flac())];
+        assert_eq!(ready_upgrade(&answers, &[false, false], now), Some(1));
     }
 
     #[test]
