@@ -389,8 +389,82 @@ fn file_of(id: &str) -> Option<PathBuf> {
 /// colours when the art can't be fetched, as offline. Reads the file: disk work.
 pub fn cover(id: &str) -> Option<Vec<u8>> {
     let path = file_of(id)?;
+    // An .mp3's ID3 tag first: the MP4 reader below reads only .m4a files, and MP3
+    // downloads carry their art in an APIC frame (see `tag_mp3`).
+    if let Some(img) = id3_cover(&path) {
+        return Some(img);
+    }
     let tag = mp4ameta::Tag::read_from_path(&path).inspect_err(|e| log::debug!("no cover from {}: {e}", path.display())).ok()?;
     tag.artwork().map(|img| img.data.to_vec())
+}
+
+/// Four bytes of a size the way ID3 writes them: seven bits each, most significant
+/// first.
+fn syncsafe(bytes: &[u8]) -> usize {
+    (0..4).fold(0usize, |n, i| (n << 7) | usize::from(bytes[i] & 0x7f))
+}
+
+/// The front cover out of the ID3v2 tag at the head of an .mp3 download: the frame
+/// `tag_mp3` writes and other taggers' — v2.3 and v2.4, either description encoding.
+/// Not v2.2 (another frame grammar) or an unsynchronized tag: neither is written here.
+fn id3_cover(path: &Path) -> Option<Vec<u8>> {
+    let data = std::fs::read(path).ok()?;
+    let tag = data.strip_prefix(b"ID3")?;
+    let (version, flags) = (*tag.first()?, *tag.get(2)?);
+    if !matches!(version, 3 | 4) || flags & 0x80 != 0 {
+        return None;
+    }
+    // An extended header before the frames is rare enough that reading one isn't worth
+    // its two versioned size fields; a tag that has one gives no cover.
+    if flags & 0x40 != 0 {
+        return None;
+    }
+    let size = syncsafe(tag.get(3..7)?);
+    let mut rest = tag.get(7..(7 + size).min(tag.len()))?;
+    while rest.len() > 10 {
+        // The padding after the frames starts with a zero.
+        if rest[0] == 0 {
+            return None;
+        }
+        let (id, frame_flags) = (&rest[..4], &rest[8..10]);
+        let size = if version == 4 { syncsafe(&rest[4..8]) } else { u32::from_be_bytes(rest[4..8].try_into().ok()?) as usize };
+        let Some(body) = rest.get(10..10 + size) else {
+            return None;
+        };
+        // A frame needing treatment we don't undo — v2.3's compression, encryption or
+        // group byte in front; v2.4's per-frame unsync or data length there — is
+        // skipped, not misread.
+        let readable = if version == 3 { frame_flags[1] & 0xE0 == 0 } else { frame_flags[1] & 0x43 == 0 };
+        if readable && id == b"APIC" && let Some(img) = apic_cover(body) {
+            return Some(img);
+        }
+        rest = rest.get(10 + size..)?;
+    }
+    None
+}
+
+/// An APIC frame's picture when it's the front cover: the frame says a picture type
+/// and the parse says the bytes, and only the front cover is the cover.
+fn apic_cover(body: &[u8]) -> Option<Vec<u8>> {
+    let encoding = *body.first()?;
+    let mime_end = 1 + body[1..].iter().position(|&b| b == 0)?;
+    // 3 is the front cover; a back cover or a leaflet isn't what's looked for.
+    if *body.get(mime_end + 1)? != 3 {
+        return None;
+    }
+    let after_kind = body.get(mime_end + 2..)?;
+    // The description ends the way its encoding writes it: one zero, or a doubled one
+    // inside UTF-16 — where the pair must be the alignment's, not any two zero bytes
+    // (the high byte of a letter is one too).
+    let start = if encoding == 1 || encoding == 2 {
+        after_kind.chunks_exact(2).position(|c| c == [0, 0])? * 2 + 2
+    } else {
+        after_kind.iter().position(|&b| b == 0)? + 1
+    };
+    let img = after_kind.get(start..)?;
+    // JPEG or PNG by its first bytes — the check the parse landed right, not the
+    // frame's word for it. These are the two `tag` embeds too.
+    (img.starts_with(&[0xff, 0xd8]) || img.starts_with(&[0x89, b'P', b'N', b'G'])).then(|| img.to_vec())
 }
 
 /// The downloaded song `song_id` is the song version of the music video `video_id` too.
@@ -880,12 +954,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A syncsafe integer, as an ID3v2.3 tag's size is written.
-    fn syncsafe(bytes: &[u8]) -> usize {
-        (usize::from(bytes[0] & 0x7f) << 21)
-            | (usize::from(bytes[1] & 0x7f) << 14)
-            | (usize::from(bytes[2] & 0x7f) << 7)
-            | usize::from(bytes[3] & 0x7f)
+    #[test]
+    fn an_mp3s_tagged_cover_reads_back() {
+        let dir = std::env::temp_dir().join(format!("bitchord-id3-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpeg = [vec![0xff, 0xd8, 0xff, 0xe0], vec![0; 12]].concat();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let tag = |version: u8, frames: &[u8]| {
+            let mut out = b"ID3".to_vec();
+            out.extend_from_slice(&[version, 0, 0, (frames.len() >> 21) as u8 & 0x7f, (frames.len() >> 14) as u8 & 0x7f, (frames.len() >> 7) as u8 & 0x7f, frames.len() as u8 & 0x7f]);
+            out.extend_from_slice(frames);
+            out
+        };
+
+        // The tag `tag_mp3` writes: v2.3, an APIC front cover in front of the audio.
+        let ours = [picture_frame(&jpeg, "image/jpeg"), vec![0xff, 0xfb, 0, 0]].concat();
+        assert_eq!(id3_cover(&write("ours.mp3", &tag(3, &ours))), Some(jpeg.clone()));
+
+        // Another tagger's: v2.4, the frame size syncsafe too, and a UTF-16
+        // description ended by a doubled null.
+        let mut body = vec![1u8];
+        body.extend_from_slice(b"image/jpeg\0");
+        body.push(3);
+        body.extend_from_slice(&[0xff, 0xfe]);
+        body.extend("front".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&jpeg);
+        let mut theirs = b"APIC".to_vec();
+        theirs.extend_from_slice(&[(body.len() >> 21) as u8 & 0x7f, (body.len() >> 14) as u8 & 0x7f, (body.len() >> 7) as u8 & 0x7f, body.len() as u8 & 0x7f]);
+        theirs.extend_from_slice(&[0, 0]);
+        theirs.extend_from_slice(&body);
+        assert_eq!(id3_cover(&write("theirs.mp3", &tag(4, &theirs))), Some(jpeg));
+
+        // A back cover isn't the cover, and neither is padding where a frame should be.
+        let mut back = vec![0u8];
+        back.extend_from_slice(b"image/jpeg\0");
+        back.extend_from_slice(&[4, 0]);
+        back.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0]);
+        let mut frame = b"APIC".to_vec();
+        frame.extend_from_slice(&(back.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&back);
+        assert_eq!(id3_cover(&write("back.mp3", &tag(3, &frame))), None);
+        assert_eq!(id3_cover(&write("pad.mp3", &tag(3, &[0; 4]))), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The first frame with this id in a saved .mp3's ID3v2.3 tag.
