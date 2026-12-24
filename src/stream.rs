@@ -737,9 +737,14 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
                         let changed = shared.changed.notified();
                         tokio::pin!(changed);
                         changed.as_mut().enable();
-                        if dash {
+                        {
+                            // A cancel or an error drops every stream's in-flight
+                            // request at once: a cut download must not keep its
+                            // current block competing for bandwidth with whatever
+                            // installs over it. The window is DASH's own — a plain
+                            // file has no reader-driven reshuffle to honor.
                             let mut inner = shared.inner.lock().unwrap();
-                            if inner.cancelled || inner.error.is_some() || !inner.in_window(idx) {
+                            if inner.cancelled || inner.error.is_some() || (dash && !inner.in_window(idx)) {
                                 inner.in_flight[idx] = false;
                                 drop(inner);
                                 shared.changed.notify_waiters();
@@ -748,7 +753,7 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
                         }
                         tokio::select! {
                             result = &mut request => break Some(result),
-                            _ = &mut changed, if dash => {}
+                            _ = &mut changed => {}
                         }
                     };
                     let Some(res) = res else { break };
