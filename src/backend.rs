@@ -4322,10 +4322,18 @@ impl Backend {
         }
     }
 
-    /// Settings â€º Storage â€º Keep played songs on disk: `cap` bytes, 0 when off. Turned on or
+    /// Settings › Storage › Keep played songs on disk: `cap` bytes, 0 when off. Turned on or
     /// resized (and at startup), it's trimmed to fit, off the UI thread.
     pub fn set_audio_cache(&self, cap: u64) {
-        if self.audio_cache.swap(cap, Ordering::Relaxed) == cap || cap == 0 {
+        let was = self.audio_cache.swap(cap, Ordering::Relaxed);
+        if was == cap {
+            return;
+        }
+        if cap == 0 {
+            // A writer already queued read the old cap before this switch: bump the epoch,
+            // so its `store` is dropped the way a Clear cache drops it. What's already on
+            // disk stays — turning the setting off never deletes.
+            crate::audio_cache::bump_epoch(&self.data_dir);
             return;
         }
         let dir = self.data_dir.clone();
