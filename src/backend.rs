@@ -1426,6 +1426,12 @@ struct WindowsApplied {
     /// The lookup for this policy was cancelled by a temporary route/policy
     /// change; returning to the same policy is owed one re-evaluation.
     retry: bool,
+    /// How many prepared handoffs for this policy the engine has rejected
+    /// without a publish in between. The first arms the retry a transient
+    /// route flip needs; a persistent one (an output that will not open)
+    /// must not re-arm every re-evaluation. A forced observation — a
+    /// committed publish's — clears it.
+    rejections: u8,
 }
 
 #[cfg(any(windows, test))]
@@ -1455,7 +1461,7 @@ impl WindowsState {
             return false;
         }
         let revision = if follow { revision.fetch_add(1, Ordering::AcqRel) + 1 } else { revision.load(Ordering::Acquire) };
-        *applied = Some(WindowsApplied { generation, video_id: video_id.to_owned(), policy, revision, retry: false });
+        *applied = Some(WindowsApplied { generation, video_id: video_id.to_owned(), policy, revision, retry: false, rejections: 0 });
         true
     }
 
@@ -1481,8 +1487,12 @@ impl WindowsState {
         if !force && same && !retry {
             return None;
         }
+        // The rejections carry over the retry's own re-evaluation — the count is
+        // what bounds the loop a stubborn output would otherwise drive — and a
+        // forced evaluation or a different policy starts from a clean slate.
+        let rejections = if force || !same { 0 } else { applied.as_ref().map_or(0, |a| a.rejections) };
         let revision = revision.fetch_add(1, Ordering::AcqRel) + 1;
-        *applied = Some(WindowsApplied { generation, video_id: video_id.to_owned(), policy, revision, retry: false });
+        *applied = Some(WindowsApplied { generation, video_id: video_id.to_owned(), policy, revision, retry: false, rejections });
         Some(revision)
     }
 
@@ -1533,6 +1543,38 @@ impl WindowsState {
             return false;
         }
         applied.retry = true;
+        true
+    }
+
+    /// The engine refused a prepared handoff — most tellingly an output that
+    /// would not open. The first refusal for an applied policy arms the one
+    /// settled re-evaluation a transient route flip needs; further ones must
+    /// not re-arm it, or the UI's retry re-arm would drive an endless reopen
+    /// loop on a stubborn output. The counter clears on a forced observation
+    /// (a committed publish's own re-evaluation) and with a new policy.
+    fn mark_engine_rejected(
+        &self,
+        wanted_gen: &std::sync::atomic::AtomicU64,
+        generation: u64,
+        video_id: &str,
+        lookup_policy: WindowsPolicyKey,
+        current_policy: WindowsPolicyKey,
+        lookup_revision: u64,
+    ) -> bool {
+        let mut applied = self.applied.lock().unwrap();
+        if wanted_gen.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        let Some(applied) = applied.as_mut() else { return false };
+        if applied.generation != generation
+            || applied.video_id != video_id
+            || applied.revision > lookup_revision
+            || (applied.policy != lookup_policy && applied.policy != current_policy)
+        {
+            return false;
+        }
+        applied.rejections = applied.rejections.saturating_add(1);
+        applied.retry = applied.rejections <= 1;
         true
     }
 
@@ -4988,6 +5030,21 @@ impl Backend {
         self.windows.mark_cancelled_applied(&status.wanted_gen, generation, video_id, revision);
     }
 
+    /// The engine refused a handoff the policy had prepared: bounded, so a
+    /// persistent open failure re-arms one settled re-evaluation, not one per
+    /// refusal.
+    #[cfg(windows)]
+    fn windows_note_engine_rejected(&self, generation: u64, video_id: &str, mode: UpgradeMode, revision: u64) {
+        let Some(policy) = windows_policy_key(mode) else { return };
+        let current_policy = self.windows_policy().key();
+        let prefs = self.song_quality.lock().unwrap();
+        if prefs.choice(generation, video_id) != SongChoice::Follow || self.reverted.lock().unwrap().contains(video_id) {
+            return;
+        }
+        let status = &self.audio.status;
+        self.windows.mark_engine_rejected(&status.wanted_gen, generation, video_id, policy, current_policy, revision);
+    }
+
     pub fn load_lossless_songs(&self, saved: &str) {
         *self.song_quality.lock().unwrap() = SongQuality::load(saved);
     }
@@ -5658,11 +5715,12 @@ impl Backend {
             shared.cancel();
             // The engine can reject for a route flip it saw at command time that
             // reverted before this check, leaving every policy signal unchanged,
-            // so every rejection asks for one settled re-evaluation instead of
-            // only the ones the signals catch; `mark_cancelled` stays scoped to
-            // the applied policy, and non-Windows modes no-op.
+            // so a rejection asks for one settled re-evaluation even when the
+            // signals catch nothing. The note is bounded per applied policy, so
+            // a persistent open failure cannot re-arm an endless reopen loop,
+            // and non-Windows modes no-op through the mode's policy key.
             #[cfg(windows)]
-            self.windows_note_cancelled(generation, video_id, mode, revision);
+            self.windows_note_engine_rejected(generation, video_id, mode, revision);
             log::info!("{video_id}: the audio engine didn't take the upgrade, or couldn't open its output; keeping the playing copy");
             return InstallOutcome::Finished(false);
         };
@@ -7172,6 +7230,39 @@ mod upgrade_tests {
         assert!(state.retry_pending(9));
         state.note_revision(choice_rev + 1);
         assert!(!state.mark_cancelled_applied(&wanted, 9, "song", choice_rev), "a newer revision owns the retry");
+    }
+
+    #[test]
+    fn windows_engine_rejections_arm_one_retry_per_applied_policy() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let stereo = (false, false, false);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", stereo, true));
+        // The engine refuses the first handoff — an output that never opened,
+        // say. One retry is armed.
+        let r = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r));
+        assert!(state.retry_pending(7));
+        // The retry's own re-evaluation carries the refusal forward.
+        assert_eq!(state.observe(&wanted, &revision, 7, "song", stereo, false), Some(2));
+        assert!(!state.retry_pending(7));
+        // The engine refuses the retry too: no further retry is armed, so the
+        // UI's re-arm cannot drive an endless reopen loop on it.
+        let r2 = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r2));
+        assert!(!state.retry_pending(7), "a persistent open failure must not re-arm");
+        // A committed publish's forced re-evaluation clears the refusals.
+        assert!(state.observe(&wanted, &revision, 7, "song", stereo, true).is_some());
+        let r3 = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r3));
+        assert!(state.retry_pending(7), "the cleared count arms the first retry again");
+        // A different policy starts its own count.
+        let atmos = (true, true, true);
+        assert!(state.observe(&wanted, &revision, 7, "song", atmos, false).is_some());
+        let r4 = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", atmos, atmos, r4));
+        assert!(state.retry_pending(7), "a new policy starts its own first refusal");
     }
 
     #[test]
