@@ -407,10 +407,15 @@ fn syncsafe(bytes: &[u8]) -> usize {
 /// The front cover out of the ID3v2 tag at the head of an .mp3 download: the frame
 /// `tag_mp3` writes and other taggers' — v2.3 and v2.4, either description encoding.
 /// Not v2.2 (another frame grammar) or an unsynchronized tag: neither is written here.
+/// The ten-byte header is read first — an .m4a or .webm answers here without its whole
+/// audio being read — and then only the tag's own bytes.
 fn id3_cover(path: &Path) -> Option<Vec<u8>> {
-    let data = std::fs::read(path).ok()?;
-    let tag = data.strip_prefix(b"ID3")?;
-    let (version, flags) = (*tag.first()?, *tag.get(2)?);
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 10];
+    file.read_exact(&mut header).ok()?;
+    let tag = header.strip_prefix(b"ID3")?;
+    let (version, flags) = (tag[0], tag[2]);
     if !matches!(version, 3 | 4) || flags & 0x80 != 0 {
         return None;
     }
@@ -419,16 +424,22 @@ fn id3_cover(path: &Path) -> Option<Vec<u8>> {
     if flags & 0x40 != 0 {
         return None;
     }
-    let size = syncsafe(tag.get(3..7)?);
-    let mut rest = tag.get(7..(7 + size).min(tag.len()))?;
-    while rest.len() > 10 {
+    let size = syncsafe(&tag[3..7]);
+    // A size past the file is a corrupt header, not a tag to read.
+    if size as u64 > file.metadata().ok()?.len().saturating_sub(10) {
+        return None;
+    }
+    let mut rest = vec![0u8; size];
+    file.read_exact(&mut rest).ok()?;
+    let mut at = 0;
+    while rest.len() - at > 10 {
         // The padding after the frames starts with a zero.
-        if rest[0] == 0 {
+        if rest[at] == 0 {
             return None;
         }
-        let (id, frame_flags) = (&rest[..4], &rest[8..10]);
-        let size = if version == 4 { syncsafe(&rest[4..8]) } else { u32::from_be_bytes(rest[4..8].try_into().ok()?) as usize };
-        let Some(body) = rest.get(10..10 + size) else {
+        let (id, frame_flags) = (&rest[at..at + 4], &rest[at + 8..at + 10]);
+        let size = if version == 4 { syncsafe(&rest[at + 4..at + 8]) } else { u32::from_be_bytes(rest[at + 4..at + 8].try_into().ok()?) as usize };
+        let Some(body) = rest.get(at + 10..at + 10 + size) else {
             return None;
         };
         // A frame needing treatment we don't undo — v2.3's compression, encryption or
@@ -438,7 +449,7 @@ fn id3_cover(path: &Path) -> Option<Vec<u8>> {
         if readable && id == b"APIC" && let Some(img) = apic_cover(body) {
             return Some(img);
         }
-        rest = rest.get(10 + size..)?;
+        at += 10 + size;
     }
     None
 }
