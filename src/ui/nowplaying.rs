@@ -3564,34 +3564,41 @@ fn output_only_menu(ui: &mut Ui, app: &App, stats: Option<&crate::stream::Stats>
     #[cfg(not(windows))]
     ui.set_width(300.0);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-    ui.add_space(4.0);
-    if let Some(s) = stats {
-        menu_caption(ui, "AUDIO STREAM");
-        let channels = Some(s.channels);
-        #[cfg(windows)]
-        let channels = s.encoded_channels.or(channels);
-        stream_stats_rows(ui, &s.codec, s.bitrate_kbps, Some(s.sample_rate), s.bit_depth, channels);
-        output_path_section(ui, &active, dsp_bypassed, true);
-        #[cfg(windows)]
-        {
-            match windows_stats(status, app.generation, s) {
-                Some(NativeStats::Windows(route)) => windows_route_rows(ui, route),
-                None if s.native_id.is_some() && status.started(app.generation) => {
-                    info_row(ui, tr!("player-output-route"), tr!("player-output-downmix"));
-                    if let Some(reason) = windows_dolby_fallback(status) {
-                        info_row(ui, tr!("player-output-dolby-fallback"), reason);
+    // With every Windows endpoint row showing, the menu can outgrow the smallest
+    // window it opens in; the rows below the cut stay reachable by scroll, the
+    // way the quality menu's do.
+    let height = (ui.ctx().content_rect().height() - 32.0).max(60.0);
+    ui.set_max_height(height);
+    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        ui.add_space(4.0);
+        if let Some(s) = stats {
+            menu_caption(ui, "AUDIO STREAM");
+            let channels = Some(s.channels);
+            #[cfg(windows)]
+            let channels = s.encoded_channels.or(channels);
+            stream_stats_rows(ui, &s.codec, s.bitrate_kbps, Some(s.sample_rate), s.bit_depth, channels);
+            output_path_section(ui, &active, dsp_bypassed, true);
+            #[cfg(windows)]
+            {
+                match windows_stats(status, app.generation, s) {
+                    Some(NativeStats::Windows(route)) => windows_route_rows(ui, route),
+                    None if s.native_id.is_some() && status.started(app.generation) => {
+                        info_row(ui, tr!("player-output-route"), tr!("player-output-downmix"));
+                        if let Some(reason) = windows_dolby_fallback(status) {
+                            info_row(ui, tr!("player-output-dolby-fallback"), reason);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+                windows_endpoint_rows(ui, status, receiver_enabled);
             }
+        } else {
+            output_path_section(ui, &active, dsp_bypassed, false);
+            #[cfg(windows)]
             windows_endpoint_rows(ui, status, receiver_enabled);
         }
-    } else {
-        output_path_section(ui, &active, dsp_bypassed, false);
-        #[cfg(windows)]
-        windows_endpoint_rows(ui, status, receiver_enabled);
-    }
-    ui.add_space(6.0);
+        ui.add_space(6.0);
+    });
 }
 
 fn output_path_section(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_bypassed: bool, with_divider: bool) {
