@@ -1574,7 +1574,10 @@ impl WindowsState {
             return false;
         }
         applied.rejections = applied.rejections.saturating_add(1);
-        applied.retry = applied.rejections <= 1;
+        // An outstanding retry — this refusal's own or a policy change's — is
+        // observe's to consume; a later refusal counts, but neither re-arms
+        // nor clears it.
+        applied.retry = applied.retry || applied.rejections <= 1;
         true
     }
 
@@ -7240,10 +7243,13 @@ mod upgrade_tests {
         let stereo = (false, false, false);
         assert!(state.note_playback(&wanted, &revision, 7, "song", stereo, true));
         // The engine refuses the first handoff — an output that never opened,
-        // say. One retry is armed.
+        // say. One retry is armed, and a second refusal while that retry is
+        // still outstanding leaves it for observe to consume.
         let r = revision.load(Ordering::Acquire);
         assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r));
         assert!(state.retry_pending(7));
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r));
+        assert!(state.retry_pending(7), "a later refusal neither clears nor re-arms an outstanding retry");
         // The retry's own re-evaluation carries the refusal forward.
         assert_eq!(state.observe(&wanted, &revision, 7, "song", stereo, false), Some(2));
         assert!(!state.retry_pending(7));
