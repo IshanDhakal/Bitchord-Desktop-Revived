@@ -727,6 +727,13 @@ impl App {
         // a jump to that tenth of the song — with the same guards ← and → have, so
         // not while typing and not with something in front of the player.
         let bare = ctx.input(|i| bare_keys(&i.events, ctx.egui_wants_keyboard_input(), covered));
+        // A combination set to the bare key itself (TogglePlay=N, Mute=5) owns the
+        // press — saved bindings too — so its alias stands down, or one press would do
+        // both of them.
+        let bare = BareKeys {
+            now_playing: bare.now_playing && !keys.owns_bare(egui::Key::N),
+            tenth: bare.tenth.filter(|t| !keys.owns_bare(DIGITS[usize::from(*t)])),
+        };
         // Shift+N / Shift+P join the rebindable pair as extra triggers (#834): once
         // per press, and never while a text box or other widget has the focus.
         let shift_key = |key: egui::Key| {
@@ -1058,6 +1065,9 @@ pub(super) struct BareKeys {
     pub now_playing: bool,
     pub tenth: Option<u8>,
 }
+
+/// The digit keys, by the tenth each jumps to.
+const DIGITS: [egui::Key; 10] = [egui::Key::Num0, egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
 
 /// Whether something is in front of the player: the palette, a menu or dialog, or the
 /// backup-stream prompt (counted from its first frame, before egui has its modal layer).
