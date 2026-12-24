@@ -1429,8 +1429,8 @@ struct WindowsApplied {
     /// How many prepared handoffs for this policy the engine has rejected
     /// without a publish in between. The first arms the retry a transient
     /// route flip needs; a persistent one (an output that will not open)
-    /// must not re-arm every re-evaluation. A forced observation — a
-    /// committed publish's — clears it.
+    /// must not re-arm every re-evaluation. A committed publish clears it,
+    /// and a forced observation starts a fresh record.
     rejections: u8,
 }
 
@@ -1550,8 +1550,8 @@ impl WindowsState {
     /// would not open. The first refusal for an applied policy arms the one
     /// settled re-evaluation a transient route flip needs; further ones must
     /// not re-arm it, or the UI's retry re-arm would drive an endless reopen
-    /// loop on a stubborn output. The counter clears on a forced observation
-    /// (a committed publish's own re-evaluation) and with a new policy.
+    /// loop on a stubborn output. The counter clears when an upgrade
+    /// publishes, on a forced observation, and with a new policy.
     fn mark_engine_rejected(
         &self,
         wanted_gen: &std::sync::atomic::AtomicU64,
@@ -1579,6 +1579,16 @@ impl WindowsState {
         // nor clears it.
         applied.retry = applied.retry || applied.rejections <= 1;
         true
+    }
+
+    /// A handoff was committed and published: the engine and its output are
+    /// demonstrably accepting them, so any earlier refusal was transient and
+    /// the count starts fresh.
+    fn clear_rejections(&self, generation: u64, video_id: &str) {
+        let mut applied = self.applied.lock().unwrap();
+        if let Some(applied) = applied.as_mut().filter(|a| a.generation == generation && a.video_id == video_id) {
+            applied.rejections = 0;
+        }
     }
 
     fn note_revision(&self, revision: u64) {
@@ -5750,6 +5760,11 @@ impl Backend {
         self.end_pending_commit(pending);
         // Committed and published: the indicator's end may now say an upgrade happened.
         progress.succeed();
+        // The engine and its output demonstrably accepted a handoff: any earlier
+        // refusal was transient, so the Windows route retry's refusal count
+        // starts fresh rather than suppressing the next settled re-evaluation.
+        #[cfg(windows)]
+        self.windows.clear_rejections(generation, video_id);
         if let Some(info) = published_info {
             let _ = self.tx.send(Resp::AudioInfo { generation, info });
         }
@@ -7258,16 +7273,27 @@ mod upgrade_tests {
         let r2 = revision.load(Ordering::Acquire);
         assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r2));
         assert!(!state.retry_pending(7), "a persistent open failure must not re-arm");
-        // A committed publish's forced re-evaluation clears the refusals.
-        assert!(state.observe(&wanted, &revision, 7, "song", stereo, true).is_some());
-        let r3 = revision.load(Ordering::Acquire);
-        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r3));
+        // A committed publish clears the refusals: the output demonstrably
+        // opened, so a later refusal is transient and arms again.
+        state.clear_rejections(7, "song");
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r2));
         assert!(state.retry_pending(7), "the cleared count arms the first retry again");
+        // Another song's publish leaves this record alone, and its own clear
+        // spares the armed retry — only observe consumes that.
+        state.clear_rejections(7, "other");
+        assert!(state.retry_pending(7));
+        state.clear_rejections(7, "song");
+        assert!(state.retry_pending(7), "clearing the count keeps the armed retry");
+        // A forced re-evaluation starts from a clean slate as well.
+        assert!(state.observe(&wanted, &revision, 7, "song", stereo, true).is_some());
+        let r4 = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r4));
+        assert!(state.retry_pending(7), "the fresh record arms the first retry again");
         // A different policy starts its own count.
         let atmos = (true, true, true);
         assert!(state.observe(&wanted, &revision, 7, "song", atmos, false).is_some());
-        let r4 = revision.load(Ordering::Acquire);
-        assert!(state.mark_engine_rejected(&wanted, 7, "song", atmos, atmos, r4));
+        let r5 = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", atmos, atmos, r5));
         assert!(state.retry_pending(7), "a new policy starts its own first refusal");
     }
 
