@@ -128,6 +128,9 @@ var
   // update that just runs it would mix old files into the new install.
   PrevDir: String;
   ProfileResetSucceeded: Boolean;
+  // Whether Setup's own process is elevated, once probed (see SetupElevated).
+  SetupElevationProbed: Boolean;
+  SetupElevation: Boolean;
 
 // Keep the registry root and view with the first matching value so related
 // values can be read from that same registration.
@@ -204,6 +207,20 @@ end;
 // The icon for the app's shortcuts: the one picked in Settings › App icon (the app saves its
 // name in its data folder) when it's one of IconVariants and in {app}\icons, else the exe's
 // own, the classic one. The app points its shortcuts at the same file (appicon.rs).
+// Whether Setup's own process is elevated: HKLM\Software is writable only with the
+// admin half of an all-users install, or a right-clicked "Run as administrator" —
+// the start the profile reset can't come back from. Cached, so the probe runs once.
+function SetupElevated(): Boolean;
+begin
+  if not SetupElevationProbed then begin
+    SetupElevationProbed := True;
+    SetupElevation := RegWriteStringValue(HKLM, 'Software\BitChordProbe', '', '');
+    if SetupElevation then
+      RegDeleteKeyIncludingSubkeys(HKLM, 'Software\BitChordProbe');
+  end;
+  Result := SetupElevation;
+end;
+
 function ShortcutIcon(Param: String): String;
 var
   Saved: AnsiString;
@@ -211,8 +228,12 @@ var
 begin
   Result := ExpandConstant('{app}\{#AppExe}');
   // "cleandata" wipes the profile at ssPostInstall, taking the saved choice with it:
-  // the app comes back on the classic icon, and the shortcuts must say so from the start.
-  if IsTaskSelected('cleandata') then
+  // the app comes back on the classic icon, and the shortcuts must say so from the
+  // start. Elevated, the reset can't come back to the original user's unprivileged
+  // token — the app refuses it and the profile, its choice included, survives — so the
+  // saved icon is what really lands on the shortcuts. The profile reset's own failure
+  // note says the same: rerun without starting as administrator.
+  if IsTaskSelected('cleandata') and not SetupElevated() then
     Exit;
   if not LoadStringFromFile(ExpandConstant('{userappdata}\bitchord\data\app_icon'), Saved) then
     Exit;
