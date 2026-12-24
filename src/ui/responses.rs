@@ -1497,27 +1497,31 @@ impl App {
                 self.release_mix();
             }
             let title = self.current().map(|t| t.title.clone()).unwrap_or_default();
-            let upload = self.current().is_some_and(crate::ytm::is_upload);
-            let reason = failure_reason(&msg, upload, without_premium && self.logged_in).to_owned();
             let has_next = !self.queue.at_end() && self.queue.index.is_some();
             // Skipping can't help when the account is the problem: the rest of
-            // an album like this needs it too. Stop on the song instead.
-            if let Some(why) = account_block(&reason, self.logged_in) {
+            // an album like this needs it too. Stop on the song instead. The raw
+            // answer decides — the reason below is words for the toast, and an upload
+            // without Premium says "Premium" in them without being an account block.
+            if let Some(why) = account_block(&msg, self.logged_in) {
                 self.skip_streak = 0;
                 self.toast(why.replace("{title}", &title));
-            } else if has_next && self.skip_streak < MAX_SKIPS {
-                // Don't stall the queue on one unplayable song.
-                self.skip_streak += 1;
-                self.toast(format!("Skipped \"{title}\": {reason}"));
-                self.next();
             } else {
-                self.skip_streak = 0;
-                // The last song (or one that can't be skipped past) waits at its start:
-                // Play or its row starts it again as a new play.
-                if !self.jam.follows() {
-                    self.park_at_start();
+                let upload = self.current().is_some_and(crate::ytm::is_upload);
+                let reason = failure_reason(&msg, upload, without_premium && self.logged_in).to_owned();
+                if has_next && self.skip_streak < MAX_SKIPS {
+                    // Don't stall the queue on one unplayable song.
+                    self.skip_streak += 1;
+                    self.toast(format!("Skipped \"{title}\": {reason}"));
+                    self.next();
+                } else {
+                    self.skip_streak = 0;
+                    // The last song (or one that can't be skipped past) waits at its start:
+                    // Play or its row starts it again as a new play.
+                    if !self.jam.follows() {
+                        self.park_at_start();
+                    }
+                    self.toast(format!("Can't play \"{title}\": {reason}"));
                 }
-                self.toast(format!("Can't play \"{title}\": {reason}"));
             }
         }
     }
@@ -1761,8 +1765,12 @@ mod account_block_tests {
     fn an_upload_without_premium_says_it_needs_premium() {
         let gone = "[youtube] cy5_wOUTsfU: Video unavailable. This video is not available";
         // An upload the account can't play without Premium: not "unavailable", nor a stop.
-        assert_eq!(failure_reason(gone, true, true), crate::tr!("status-upload-premium"));
+        let reason = failure_reason(gone, true, true);
+        assert_eq!(reason, crate::tr!("status-upload-premium"));
+        // The reason is words for the toast; the decision reads the raw answer, which stays
+        // a skip — classified off the reason, the "Premium" in it would stop the queue.
         assert!(account_block(gone, true).is_none());
+        assert!(account_block(reason, true).is_some());
         // A song that's gone, or blocked here, keeps YouTube's words, Premium or not.
         assert_eq!(failure_reason(gone, false, true), gone);
         assert_eq!(failure_reason(gone, false, false), gone);
