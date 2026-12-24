@@ -210,6 +210,10 @@ var
   Id, Ico: String;
 begin
   Result := ExpandConstant('{app}\{#AppExe}');
+  // "cleandata" wipes the profile at ssPostInstall, taking the saved choice with it:
+  // the app comes back on the classic icon, and the shortcuts must say so from the start.
+  if IsTaskSelected('cleandata') then
+    Exit;
   if not LoadStringFromFile(ExpandConstant('{userappdata}\bitchord\data\app_icon'), Saved) then
     Exit;
   Id := Trim(String(Saved));
