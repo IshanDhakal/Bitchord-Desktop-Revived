@@ -4667,9 +4667,13 @@ impl Backend {
                     break;
                 }
             }
-            let next_mature = pending.iter().map(|p| p.at + UPGRADE_WAIT).min();
+            // Matured answers need no wake-up: a deadline already in the past
+            // would pin the wait at zero, spinning the loop while an install
+            // keeps every candidate unpickable.
+            let now = tokio::time::Instant::now();
+            let next_mature = pending.iter().map(|p| p.at + UPGRADE_WAIT).filter(|at| *at > now).min();
             let wait = next_mature
-                .map_or(std::time::Duration::from_millis(250), |at| at.saturating_duration_since(tokio::time::Instant::now()).min(std::time::Duration::from_millis(250)));
+                .map_or(std::time::Duration::from_millis(250), |at| at.saturating_duration_since(now).min(std::time::Duration::from_millis(250)));
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 answer = answers.recv(), if channel_open => match answer {
