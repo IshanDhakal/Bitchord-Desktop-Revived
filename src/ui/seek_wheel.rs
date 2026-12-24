@@ -179,6 +179,12 @@ impl SeekWheel {
 
 impl App {
     fn seek_length(&self) -> f32 {
+        // A steered phone's own song is what plays: its length is the seek's before the
+        // local engine's, which keeps the last song's while steering (the player bar
+        // takes it from the same place).
+        if let Some(remote) = self.steered() {
+            return remote.duration as f32;
+        }
         let status = &self.audio.status;
         status.duration().map(|d| d.as_secs_f32()).or(self.current().and_then(|t| t.duration).map(|d| d as f32)).unwrap_or(0.0)
     }
