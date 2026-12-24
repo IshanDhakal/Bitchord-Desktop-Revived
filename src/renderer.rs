@@ -15,31 +15,45 @@ pub enum Renderer {
 
 static ACTIVE: OnceLock<Renderer> = OnceLock::new();
 
-/// A one-time relaunch after OpenGL could not create a window.
-pub const RETRY_FLAG: &str = "--renderer-retry";
+/// A one-time relaunch on the other renderer after this one could not create a window:
+/// wgpu after OpenGL failed, or OpenGL after wgpu did.
+pub(crate) const RETRY_WGPU: &str = "--renderer-retry=wgpu";
+pub(crate) const RETRY_OPENGL: &str = "--renderer-retry=opengl";
+const RETRY_PREFIX: &str = "--renderer-retry";
 
-pub fn retrying() -> bool {
-    std::env::args_os().skip(1).any(|a| a == RETRY_FLAG)
+/// The renderer this launch is a retry on, if it is one. A retry never retries again.
+pub fn retry() -> Option<Renderer> {
+    retry_in(std::env::args_os().skip(1))
 }
 
-/// The relaunch's arguments: this launch's own (a jam link to join, say), plus the
-/// retry flag.
-pub fn retry_args(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    let mut out: Vec<_> = args.collect();
-    out.push(RETRY_FLAG.into());
+fn retry_in(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Renderer> {
+    args.find_map(|a| match a.to_str()? {
+        RETRY_WGPU => Some(Renderer::Wgpu),
+        RETRY_OPENGL => Some(Renderer::OpenGl),
+        _ => None,
+    })
+}
+
+/// The relaunch's arguments: this launch's own (a jam link to join, say), without the
+/// predecessor's `--after=` or an earlier retry flag, plus the flag to retry on `on`.
+pub fn retry_args(args: impl Iterator<Item = std::ffi::OsString>, on: Renderer) -> Vec<std::ffi::OsString> {
+    let flag = if on == Renderer::Wgpu { RETRY_WGPU } else { RETRY_OPENGL };
+    let mut out: Vec<_> = args.filter(|a| !a.to_str().is_some_and(|s| s.starts_with("--after=") || s.starts_with(RETRY_PREFIX))).collect();
+    out.push(flag.into());
     out
 }
 
-/// The saved choice; wgpu falls back to OpenGL when no adapter for it answers, since a
-/// window that fails to open can't be switched back from inside the app.
+/// The renderer a retry asks for, else the saved choice. A wgpu that can't open a window
+/// isn't checked for here: eframe finds out while making its own, and `main` then
+/// relaunches on OpenGL. Checking first cost every wgpu launch a second GPU instance.
 pub fn init(data_dir: &Path) -> Renderer {
-    let mut r = if retrying() { Renderer::Wgpu } else { load(data_dir) };
-    if r == Renderer::Wgpu && !available() {
-        log::warn!("renderer: no {} adapter; drawing with OpenGL", api_name());
-        r = Renderer::OpenGl;
-    }
+    let r = pick(retry(), data_dir);
     let _ = ACTIVE.set(r);
     r
+}
+
+fn pick(retry: Option<Renderer>, data_dir: &Path) -> Renderer {
+    retry.unwrap_or_else(|| load(data_dir))
 }
 
 /// The renderer this run draws with.
@@ -84,6 +98,8 @@ pub fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     }
 }
 
+/// Whether a wgpu adapter answers. Only for deciding whether to retry on wgpu after
+/// OpenGL failed; it builds a GPU instance of its own, so never on the way to a window.
 pub fn available() -> bool {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends();
@@ -95,10 +111,50 @@ pub fn available() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os(args: &[&str]) -> impl Iterator<Item = OsString> {
+        args.iter().map(OsString::from).collect::<Vec<_>>().into_iter()
+    }
+
+    fn strs(args: &[OsString]) -> Vec<&str> {
+        args.iter().map(|a| a.to_str().unwrap()).collect()
+    }
+
     #[test]
     fn retry_args_keep_the_launch_and_add_the_flag() {
-        let args = ["--show", "bitchord://jam/ABC123"].map(std::ffi::OsString::from);
-        assert_eq!(super::retry_args(args.into_iter()), ["--show", "bitchord://jam/ABC123", super::RETRY_FLAG]);
-        assert_eq!(super::retry_args(std::iter::empty()), [super::RETRY_FLAG]);
+        let launch = ["--show", "--after=42", "bitchord://jam/ABC123"];
+        assert_eq!(strs(&retry_args(os(&launch), Renderer::Wgpu)), ["--show", "bitchord://jam/ABC123", RETRY_WGPU]);
+        assert_eq!(strs(&retry_args(os(&launch), Renderer::OpenGl)), ["--show", "bitchord://jam/ABC123", RETRY_OPENGL]);
+        assert_eq!(strs(&retry_args(std::iter::empty(), Renderer::Wgpu)), [RETRY_WGPU]);
+    }
+
+    #[test]
+    fn retry_args_drop_an_earlier_retry() {
+        let launch = ["--after=7", RETRY_WGPU, "bitchord://jam/ABC123", "--renderer-retry"];
+        assert_eq!(strs(&retry_args(os(&launch), Renderer::OpenGl)), ["bitchord://jam/ABC123", RETRY_OPENGL]);
+        let args = retry_args(os(&[RETRY_OPENGL]), Renderer::Wgpu);
+        assert_eq!(retry_in(args.into_iter().map(OsString::from)), Some(Renderer::Wgpu));
+    }
+
+    #[test]
+    fn retry_reads_either_direction() {
+        assert_eq!(retry_in(os(&["bitchord://jam/ABC123"])), None);
+        assert_eq!(retry_in(os(&[RETRY_WGPU])), Some(Renderer::Wgpu));
+        assert_eq!(retry_in(os(&["--after=1", RETRY_OPENGL])), Some(Renderer::OpenGl));
+    }
+
+    #[test]
+    fn pick_keeps_wgpu_and_follows_a_retry() {
+        let dir = std::env::temp_dir().join(format!("bitchord-renderer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(pick(None, &dir), Renderer::OpenGl);
+        save(&dir, Renderer::Wgpu).unwrap();
+        // Saved wgpu stays wgpu: no adapter check turns it into OpenGL here.
+        assert_eq!(pick(None, &dir), Renderer::Wgpu);
+        assert_eq!(pick(Some(Renderer::OpenGl), &dir), Renderer::OpenGl);
+        save(&dir, Renderer::OpenGl).unwrap();
+        assert_eq!(pick(Some(Renderer::Wgpu), &dir), Renderer::Wgpu);
     }
 }

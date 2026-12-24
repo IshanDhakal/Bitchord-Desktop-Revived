@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha1::Digest;
 
@@ -146,25 +147,25 @@ pub fn path(id: &str) -> Option<PathBuf> {
 /// A song's audio, as a complete stream buffer for playback.
 pub fn open(id: &str) -> Option<Arc<Shared>> {
     let entry = STATE.read().unwrap().index.iter().find(|e| e.track.id == id).cloned()?;
-    let data = std::fs::read(&entry.path).ok()?;
+    let data = Bytes::from(std::fs::read(&entry.path).ok()?);
     let duration_ms = entry.track.duration.map(|s| s as u64 * 1000).unwrap_or(0);
     let ext = entry.path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     log::info!("local {}: playing {}", entry.track.title, entry.path.display());
     #[cfg(windows)]
-    if hint(&ext) == "m4a" && let Some(shared) = dolby_file(&data) {
+    if hint(&ext) == "m4a" && let Some(shared) = dolby_file(data.clone()) {
         return Some(shared);
     }
     Some(Shared::from_bytes_with_format(data, duration_ms, None, Format::File { hint: hint(&ext), mime: None }, None))
 }
 
 #[cfg(windows)]
-pub(crate) fn dolby_file(data: &[u8]) -> Option<Arc<Shared>> {
+pub(crate) fn dolby_file(data: Bytes) -> Option<Arc<Shared>> {
     dolby_file_with_limit(data, LOCAL_PCM_BYTES)
 }
 
 #[cfg(any(windows, test))]
-fn dolby_file_with_limit(data: &[u8], pcm_limit: usize) -> Option<Arc<Shared>> {
-    if !crate::stream::dolby_mp4::single_dolby_track(data) { return None; }
+fn dolby_file_with_limit(data: Bytes, pcm_limit: usize) -> Option<Arc<Shared>> {
+    if !crate::stream::dolby_mp4::single_dolby_track(&data) { return None; }
     let audio = crate::dash::decode_dolby_track_with_limit(data, 0, pcm_limit).ok()?;
     let format = Format::Pcm { rate: audio.sample_rate, channels: 2 };
     let info = crate::hires::Info {
@@ -406,9 +407,9 @@ mod tests {
     #[test]
     fn dolby_file_returns_none_when_the_pcm_budget_is_exceeded() {
         let frame = crate::dash::test_dolby_frame();
-        let two = crate::dash::test_dolby_mp4(&[&frame, &frame]);
-        assert!(dolby_file_with_limit(&two, 1024).is_none());
-        assert!(dolby_file_with_limit(&two, 2048).is_some());
+        let two = Bytes::from(crate::dash::test_dolby_mp4(&[&frame, &frame]));
+        assert!(dolby_file_with_limit(two.clone(), 1024).is_none());
+        assert!(dolby_file_with_limit(two, 2048).is_some());
     }
 
     #[test]

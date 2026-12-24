@@ -2,6 +2,7 @@
 
 ui-off = Off
 ui-none = None
+ui-loud = Loud
 ui-normal = Normal
 ui-quiet = Quiet
 ui-mode-light = Light
@@ -17,6 +18,8 @@ window-restore = Restore
 window-tray-show = Open BitChord
 window-tray-click-plays = Click the tray icon to play or pause
 window-quit = Quit BitChord
+window-startup-error-title = BitChord couldn't open
+window-startup-error-log = Details were written to { $path }.
 window-update-available = Update available
 window-release-notes-github = Full release notes on GitHub
 window-current-version = The version you're running.
@@ -31,6 +34,8 @@ window-package-rpm = Download the new .rpm and install it over this one, with su
 window-package-appimage = Download the new AppImage and use it in place of this one.
 widget-pin-playlist = Pin playlist
 widget-unpin-playlist = Unpin playlist
+widget-pin-speed-dial = Pin to Listen again
+widget-unpin-speed-dial = Unpin from Listen again
 widget-hide-from-sidebar = Hide from sidebar
 widget-show-in-folder = Show in folder
 widget-delete-download = Delete from downloads folder

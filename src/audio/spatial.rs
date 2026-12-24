@@ -4,15 +4,23 @@
 //! WinRT spatial configuration) and publishes a snapshot. UI and backend read
 //! that snapshot instead of touching COM from their own or realtime threads.
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsEndpoint {
     /// cpal's WASAPI id (`wasapi:{MMDevice id}`), kept separate from the WinRT id.
-    pub id: String,
+    pub id: Arc<str>,
     /// Active Windows spatial format, readable where known.
-    pub spatial: Option<String>,
+    pub spatial: Option<Arc<str>>,
     pub channels: u16,
     pub display: bool,
     pub ddplus: bool,
+}
+
+impl Default for WindowsEndpoint {
+    fn default() -> Self {
+        Self { id: Arc::from(""), spatial: None, channels: 0, display: false, ddplus: false }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,7 +54,7 @@ impl EndpointInfo {
 
 pub fn unavailable(id: &str) -> EndpointInfo {
     EndpointInfo {
-        endpoint: WindowsEndpoint { id: id.to_owned(), ..Default::default() },
+        endpoint: WindowsEndpoint { id: Arc::from(id), ..Default::default() },
         ..Default::default()
     }
 }
@@ -330,11 +338,11 @@ mod win {
             crate::audio::wasapi::display_capability(&device)
         };
         let (spatial_supported, spatial) = match probe_spatial(cpal_id) {
-            Some((supported, spatial)) => (supported, spatial),
+            Some((supported, spatial)) => (supported, spatial.map(Arc::from)),
             None => previous.map_or((false, None), |prev| (prev.spatial_supported, prev.endpoint.spatial.clone())),
         };
         Some(EndpointInfo {
-            endpoint: WindowsEndpoint { id: cpal_id.to_owned(), spatial, channels, display, ddplus },
+            endpoint: WindowsEndpoint { id: Arc::from(cpal_id), spatial, channels, display, ddplus },
             rate,
             capacity,
             spatial_supported,
@@ -503,8 +511,8 @@ mod tests {
     fn info(id: &str, spatial: Option<&str>, channels: u16, display: bool, ddplus: bool, rate: u32, capacity: u32) -> EndpointInfo {
         EndpointInfo {
             endpoint: WindowsEndpoint {
-                id: id.to_owned(),
-                spatial: spatial.map(str::to_owned),
+                id: Arc::from(id),
+                spatial: spatial.map(Arc::from),
                 channels,
                 display,
                 ddplus,
@@ -525,7 +533,7 @@ mod tests {
             r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{5f3c1a2b-0000-4000-8000-000000000001}#{e6327cad-dcec-4949-ae8a-991e976a79d2}"
         );
         assert_eq!(winrt_device_id("raw-id"), r"\\?\SWD#MMDEVAPI#raw-id#{e6327cad-dcec-4949-ae8a-991e976a79d2}");
-        assert_eq!(unavailable(cpal).endpoint.id, cpal);
+        assert_eq!(unavailable(cpal).endpoint.id.as_ref(), cpal);
     }
 
     #[test]

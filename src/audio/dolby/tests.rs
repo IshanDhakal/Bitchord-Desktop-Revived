@@ -254,7 +254,7 @@ fn stereo_route(status: &AudioStatus) -> Option<Route> {
 fn wait_windows_endpoint(status: &AudioStatus, expected_id: &str) {
     wait_for(&format!("Windows endpoint {expected_id:?}"), PROBE_TIMEOUT, &|| {
         let ep = status.windows_endpoint();
-        device_id_matches(Some(&ep.id), Some(expected_id)) && (ep.channels > 0 || ep.spatial.is_some())
+        device_id_matches(Some(ep.id.as_ref()), Some(expected_id)) && (ep.channels > 0 || ep.spatial.is_some())
     });
 }
 
@@ -300,7 +300,7 @@ fn check_windows_stereo(status: &AudioStatus, generation: u64, native_id: Option
     let ep = status.windows_endpoint();
     check("after settling");
     assert_eq!(status.windows_route(generation, native_id), None, "{name}: native route published on stereo endpoint");
-    assert!(device_id_matches(Some(&ep.id), Some(endpoint)), "{name}: endpoint changed to {:?}", ep.id);
+    assert!(device_id_matches(Some(ep.id.as_ref()), Some(endpoint)), "{name}: endpoint changed to {:?}", ep.id);
     assert!(ep.spatial.is_none(), "{name}: stereo endpoint reported spatial format {:?}", ep.spatial);
 }
 
@@ -317,20 +317,20 @@ const PROTECTED_MARKER_FILE_SHA256: &str = "4a3738262f250b95ec5bdbe3e38337644021
 /// silent E-AC-3 lead-in frame, so a filename or metadata cannot hide music.
 struct SilentFixture {
     audio: crate::dash::Audio,
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
     frames: usize,
 }
 
 fn silent_fixture(name: &str) -> SilentFixture {
     let dir = std::path::PathBuf::from(std::env::var_os("YTM_DOLBY_FIXTURES").expect("YTM_DOLBY_FIXTURES"));
-    let bytes = std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let bytes = bytes::Bytes::from(std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}")));
     let expected = match name {
         "quiet-joc.mp4" | "quiet-dash.mp4" => Some((JOC_SILENCE_FRAME_SHA256, 719usize)),
         "quiet-ddp.mp4" => Some((DDP_SILENCE_FRAME_SHA256, 719usize)),
         "silence.mp4" => None,
         _ => panic!("{name}: not an approved positive-gain silent fixture"),
     };
-    let payloads = crate::dash::mdat_payloads(&bytes);
+    let payloads = crate::dash::mdat_payloads(bytes.as_ref());
     assert!(!payloads.is_empty(), "{name}: no MP4 media data");
     let mut first: Option<&[u8]> = None;
     let mut frames = 0usize;
@@ -375,7 +375,7 @@ fn silent_fixture(name: &str) -> SilentFixture {
     // The decoded bed is six channels; hold its peak below -96 dBFS so
     // positive playback can never turn a song on.
     assert!(peak <= 10f32.powf(-96.0 / 20.0), "{name}: decoded 6-channel peak {peak} is not silent");
-    let audio = crate::dash::decode_dolby_track(&bytes, 0)
+    let audio = crate::dash::decode_dolby_track(bytes.clone(), 0)
         .unwrap_or_else(|e| panic!("{name}: stereo decode failed: {e:#}"));
     assert!(!audio.pcm.is_empty() && audio.pcm.len() % 4 == 0, "{name}: invalid stereo i16 downmix");
     let downmix_lsb = audio.pcm.chunks_exact(2)
@@ -448,15 +448,15 @@ fn e2e_windows_dolby() {
     wait_for(&format!("Windows endpoint {selected_id:?}"), PROBE_TIMEOUT, &|| {
         let ep = status.windows_endpoint();
         assert!(
-            ep.id.is_empty() || device_id_matches(Some(&ep.id), Some(&selected_id)),
+            ep.id.is_empty() || device_id_matches(Some(ep.id.as_ref()), Some(&selected_id)),
             "selected Windows endpoint {selected_id:?} fell back to {:?} (default {default_id:?}): {}",
             ep.id, windows_endpoint_diag(status)
         );
-        device_id_matches(Some(&ep.id), Some(&selected_id)) && (ep.channels > 0 || ep.spatial.is_some())
+        device_id_matches(Some(ep.id.as_ref()), Some(&selected_id)) && (ep.channels > 0 || ep.spatial.is_some())
     });
     let ep = status.windows_endpoint();
     assert!(
-        device_id_matches(Some(&ep.id), Some(&selected_id)),
+        device_id_matches(Some(ep.id.as_ref()), Some(&selected_id)),
         "selected Windows endpoint {selected_id:?} is not active (status {:?}, default {default_id:?}): {}",
         ep.id, windows_endpoint_diag(status)
     );
@@ -628,11 +628,11 @@ fn e2e_windows_dolby() {
             wait_for("explicit endpoint probe", PROBE_TIMEOUT, &|| {
                 let ep = status.windows_endpoint();
                 assert!(
-                    ep.id.is_empty() || device_id_matches(Some(&ep.id), Some(&selected_id)),
+                    ep.id.is_empty() || device_id_matches(Some(ep.id.as_ref()), Some(&selected_id)),
                     "explicit endpoint {selected_id:?} fell back to {:?} (default {default_id:?}): {}",
                     ep.id, windows_endpoint_diag(status)
                 );
-                device_id_matches(Some(&ep.id), Some(&selected_id)) && status.windows_immersive()
+                device_id_matches(Some(ep.id.as_ref()), Some(&selected_id)) && status.windows_immersive()
                     && (!require_spatial || ep.spatial.is_some())
             });
             println!("Windows explicit endpoint: {}", windows_endpoint_diag(status));
@@ -663,8 +663,8 @@ fn e2e_windows_dolby() {
             && !status.playing.load(Ordering::Relaxed)
             && route().is_none()
     });
-    let bytes = std::fs::read(dir.join("ac3.mp4")).unwrap();
-    let audio = crate::dash::decode_dolby_track(&bytes, 0).unwrap();
+    let bytes = bytes::Bytes::from(std::fs::read(dir.join("ac3.mp4")).unwrap());
+    let audio = crate::dash::decode_dolby_track(bytes.clone(), 0).unwrap();
     assert!(!audio.atmos);
     assert!(audio.native.as_ref().is_none_or(|s| !s.can_bitstream()));
     let format = stream::Format::Pcm { rate: audio.sample_rate, channels: 2 };
@@ -857,8 +857,8 @@ fn e2e_windows_stereo_endpoint() {
             && handle.volume() == 0.0
             && route().is_none()
     });
-    let bytes = std::fs::read(dir.join("ac3.mp4")).unwrap();
-    let audio = crate::dash::decode_dolby_track(&bytes, 0).unwrap();
+    let bytes = bytes::Bytes::from(std::fs::read(dir.join("ac3.mp4")).unwrap());
+    let audio = crate::dash::decode_dolby_track(bytes.clone(), 0).unwrap();
     assert!(!audio.atmos);
     assert!(audio.native.as_ref().is_none_or(|s| !s.can_bitstream()));
     let format = stream::Format::Pcm { rate: audio.sample_rate, channels: 2 };
@@ -921,13 +921,13 @@ fn e2e_windows_spatial_endpoint_switch() {
     let wait_spatial = |id: &str, why: &str| {
         wait_for(why, PROBE_TIMEOUT, &|| {
             let ep = status.windows_endpoint();
-            device_id_matches(Some(&ep.id), Some(id))
+            device_id_matches(Some(ep.id.as_ref()), Some(id))
                 && ep.spatial.is_some()
                 && status.windows_immersive()
                 && status.windows_effects_clear()
         });
         let ep = status.windows_endpoint();
-        assert!(device_id_matches(Some(&ep.id), Some(id)), "{why}: endpoint fell back: {}", windows_endpoint_diag(status));
+        assert!(device_id_matches(Some(ep.id.as_ref()), Some(id)), "{why}: endpoint fell back: {}", windows_endpoint_diag(status));
         assert!(
             ep.spatial.is_some() && status.windows_immersive() && status.windows_effects_clear(),
             "{why}: endpoint did not settle spatial and immersive: {}", windows_endpoint_diag(status)
@@ -1058,7 +1058,7 @@ fn e2e_windows_spatial_endpoint_switch() {
     let id_b_muted = status.windows_endpoint().id;
     wait_for("muted switch opens Dolby Atmos output", PROBE_TIMEOUT, &|| {
         status.output_epoch.load(Ordering::Acquire) != epoch_back
-            && device_id_matches(Some(&status.windows_endpoint().id), Some(&b))
+            && device_id_matches(Some(status.windows_endpoint().id.as_ref()), Some(&b))
             && status.windows_immersive() && status.windows_effects_clear()
             && status.master_muted.load(Ordering::Acquire)
             && !source.active.load(Ordering::Acquire)
@@ -1075,7 +1075,7 @@ fn e2e_windows_spatial_endpoint_switch() {
             && status.windows_route(1, stats.native_id).is_none()
             && source.takeovers.load(Ordering::Acquire) == muted_takeovers
             && status.output_epoch.load(Ordering::Acquire) == epoch_b_muted
-            && device_id_matches(Some(&status.windows_endpoint().id), Some(&b))
+            && device_id_matches(Some(status.windows_endpoint().id.as_ref()), Some(&b))
     });
     handle.set_volume(0.01);
     wait_for("unmute retakes Dolby Atmos with Objects", PROBE_TIMEOUT, &|| {
@@ -1123,7 +1123,7 @@ fn e2e_windows_dolby_local() {
         ("silence", "silence.mp4", false),
     ] {
         let fixture = silent_fixture(file);
-        let shared = crate::local::dolby_file(&fixture.bytes).expect("local Dolby track");
+        let shared = crate::local::dolby_file(fixture.bytes.clone()).expect("local Dolby track");
         let info = shared.info.as_ref().unwrap();
         assert_eq!(info.atmos, joc);
         assert!(info.dolby());
@@ -1237,7 +1237,7 @@ fn e2e_windows_dolby_local() {
         session.stop();
         assert!(!song.active.load(Ordering::Acquire));
     }
-    assert!(crate::local::dolby_file(include_bytes!("../../../tests/fixtures/dash-flac.mp4")).is_none());
+    assert!(crate::local::dolby_file(bytes::Bytes::from_static(include_bytes!("../../../tests/fixtures/dash-flac.mp4"))).is_none());
 }
 
 /// Production mute-leak coverage on YTM_DOLBY_DEVICE_ID with only the
@@ -1266,7 +1266,7 @@ fn e2e_windows_muted_transport() {
         "selected Windows endpoint {selected_id:?} fell back to {resolved_id:?} (default {default_id:?})");
     println!("Windows muted transport audit: default_id={default_id} selected_id={selected_id} airpods={airpods:?}");
     let dir = std::path::PathBuf::from(std::env::var_os("YTM_DOLBY_FIXTURES").expect("YTM_DOLBY_FIXTURES"));
-    let bytes = std::fs::read(dir.join("joc.mp4")).expect("joc.mp4 fixture");
+    let bytes = bytes::Bytes::from(std::fs::read(dir.join("joc.mp4")).expect("joc.mp4 fixture"));
     let digest = format!("{:x}", Sha256::digest(&bytes));
     let marker_allowed = std::env::var("YTM_PROTECTED_MARKER").ok().as_deref() == Some("1") && airpods.is_none();
     assert!(
@@ -1274,7 +1274,7 @@ fn e2e_windows_muted_transport() {
         "joc.mp4 digest {digest} is neither the quiet JOC fixture nor the protected isolated marker \
          (YTM_PROTECTED_MARKER=1 and no YTM_AIRPODS_ID required)"
     );
-    let audio = crate::dash::decode_dolby_track(&bytes, 0).expect("original JOC track");
+    let audio = crate::dash::decode_dolby_track(bytes.clone(), 0).expect("original JOC track");
     assert!(audio.atmos && audio.native.is_some(), "joc.mp4 must be a native Atmos track");
     let format = stream::Format::Pcm { rate: audio.sample_rate, channels: 2 };
     let shared = Shared::from_rendition(audio, None, format, None);
@@ -1291,7 +1291,7 @@ fn e2e_windows_muted_transport() {
     status.automix.store(true, Ordering::Relaxed);
     wait_for(&format!("Windows endpoint {selected_id:?}"), PROBE_TIMEOUT, &|| {
         let ep = status.windows_endpoint();
-        device_id_matches(Some(&ep.id), Some(&selected_id)) && (ep.channels > 0 || ep.spatial.is_some())
+        device_id_matches(Some(ep.id.as_ref()), Some(&selected_id)) && (ep.channels > 0 || ep.spatial.is_some())
     });
     wait_for("Windows muted endpoint eligibility", PROBE_TIMEOUT, &|| {
         status.windows_immersive() && status.windows_effects_clear()
@@ -1308,7 +1308,7 @@ fn e2e_windows_muted_transport() {
     println!("Windows muted endpoint: {}", windows_endpoint_diag(status));
     let check = |phase: &str, endpoint: &str, eligible: bool| {
         let ep = status.windows_endpoint();
-        assert!(device_id_matches(Some(&ep.id), Some(endpoint)),
+        assert!(device_id_matches(Some(ep.id.as_ref()), Some(endpoint)),
             "{phase}: endpoint changed to {:?} (wanted {endpoint:?}): {}", ep.id, windows_endpoint_diag(status));
         assert!(ep.channels > 0 || ep.spatial.is_some(),
             "{phase}: endpoint capabilities missing: {}", windows_endpoint_diag(status));
@@ -1422,7 +1422,7 @@ fn e2e_windows_muted_transport() {
     handle.set_output(Destination::Local(Some(selected_id.clone())), OutputMode::Shared, None);
     wait_for("explicit endpoint reselect", PROBE_TIMEOUT, &|| {
         status.output_epoch.load(Ordering::Acquire) != epoch
-            && device_id_matches(Some(&status.windows_endpoint().id), Some(&selected_id))
+            && device_id_matches(Some(status.windows_endpoint().id.as_ref()), Some(&selected_id))
             && status.windows_immersive() && status.windows_effects_clear()
             && status.playing.load(Ordering::Acquire)
     });
@@ -1452,7 +1452,7 @@ fn e2e_windows_muted_transport() {
         handle.set_output(Destination::Local(Some(pods.clone())), OutputMode::Shared, None);
         wait_for("AirPods endpoint switch", PROBE_TIMEOUT, &|| {
             let ep = status.windows_endpoint();
-            device_id_matches(Some(&ep.id), Some(pods)) && (ep.channels > 0 || ep.spatial.is_some())
+            device_id_matches(Some(ep.id.as_ref()), Some(pods)) && (ep.channels > 0 || ep.spatial.is_some())
                 && status.output_epoch.load(Ordering::Acquire) != epoch
                 && status.windows_immersive() && status.windows_effects_clear()
                 && status.playing.load(Ordering::Acquire)
@@ -1465,7 +1465,7 @@ fn e2e_windows_muted_transport() {
         handle.set_output(Destination::Local(Some(selected_id.clone())), OutputMode::Shared, None);
         wait_for("return to selected endpoint", PROBE_TIMEOUT, &|| {
             let ep = status.windows_endpoint();
-            device_id_matches(Some(&ep.id), Some(&selected_id)) && (ep.channels > 0 || ep.spatial.is_some())
+            device_id_matches(Some(ep.id.as_ref()), Some(&selected_id)) && (ep.channels > 0 || ep.spatial.is_some())
                 && status.output_epoch.load(Ordering::Acquire) != epoch
                 && status.windows_immersive() && status.windows_effects_clear()
                 && status.playing.load(Ordering::Acquire)

@@ -9,6 +9,8 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+
 // The DD+ carrier we negotiate is for six-channel, six-block programs only.
 pub const DDPLUS_CHANNELS: u16 = 6;
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -19,7 +21,7 @@ pub(crate) fn dolby_decoders_available() -> bool {
 
 pub struct Source {
     pub id: u64,
-    file: Box<[u8]>,
+    file: Bytes,
     joc: bool,
     frames: Vec<Range<usize>>,
     pub active: AtomicBool,
@@ -33,11 +35,11 @@ pub struct Source {
 }
 
 impl Source {
-    fn new(file: &[u8], joc: bool, frames: Vec<Range<usize>>) -> Arc<Self> {
+    fn new(file: Bytes, joc: bool, frames: Vec<Range<usize>>) -> Arc<Self> {
         // Stats can outlive the compressed buffer, and an upgrade keeps its song generation.
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed), file: file.into(), joc, frames,
+            id: NEXT.fetch_add(1, Ordering::Relaxed), file, joc, frames,
             active: AtomicBool::new(false), visual_gain: AtomicU32::new(1f32.to_bits()),
             #[cfg(test)]
             applied_gain: AtomicU32::new(f32::NAN.to_bits()),
@@ -50,12 +52,15 @@ impl Source {
 
     // The demuxer returns owned packets. Only index slices of the original
     // file, and only if they follow the same timeline as the selected track.
-    pub fn from_mp4(file: &[u8], mut packets: Option<&[u8]>, joc: bool, samples: usize) -> Option<Arc<Self>> {
-        if file.len() > u32::MAX as usize || !crate::stream::single_dolby_track(file) { return None; }
-        let mut frames = Some(Vec::new());
+    pub fn from_mp4(file: Bytes, mut packets: Option<&[u8]>, joc: bool, samples: usize) -> Option<Arc<Self>> {
+        let data = file.as_ref();
+        if data.len() > u32::MAX as usize || !crate::stream::single_dolby_track(data) { return None; }
+        // Six-block E-AC-3 frames carry 1536 samples. Cap the hint so a caller-
+        // supplied sample count cannot force a huge allocation before validation.
+        let mut frames = Some(Vec::with_capacity((samples / 1536).min(65_536)));
         let mut decoded = 0usize;
         let mut rate = None;
-        for mut payload in crate::dash::mdat_payloads(file) {
+        for mut payload in crate::dash::mdat_payloads(data) {
             if let Some(buf) = packets {
                 packets = Some(buf.strip_prefix(payload)?);
             }
@@ -74,7 +79,7 @@ impl Source {
                 {
                     frames = None;
                 } else if let Some(ranges) = &mut frames {
-                    let start = frame.as_ptr() as usize - file.as_ptr() as usize;
+                    let start = frame.as_ptr() as usize - data.as_ptr() as usize;
                     ranges.push(start..start + frame.len());
                 }
                 payload = rest;
@@ -92,7 +97,7 @@ impl Source {
 
     #[cfg(test)]
     pub fn for_test() -> Arc<Self> {
-        Self::new(&[], true, Vec::new())
+        Self::new(Bytes::new(), true, Vec::new())
     }
 
     #[cfg(test)]
@@ -412,7 +417,7 @@ mod tests {
 
     #[test]
     fn source_exposes_joc_and_test_only_bed_force() {
-        let stereo = Source::new(&[], false, Vec::new());
+        let stereo = Source::new(Bytes::new(), false, Vec::new());
         assert!(!stereo.is_joc());
         assert!(!stereo.force_bed.load(Ordering::Acquire));
         stereo.force_bed_for_test();
@@ -436,18 +441,18 @@ mod tests {
         let one = mp4_box(b"mdat", &frame);
         frame[8] = 0x3a;
         let two = mp4_box(b"mdat", &frame);
-        let file = [mp4_box(b"moov", &track), one.clone(), two.clone()].concat();
+        let file = Bytes::from([mp4_box(b"moov", &track), one.clone(), two.clone()].concat());
         let mut packets = [&one[8..], &two[8..]].concat();
-        let song = Source::from_mp4(&file, Some(&packets), false, 3072).unwrap();
+        let song = Source::from_mp4(file.clone(), Some(&packets), false, 3072).unwrap();
         let mut burst = vec![0; BURST_BYTES];
         assert!(song.burst(1, &mut burst));
         assert_eq!(burst[17], 0x3a);
-        assert!(Source::from_mp4(&file, Some(&packets), false, 1536).is_none());
+        assert!(Source::from_mp4(file.clone(), Some(&packets), false, 1536).is_none());
         packets.rotate_left(3072);
-        assert!(Source::from_mp4(&file, Some(&packets), false, 3072).is_none());
-        let ambiguous = [mp4_box(b"moov", &track.repeat(2)), one, two].concat();
-        assert!(Source::from_mp4(&ambiguous, None, false, 3072).is_none());
-        assert!(crate::local::dolby_file(&ambiguous).is_none());
+        assert!(Source::from_mp4(file, Some(&packets), false, 3072).is_none());
+        let ambiguous = Bytes::from([mp4_box(b"moov", &track.repeat(2)), one, two].concat());
+        assert!(Source::from_mp4(ambiguous.clone(), None, false, 3072).is_none());
+        assert!(crate::local::dolby_file(ambiguous).is_none());
     }
 
     #[test]

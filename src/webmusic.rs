@@ -38,15 +38,17 @@ pub struct Session {
     /// check, the web player), for the API to take into the session.
     #[serde(skip)]
     replaced: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    /// Which sign-in this is, in this run: every copy of it (newer cookies, another
-    /// channel) has the same, another sign-in never does.
-    #[serde(skip, default = "new_login")]
+    /// Which sign-in this is: every copy of it (newer cookies, another channel) has
+    /// the same, another sign-in never does. Saved with the session, so a synced
+    /// playlist keeps matching its sign-in across a restart instead of meeting a
+    /// process-local counter reborn at 1 — the id is random, not counted, so a
+    /// previous run's sign-ins never share one with this run's.
+    #[serde(default = "new_login")]
     login: u64,
 }
 
 fn new_login() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    uuid::Uuid::new_v4().as_u128() as u64
 }
 
 /// Google has signed the session out (password change, "sign out everywhere", or a
@@ -80,6 +82,12 @@ impl Session {
     /// The brand channel this session acts as; `None` for the Google account's own.
     pub fn channel(&self) -> Option<&str> {
         self.page_id.as_deref()
+    }
+
+    /// Which sign-in this is (see [`new_login`]); a synced playlist keeps the one it was
+    /// made with, and another sign-in never matches it.
+    pub fn login_id(&self) -> u64 {
+        self.login
     }
 
     /// The same sign-in acting as another of its channels (`None`: the account's own).
@@ -144,6 +152,11 @@ impl Session {
 
     fn get(&self, name: &str) -> Option<&str> {
         self.cookie.split(';').find_map(|kv| kv.trim().strip_prefix(name)?.strip_prefix('='))
+    }
+
+    /// Whether the cookie header carries a first-party SAPISID cookie needed by music.youtube.com.
+    pub fn has_auth_cookie(&self) -> bool {
+        ["SAPISID", "__Secure-1PAPISID"].iter().any(|name| self.get(name).is_some_and(|v| !v.trim().is_empty()))
     }
 
     /// `SAPISIDHASH` authorization, as the web clients send it.
@@ -492,6 +505,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_session_needs_a_sapisid_with_a_value() {
+        let has = |cookie: &str| Session::new(cookie.into(), 0, None).has_auth_cookie();
+        assert!(has("SID=x; SAPISID=abc"));
+        assert!(has("__Secure-1PAPISID=abc"));
+        assert!(!has("SID=x; SAPISID="));
+        assert!(!has("SAPISID= ; __Secure-1PAPISID="));
+        assert!(!has("__Secure-3PAPISID=abc"));
+    }
+
+    #[test]
     fn an_rss_episode_is_its_feeds_file() {
         // Shaped as base.js reads it: the 3pp flag, then `formats[0]` played as is.
         let rss = json!({
@@ -567,8 +590,11 @@ mod tests {
         }
         // Another sign-in isn't, even with the same cookies (or none of the ones compared).
         assert!(!Session::new("SID=a; SAPISID=k".into(), 0, None).same_login(&s));
+        // One saved and loaded back — what a restart does — is the same sign-in now:
+        // its login id rode the save, which is what keeps a synced playlist that was
+        // made with it matching it instead of meeting a counter reborn at 1.
         let loaded: Session = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
-        assert!(!loaded.same_login(&s));
+        assert!(loaded.same_login(&s));
     }
 
     #[test]

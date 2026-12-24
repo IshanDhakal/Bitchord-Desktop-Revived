@@ -93,6 +93,11 @@ pub fn normalize_code(code: &str) -> Option<String> {
     (key.len() == CODE_LEN && key.chars().all(|ch| ALPHABET.contains(ch))).then(|| key.to_owned())
 }
 
+/// 11 letters, digits, `-` or `_`: the shape of a YouTube video id.
+pub fn is_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// A song on the wire: what it looks like, not how to stream it. Each device finds its own
 /// copy of the audio, which is what lets a phone and a desktop share a song.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

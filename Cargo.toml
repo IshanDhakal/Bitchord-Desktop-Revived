@@ -1,6 +1,6 @@
 [package]
 name = "bitchord"
-version = "2.0.3"
+version = "4.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["Loserdenji"]
@@ -43,7 +43,7 @@ raw-window-handle = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["default-tls", "gzip", "json", "socks", "multipart"] }
 # Reading app.ron the way eframe does, to tell a good copy from a broken one (main.rs).
 ron = "0.12"
-rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-aac", "symphonia-isomp4", "symphonia-flac", "symphonia-alac", "symphonia-wav", "symphonia-mp3", "symphonia-vorbis"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-aac", "symphonia-isomp4", "symphonia-flac", "symphonia-alac", "symphonia-wav", "symphonia-mp3", "symphonia-vorbis"] }
 # The music providers (providers.rs): JioSaavn's links hide behind DES-ECB, and the
 # TrackMatcher port reads the patterns Mochy's modules match with. "alloc" turns on
 # cipher's Vec-based padded helpers, which nothing outside Linux was guaranteeing.
@@ -116,6 +116,8 @@ symphonia = { version = "0.5.5", default-features = false, features = ["mkv", "i
 # The Safari HLS backup stream: AAC muxed into MPEG-TS video segments (hls/transport.rs).
 mpeg2ts-reader = "0.18.2"
 rusty-opus = "1.0.2"
+# Downloads converted to MP3 (mp3.rs): a pure-Rust encoder.
+rusty_mp3 = "1.2.5"
 unicode-bidi = "0.3"
 # Cutting the tray menu's song line between letters a reader sees as one (tray.rs).
 unicode-segmentation = "1.13.3"
@@ -134,7 +136,7 @@ harness = false
 tempfile = "3.27.0"
 # Windows Credential Manager, for the Google and Spotify sign-ins.
 keyring = { version = "3.6.3", features = ["windows-native"] }
-windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "Media_Audio", "UI_Notifications", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_MediaFoundation", "Win32_Media_Multimedia", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "Media_Audio", "UI_Notifications", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_MediaFoundation", "Win32_Media_Multimedia", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-raw-sys = "0.12"
@@ -157,12 +159,13 @@ keyring = { version = "3.6.3", features = ["apple-native"] }
 # The window's traffic lights (ui/titlebar.rs), the native menu bar and the Dock's
 # reopen (ui/macos_menu.rs).
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSTrackingArea", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAppleEventDescriptor", "NSAppleEventManager", "NSGeometry", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSString", "NSUserDefaults"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-# Recognize song: recording what plays (recognize/capture.rs). Newer than rodio's own
-# cpal, for its fixed macOS tap (cpal#1123).
+# Recognize song: recording what plays (recognize/capture.rs). The version rodio plays
+# through, so there's one cpal in the app; no older than 0.18.2, for its fixed macOS
+# tap (cpal#1123).
 cpal = "0.18.2"
 
 [target.'cfg(unix)'.dependencies]
@@ -185,9 +188,12 @@ opt-level = 2
 winresource = "0.1.31"
 
 # souvlaki with its Linux media controls sending changes as they happen, not one a
-# second (#144): see the ytm-rs notes in vendor/souvlaki/src/platform/mpris/dbus/controls.rs.
+# second (#144), and advancing MPRIS Position while playing (#735): see the ytm-rs notes
+# in vendor/souvlaki/src/platform/mpris/dbus/controls.rs and interfaces.rs.
 # They also show and set shuffle and repeat (MPRIS Shuffle and LoopStatus): see the ytm-rs
 # notes in vendor/souvlaki/src/lib.rs and vendor/souvlaki/src/platform/mpris/dbus/interfaces.rs.
+# On Windows, detaching removes the seek handler too, so turning the media controls off
+# and on doesn't stack them (#884): see the ytm-rs note in vendor/souvlaki/src/platform/windows/mod.rs.
 # winit with X11 windows taking a scale that changes after they open (#208, the vendor
 # copy's base) and Windows throttling move repaints (~30 fps) and skipping duplicate
 # resize paints in the size/move loop so dragging and resizing run at the monitor's

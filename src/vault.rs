@@ -4,8 +4,9 @@
 //!
 //! A credential holds at most 2,560 bytes and a Google cookie is close to that, so a
 //! secret is split over numbered entries: `name`, `name #2`, `name #3`, …
-//! Linux without a Secret Service running, a Keychain that refuses, and other
-//! systems keep the secret in a file only this user can read, in the data folder.
+//! Linux without a Secret Service running, a Keychain or a Credential Manager that
+//! refuses, and other systems keep the secret in a file only this user can read, in
+//! the data folder.
 
 use std::path::Path;
 
@@ -231,9 +232,55 @@ mod store {
     }
 }
 
-#[cfg(not(windows))]
 mod file {
     use std::path::{Path, PathBuf};
+
+    /// What the file holds. Its mode keeps other users out where files have one; on
+    /// Windows they don't, so there it's encrypted to the signed-in Windows user, as the
+    /// Credential Manager's entries are: another account or another PC can't read it.
+    #[cfg(not(windows))]
+    fn seal(secret: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(secret.to_vec())
+    }
+
+    #[cfg(not(windows))]
+    fn unseal(sealed: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+        Ok(sealed)
+    }
+
+    #[cfg(windows)]
+    fn seal(secret: &[u8]) -> anyhow::Result<Vec<u8>> {
+        protect(secret, true)
+    }
+
+    #[cfg(windows)]
+    fn unseal(sealed: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+        protect(&sealed, false)
+    }
+
+    /// Encrypt (or decrypt) with the Windows user's own key. Never asks anything.
+    #[cfg(windows)]
+    fn protect(data: &[u8], encrypt: bool) -> anyhow::Result<Vec<u8>> {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
+        let input = CRYPT_INTEGER_BLOB { cbData: u32::try_from(data.len())?, pbData: data.as_ptr().cast_mut() };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: `input` points at `data` for the length of the call and is only read.
+        // `output` is Windows' own allocation, copied out and freed once here.
+        unsafe {
+            if encrypt {
+                CryptProtectData(&input, windows::core::PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)?;
+            } else {
+                CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)?;
+            }
+            if output.pbData.is_null() {
+                return Ok(Vec::new());
+            }
+            let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            LocalFree(Some(HLOCAL(output.pbData.cast())));
+            Ok(bytes)
+        }
+    }
 
     /// No store here: the secret is a file named after its key, in the data folder.
     fn path(key: &str, dir: &Path) -> PathBuf {
@@ -243,7 +290,7 @@ mod file {
 
     pub fn get(key: &str, dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
         match std::fs::read(path(key, dir)) {
-            Ok(b) => Ok(Some(b)),
+            Ok(b) => Ok(Some(unseal(b)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -251,21 +298,21 @@ mod file {
 
     pub fn set(key: &str, dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        let sealed = seal(secret)?;
         // Beside it and renamed over it: the sign-in is saved again with every cookie
         // Google sends, and a crash in the middle of writing it in place left an empty
         // or half file, which loads as signed out.
         let path = path(key, dir);
         let tmp = path.with_extension("secret.tmp");
         let _one = one_at_a_time(dir)?;
-        let saved = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let saved = options
             .open(&tmp)
             .and_then(|mut f| {
-                f.write_all(secret)?;
+                f.write_all(&sealed)?;
                 f.sync_all()
             })
             .and_then(|()| std::fs::rename(&tmp, &path));
@@ -300,21 +347,97 @@ mod file {
     /// companion from under a save. Two BitChord processes can both be alive (the
     /// single-instance takeover gives up and lets the second start), so the mutex
     /// alone doesn't cover it.
+    #[cfg(unix)]
     fn one_at_a_time(dir: &Path) -> anyhow::Result<OneAtATime> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(OneAtATime { _one: one, _folder: flock_dir(dir)? })
     }
 
+    #[cfg(unix)]
     struct OneAtATime {
         _one: std::sync::MutexGuard<'static, ()>,
         _folder: FolderLock,
+    }
+
+    /// Windows has no flock: a named mutex named to the data folder stands in for it,
+    /// so two BitChord processes — the single-instance takeover lets both live —
+    /// take their turns instead of sharing the `.tmp` companion file (one's rename
+    /// can take it from under the other's write: a stored secret half written, a
+    /// save reporting success, the other's rename failing `NotFound`). The mutex is
+    /// `Local\` — this user's session, the files being theirs — and dies with the
+    /// handle, so a crash mid-save can't leave the next launch locked out (no lock
+    /// file left among the secrets either).
+    #[cfg(not(unix))]
+    fn one_at_a_time(dir: &Path) -> anyhow::Result<OneAtATime> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(OneAtATime { _one: one, _mutex: NamedMutex::acquire(dir)? })
+    }
+
+    #[cfg(not(unix))]
+    struct OneAtATime {
+        _one: std::sync::MutexGuard<'static, ()>,
+        _mutex: NamedMutex,
+    }
+
+    /// A named Windows mutex held for its life: `CreateMutexW` by a name keyed to the
+    /// data folder, waited for like every other holder, released and closed on drop.
+    #[cfg(not(unix))]
+    struct NamedMutex(*mut std::ffi::c_void);
+
+    #[cfg(not(unix))]
+    impl NamedMutex {
+        fn acquire(dir: &Path) -> anyhow::Result<Self> {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            Path::hash(dir, &mut h);
+            // `Local\` is the current session's namespace: the secrets are the
+            // signed-in user's, not the machine's.
+            let name: Vec<u16> = format!("Local\\bitchord vault {}", h.finish()).encode_utf16().chain([0]).collect();
+            // SAFETY: Win32 — the handle is created here, the name outlives the call.
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            anyhow::ensure!(!handle.is_null(), "CreateMutexW failed: {}", std::io::Error::last_os_error());
+            // SAFETY: Win32 — the handle is valid and owned from here until drop.
+            // WAIT_ABANDONED (0x80) grants it too: the last owner crashed, and its
+            // half-written companion is cleaned up by a delete, as a flock released by
+            // the crash would be.
+            let waited = unsafe { WaitForSingleObject(handle, u32::MAX) };
+            if waited != 0 && waited != 0x80 {
+                let e = std::io::Error::last_os_error();
+                unsafe { CloseHandle(handle) };
+                anyhow::bail!("waiting for the vault's lock failed: {e}");
+            }
+            Ok(NamedMutex(handle))
+        }
+    }
+
+    #[cfg(not(unix))]
+    impl Drop for NamedMutex {
+        fn drop(&mut self) {
+            // SAFETY: Win32 — the handle is ours and valid until now; a release
+            // before close is what returns the mutex to the next waiter.
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[allow(non_snake_case)]
+    unsafe extern "system" {
+        fn CreateMutexW(attributes: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+        fn ReleaseMutex(handle: *mut std::ffi::c_void) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
 
     /// The data folder, flocked for the duration of a save or delete. Flocking the
     /// folder itself needs no lock file left among the secrets, and the lock dies
     /// with the fd — process exit included, so a crash mid-save can't leave the
     /// next launch locked out.
+    #[cfg(unix)]
     pub(super) fn flock_dir(dir: &Path) -> anyhow::Result<FolderLock> {
         use std::os::unix::io::AsRawFd;
         let dir = std::fs::File::open(dir)?;
@@ -331,22 +454,23 @@ mod file {
     }
 
     /// The flocked folder: dropping it closes the fd, which releases the lock.
+    #[cfg(unix)]
     pub(super) struct FolderLock {
         _file: std::fs::File,
     }
 }
 
-/// The store everywhere but Windows: the Keychain on macOS or the Secret Service on
-/// Linux when one answers, otherwise the file in `dir`.
-#[cfg(not(windows))]
+/// The store: Windows Credential Manager, the Keychain on macOS or the Secret Service
+/// on Linux when it takes the secret, otherwise the file in `dir`.
 mod either {
     use std::path::Path;
 
     /// Tests leave the desktop's keyring alone unless asked (`YTM_TEST_KEYRING=1`): a
     /// locked one doesn't refuse, it waits on its unlock prompt, and the test run with it.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// The Credential Manager never asks anything, so on Windows they use it.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn use_store() -> bool {
-        !cfg!(test) || std::env::var_os("YTM_TEST_KEYRING").is_some()
+        !cfg!(test) || cfg!(windows) || std::env::var_os("YTM_TEST_KEYRING").is_some()
     }
 
     pub fn get(key: &str, dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
@@ -358,7 +482,7 @@ mod either {
         if let Ok(Some(s)) = in_file {
             return Ok(Some(s));
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if use_store() {
             match super::store::get(key) {
                 Ok(Some(s)) => return Ok(Some(s)),
@@ -370,7 +494,7 @@ mod either {
     }
 
     pub fn set(key: &str, dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if use_store() {
             match super::store::set(key, secret) {
                 // Saved in the keyring: drop any copy an earlier run left in a file.
@@ -382,7 +506,7 @@ mod either {
     }
 
     pub fn delete(key: &str, dir: &Path) -> anyhow::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if use_store()
             && let Err(e) = super::store::delete(key)
         {
@@ -392,24 +516,7 @@ mod either {
     }
 }
 
-#[cfg(not(windows))]
 use either as backend;
-
-/// Windows has only the Credential Manager; the data folder is just part of the key.
-#[cfg(windows)]
-mod backend {
-    use std::path::Path;
-
-    pub fn get(key: &str, _dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-        super::store::get(key)
-    }
-    pub fn set(key: &str, _dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
-        super::store::set(key, secret)
-    }
-    pub fn delete(key: &str, _dir: &Path) -> anyhow::Result<()> {
-        super::store::delete(key)
-    }
-}
 
 /// The secret saved under `name`, if any.
 pub fn get(name: &str, data_dir: &Path) -> Option<Vec<u8>> {

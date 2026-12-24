@@ -10,13 +10,22 @@ use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start, Tak
 use super::queue::{Entry, QueueFill, QueueList, Row};
 use super::{App, Dialog, shuffle};
 
+/// "Playing from" for a playlist: a podcast's id says it's one, so this holds after a
+/// restart too, before its page is opened again.
+fn playlist_label(id: &str, opened_show: bool) -> &'static str {
+    if opened_show || crate::ytm::is_show(id) {
+        "podcast"
+    } else {
+        "playlist"
+    }
+}
+
 impl App {
-    /// A song unticked in the Add to playlist dialog: out of playlist `id` at once, and
-    /// out of YouTube Music's once the Undo is gone, as rows taken out on its page are.
-    /// The playlist not kept here whole, or the song not in what's kept, it goes by the song.
-    pub(super) fn untick(&mut self, id: String, track: &Track) {
-        let whole = !self.receiving(&id);
-        let taken = match self.lists.collection_mut(&id).filter(|_| whole) {
+    /// Take `track` out of local playlist `id` and mark it removed until YouTube Music
+    /// lists it gone. Returns the removed rows (or a synthetic row if not loaded whole).
+    fn take_track_from_playlist(&mut self, id: &str, track: &Track) -> Vec<Taken> {
+        let whole = !self.receiving(id);
+        let taken = match self.lists.collection_mut(id).filter(|_| whole) {
             Some(c) => {
                 let rows: Vec<usize> = (0..c.tracks.len()).filter(|&i| c.tracks[i].id == track.id).collect();
                 let taken = super::lists::taken(c, &rows);
@@ -26,18 +35,65 @@ impl App {
             None => Vec::new(),
         };
         let taken = if taken.is_empty() { vec![Taken::song(track.clone())] } else { taken };
-        if self.page_list() == Some(id.as_str()) {
+        if self.page_list() == Some(id) {
             self.selection.clear();
         }
-        // A song taken out by the song (no setVideoId) has no row to hide.
-        self.lists.edits.remove(&id, taken.iter().filter_map(|t| t.set_id.clone().filter(|s| !s.is_empty())));
+        // A song taken out by the song (no setVideoId) has no row to hide, but its
+        // videoId still adjusts "which playlists have this song".
+        self.lists.edits.remove(id, &super::undo::items(&taken));
+        taken
+    }
+
+    /// A song unticked in the Add to playlist dialog: out of playlist `id` at once, and
+    /// out of YouTube Music's once the Undo is gone, as rows taken out on its page are.
+    /// The playlist not kept here whole, or the song not in what's kept, it goes by the song.
+    pub(super) fn untick(&mut self, id: String, track: &Track) {
+        let taken = self.take_track_from_playlist(&id, track);
         let seq = self.start_removal(&id, &taken);
         self.toast_undo(tr!("status-removed-playlist"), super::undo::Undo::Removal { id, rows: taken, seq });
     }
 
+    /// Apply the Add to playlist dialog's changes once Done is clicked, with one summary toast.
+    pub(super) fn commit_playlist_picks(&mut self, tracks: &[Track], added: Vec<String>, removed: Vec<String>) {
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        // Single removal with no additions keeps its Undo toast.
+        if added.is_empty() && removed.len() == 1 {
+            if let Some(id) = removed.into_iter().next() {
+                self.untick(id, &tracks[0]);
+            }
+            return;
+        }
+        for id in &added {
+            if tracks.len() == 1 && self.removal_pending(id, &tracks[0].id) {
+                // Ticked again while its untick can be undone: that's the Undo (an add
+                // would find it there and the removal would still go).
+                self.undo();
+            } else {
+                self.done_adds.sent(id, tracks);
+                self.backend.request(Req::AddToPlaylist { playlist_id: id.clone(), tracks: tracks.to_vec(), duplicates: crate::ytm::Duplicates::Ask, done: true });
+            }
+        }
+        for id in &removed {
+            let taken = self.take_track_from_playlist(id, &tracks[0]);
+            let items = super::undo::items(&taken);
+            let seq = self.start_removal(id, &taken);
+            self.backend.request(Req::RemoveFromPlaylist { playlist_id: id.clone(), items, seq });
+        }
+        let msg = match (added.len(), removed.len()) {
+            (a, 0) => tr!("status-added-playlists", count = a as u64),
+            (0, r) => tr!("status-removed-playlists", count = r as u64),
+            _ => tr!("status-playlists-updated").to_owned(),
+        };
+        self.toast(msg);
+    }
+
     /// YouTube Music added none of `tracks`, as some are in the playlist already: the
-    /// listener chooses — add them anyway, skip those, or not.
-    pub(super) fn already_in_playlist(&mut self, playlist_id: String, tracks: Vec<Track>) {
+    /// listener chooses — add them anyway, skip those, or not. `from_done`: the Add to
+    /// playlist dialog's Done sent it, maybe with adds to other playlists, whose
+    /// questions come one by one.
+    pub(super) fn already_in_playlist(&mut self, playlist_id: String, tracks: Vec<Track>, from_done: bool) {
         // Which ones: one song is that song; of more, the ones the copy kept here lists
         // (it may be out of date, so none found names none).
         let duplicates: Vec<String> = match &tracks[..] {
@@ -51,12 +107,16 @@ impl App {
             .map(|c| c.title.clone())
             .or_else(|| self.lists.get(&playlist_id).map(|o| o.c.title.clone()))
             .unwrap_or_default();
-        // Another dialog opened meanwhile stays, and the mini player shows none: the answer
-        // is a toast instead. The Add to playlist dialog gives way to the question for
-        // several songs, which ones are there being the question; for one, it's ticked,
-        // and that says it's there.
+        // Another dialog opened meanwhile stays, and the mini player shows none: Done's
+        // question waits for it to close (even the Add to playlist dialog opened again, with
+        // picks not made yet), and any other answer is a toast. Otherwise the Add to playlist
+        // dialog gives way to the question for several songs, which ones are there being the
+        // question; for one, it's ticked, and that says it's there.
         match &self.dialog {
             None if !self.mini.busy() => self.dialog = Some(Dialog::ConfirmAddDuplicates { playlist_id, playlist_title, tracks, duplicates }),
+            _ if from_done => {
+                self.done_adds.ask_later(Dialog::ConfirmAddDuplicates { playlist_id, playlist_title, tracks, duplicates });
+            }
             Some(Dialog::PickPlaylist { tracks: picked, .. })
                 if picked.len() > 1 && picked.len() == tracks.len() && picked.iter().all(|p| tracks.iter().any(|t| t.id == p.id)) =>
             {
@@ -86,6 +146,13 @@ impl App {
     /// of thing it is ("playlist", "album", "artist"), its name, and where it opens.
     pub(super) fn playing_from(&self) -> Option<(&'static str, String, Target)> {
         let source = self.queue_source.as_ref().filter(|_| !self.queue.plays_elsewhere())?;
+        let (kind, name) = self.source_label_and_name(source)?;
+        Some((kind, name, source.clone()))
+    }
+
+    /// The source's kind word and name, from what's open, was played, or is in the
+    /// sidebar: what the queue's header shows, and what a restart keeps.
+    pub(super) fn source_label_and_name(&self, source: &Target) -> Option<(&'static str, String)> {
         let current = self.current();
         // Played straight from its card: the name came with its songs.
         let played = || self.played_title.as_ref().filter(|(t, _)| t == source).map(|(_, n)| n.clone());
@@ -98,7 +165,8 @@ impl App {
                     let list = self.library.as_ref().map(|l| l.playlists.as_slice()).or(self.sidebar_cache.as_deref()).unwrap_or_default();
                     list.iter().find(|c| matches!(&c.target, Target::Playlist(p) if p == id)).map(|c| c.title.clone())
                 };
-                ("playlist", self.opened(id).map(|o| o.c.title.clone()).or_else(played).or_else(sidebar)?)
+                let opened = self.opened(id);
+                (playlist_label(id, opened.is_some_and(|o| o.c.is_show())), opened.map(|o| o.c.title.clone()).or_else(played).or_else(sidebar)?)
             }
             Target::Album(id) => {
                 let from_song = || current?.album.as_ref().filter(|a| a.id.as_deref() == Some(id.as_str())).map(|a| a.name.clone());
@@ -110,7 +178,7 @@ impl App {
             }
             Target::Song(_) => return None,
         };
-        (!name.trim().is_empty()).then(|| (kind, name, source.clone()))
+        (!name.trim().is_empty()).then_some((kind, name))
     }
 
     /// Load an album or playlist, unless a load of it is under way. `changed`: if one is,
@@ -247,6 +315,9 @@ impl App {
         let keep = self.keep_lists();
         let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
         let Some(arrival) = self.lists.arrived(load, c, more, &keep) else { return };
+        if id == LIBRARY_SONGS {
+            self.hide_removing_songs();
+        }
         if self.page_list() == Some(id.as_str()) {
             self.loading = false;
         }
@@ -275,6 +346,9 @@ impl App {
         let keep = self.keep_lists();
         let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
         let Some(page) = self.lists.page(&id, load, tracks, set_ids, more, &keep) else { return };
+        if id == LIBRARY_SONGS {
+            self.hide_removing_songs();
+        }
         if id == LIKED_MUSIC {
             if page.kept {
                 self.liked.extend(page.tracks.iter().map(|t| t.id.clone()));
@@ -408,11 +482,43 @@ fn same_rows(c: &Collection, tracks: &[Track]) -> bool {
     c.tracks.len() == tracks.len() && c.set_ids.len() == tracks.len() && c.tracks.iter().zip(tracks).all(|(a, b)| a.id == b.id)
 }
 
+/// How long a playlist made here is kept in the library's list when YouTube Music's own
+/// list doesn't have it.
+const MADE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `listed` (the library's playlists) with the ones made here lately (`made`) that it
+/// lacks, newest first, ahead of the listener's other playlists and after Liked Music
+/// and the like. `made` forgets the ones `listed` has by itself, and the old ones.
+/// `listed` is the server's own list: one it lists has its card from the server for
+/// good, so its marker retires here. A copy this app filled in itself (the library's
+/// while a reload is on its way, last launch's sidebar) goes through [`add_made`]
+/// instead — what it holds was put there, not said.
+pub(super) fn keep_made(listed: &mut Vec<Card>, made: &mut Vec<(Card, std::time::Instant)>) {
+    let has = |cards: &[Card], card: &Card| cards.iter().any(|c| c.target == card.target);
+    made.retain(|(card, at)| at.elapsed() < MADE_FOR && !has(listed, card));
+    add_made(listed, made);
+}
+
+/// `listed` with the ones made here lately that it lacks, newest first, ahead of the
+/// listener's other playlists and after Liked Music and the like — only put in, never
+/// a marker retired: the server's list is what acknowledges a playlist, a local copy
+/// of it isn't (one made after the copy filled in would be lost from the interface
+/// when the next server list still lacked it).
+pub(super) fn add_made(listed: &mut Vec<Card>, made: &mut [(Card, std::time::Instant)]) {
+    let has = |cards: &[Card], card: &Card| cards.iter().any(|c| c.target == card.target);
+    let at = listed.iter().position(|c| matches!(&c.target, Target::Playlist(id) if id.starts_with("PL"))).unwrap_or(listed.len());
+    for (card, made_at) in made.iter() {
+        if made_at.elapsed() < MADE_FOR && !has(listed, card) {
+            listed.insert(at, card.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::lists::Lists;
     use super::super::queue::{Entry, Queue, Repeat, Row};
-    use super::{own_row_in, pinned_first, same_rows};
+    use super::{own_row_in, pinned_first, playlist_label, same_rows};
     use crate::backend::Collection;
     use crate::model::{Card, Target, Track};
 
@@ -425,6 +531,14 @@ mod tests {
         // Sorted some other way, the rest keep that order.
         assert_eq!(pinned_first(&pinned, &cards, [2, 1, 0, 3]), [3, 1, 2, 0]);
         assert_eq!(pinned_first(&[], &cards, 0..4), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_podcast_plays_from_a_podcast_before_its_page_opens() {
+        // After a restart nothing is open: the saved id alone says it's a show.
+        assert_eq!(playlist_label("MPSPPL123", false), "podcast");
+        assert_eq!(playlist_label("PL123", false), "playlist");
+        assert_eq!(playlist_label("PL123", true), "podcast");
     }
 
     fn track(id: &str) -> Track {
@@ -446,6 +560,7 @@ mod tests {
             count: Some(rows.len() as u64),
             owned,
             sorts: Vec::new(),
+            suggestions_token: None,
         }
     }
 
@@ -518,5 +633,61 @@ mod tests {
         assert!(same_rows(&c, &c.tracks));
         assert!(!same_rows(&c, &c.tracks[1..]));
         assert!(!same_rows(&c, &[track("y"), track("x"), track("x")]));
+    }
+
+    #[test]
+    fn a_playlist_made_here_stays_listed_until_the_library_has_it() {
+        use super::{MADE_FOR, add_made, keep_made};
+        use std::time::{Duration, Instant};
+        let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None };
+        let ids = |cards: &[Card]| cards.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
+        // A library loaded before YouTube Music lists them: both are put in, the newer
+        // first, after Liked Music.
+        let mut made = vec![(card("PLa"), Instant::now()), (card("PLb"), Instant::now())];
+        let mut listed = vec![card("LM"), card("PLold")];
+        keep_made(&mut listed, &mut made);
+        assert_eq!(ids(&listed), ["LM", "PLb", "PLa", "PLold"]);
+        assert_eq!(made.len(), 2);
+        // Putting them in again doesn't double them (a copy filled in here takes the
+        // insertions only — the server's list is what retires a marker).
+        add_made(&mut listed, &mut made);
+        assert_eq!(ids(&listed), ["LM", "PLb", "PLa", "PLold"]);
+        assert_eq!(made.len(), 2, "a local copy retires no marker");
+        // Once the library lists one itself, its own card is the one shown.
+        let mut made = vec![(card("PLa"), Instant::now())];
+        let mut listed = vec![card("LM"), card("PLa"), card("PLold")];
+        keep_made(&mut listed, &mut made);
+        assert_eq!(ids(&listed), ["LM", "PLa", "PLold"]);
+        assert!(made.is_empty());
+        // One it never lists (deleted elsewhere, say) is let go after a while.
+        let Some(long_ago) = Instant::now().checked_sub(MADE_FOR + Duration::from_secs(1)) else { return };
+        let mut made = vec![(card("PLa"), long_ago)];
+        let mut listed = vec![card("LM")];
+        keep_made(&mut listed, &mut made);
+        assert_eq!(ids(&listed), ["LM"]);
+        assert!(made.is_empty());
+    }
+
+    #[test]
+    fn a_copy_this_app_filled_in_never_retires_a_marker() {
+        use super::add_made;
+        use std::time::Instant;
+        let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Playlist(id.into()), round: false, links: Vec::new(), album: None };
+        let ids = |cards: &[Card]| cards.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
+        // Create A, then B before the server lists either: B's insertion must not take
+        // A's marker — the server's next list still lacking A would drop it otherwise.
+        let mut made = vec![(card("PLa"), Instant::now())];
+        let mut listed = vec![card("LM")];
+        add_made(&mut listed, &mut made);
+        assert_eq!(ids(&listed), ["LM", "PLa"]);
+        made.push((card("PLb"), Instant::now()));
+        add_made(&mut listed, &mut made);
+        assert_eq!(ids(&listed), ["LM", "PLb", "PLa"]);
+        assert_eq!(made.len(), 2, "the copy's own insertions retire nothing");
+        // The server's list still lacking both: both stay in, A's marker included.
+        let mut server = vec![card("LM")];
+        super::keep_made(&mut server, &mut made);
+        assert_eq!(ids(&server), ["LM", "PLb", "PLa"]);
+        assert_eq!(made.len(), 2);
     }
 }

@@ -21,6 +21,7 @@
 //! `ui::integrations::tray_window`), and recovery never depends on the icon alone:
 //! launching the app again (or `--show`) shows the window regardless.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -43,6 +44,7 @@ pub enum Cmd {
 }
 
 static PENDING: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
+static INTERACTING: AtomicBool = AtomicBool::new(false);
 
 /// How soon a second click makes a double-click: the system's on Windows, macOS's default there.
 pub fn double_click_time() -> std::time::Duration {
@@ -104,8 +106,12 @@ impl Tray {
         HANDLERS.call_once(|| {
             let w = wake.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                    push(Cmd::Click(std::time::Instant::now()), &w);
+                match e {
+                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
+                        push(Cmd::Click(std::time::Instant::now()), &w);
+                    }
+                    TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. } => interact(&w),
+                    _ => {}
                 }
             }));
             MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {
@@ -450,13 +456,29 @@ mod gtk_thread {
 }
 
 fn push(cmd: Cmd, wake: &impl Fn()) {
+    INTERACTING.store(true, Ordering::Relaxed);
     PENDING.lock().unwrap().push(cmd);
+    wake();
+}
+
+fn interact(wake: &impl Fn()) {
+    INTERACTING.store(true, Ordering::Relaxed);
     wake();
 }
 
 /// Clicks since the last call.
 pub fn take() -> Vec<Cmd> {
     std::mem::take(&mut *PENDING.lock().unwrap())
+}
+
+/// The UI may be losing focus because a tray icon or menu is being used.
+pub fn interacting() -> bool {
+    INTERACTING.load(Ordering::Relaxed)
+}
+
+/// The frame that saw the tray interaction has now handled focus and tray commands.
+pub fn finish_interaction() {
+    INTERACTING.store(false, Ordering::Relaxed);
 }
 
 #[cfg(test)]

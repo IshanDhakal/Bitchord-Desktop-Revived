@@ -62,6 +62,13 @@ impl App {
                 self.queue_list = None;
                 self.play_list(tracks, 0);
             }
+            Action::PlayAll(tracks) => {
+                self.queue_source = None;
+                self.queue_list = None;
+                // A radio still on its way was for the queue this replaces, even if its song is in it.
+                self.radio_pending = false;
+                self.play_list(tracks, 0);
+            }
             // In a locked party the only permitted list play is the room's current song:
             // that's a pause/resume toggle, not a queue replacement.
             Action::PlayRows(entries, i, _) if self.jam.locked() && entries.get(i).is_some_and(|e| self.playing_song().is(&e.track.id)) => self.toggle(),
@@ -256,6 +263,26 @@ impl App {
                     self.prefetch_next();
                 }
             }
+            Action::QueueRemoveMany(rows) => {
+                // The steered phone's own queue, as one removal per row: the link protocol
+                // can remove a row on it, but not many at once.
+                if let Some(remote) = self.steered() {
+                    if self.is_connect_remote() {
+                        self.toast("Queue editing isn't supported while playing on your phone.");
+                    } else {
+                        for row in &rows {
+                            if let Some(spot) = steer_spot(&remote, *row) {
+                                self.connect.link.remote_queue("remove", spot);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(saved) = self.queue.remove_many(&rows) {
+                    self.toast_undo(tr!("status-removed-queue"), Undo::Queue(saved));
+                    self.prefetch_next();
+                }
+            }
             Action::QueueNext(i) => {
                 // A steered phone's up next is its own queue, mirrored here: the link
                 // protocol can jump or remove a row on it, but not reorder one, so the
@@ -365,6 +392,15 @@ impl App {
                 }
                 self.send_rating_edit(Req::LikeMany { video_ids: tracks.into_iter().map(|t| t.id).collect(), like });
             }
+            Action::Hide(id, hide) => {
+                // A hidden song staged to follow gapless is dropped (`sync_staged`).
+                let hidden = std::sync::Arc::make_mut(&mut self.hidden_tracks);
+                if hide {
+                    hidden.insert(id);
+                } else {
+                    hidden.remove(&id);
+                }
+            }
             Action::Share(target) => {
                 self.share_pending = Some(share_url(&target));
                 self.toast(tr!("status-link-copied"));
@@ -384,6 +420,7 @@ impl App {
             Action::DownloadMany(target, title, tracks) => {
                 self.backend.request(Req::DownloadMany { target, title, tracks, confirmed: false });
             }
+            Action::ExportPlaylist { id, title, format } => self.backend.request(Req::ExportPlaylist { id, title, format }),
             Action::DeleteDownload(t) => self.backend.request(Req::Delete { track: t }),
             Action::CancelDownload(key) => self.backend.cancel_downloads(&key),
             Action::AddToPlaylist(tracks) => {
@@ -428,6 +465,7 @@ impl App {
                     });
                 }
             }
+            Action::PreviewAlbumCover(thumbs) => self.dialog = Some(Dialog::AlbumCover(super::dialogs::AlbumCover::new(thumbs))),
             Action::SortPlaylist(id, actions) => {
                 self.sorting.insert(id.clone(), super::lists::SortWait::new(actions.clone()));
                 self.backend.request(Req::SortPlaylist { id, actions });
@@ -446,10 +484,21 @@ impl App {
             Action::SaveToLibrary(target, save) => {
                 if !self.logged_in {
                     self.toast(tr!("status-sign-in-save"));
+                } else if !save {
+                    self.remove_from_library_soon(target);
+                } else if self.removing_from_library(&target) {
+                    self.undo();
+                } else if self.save_again_after_removal(&target) {
+                    // Its removal is on its way: shown saved now, and saved once that's answered.
                 } else {
-                    self.backend.request(Req::SaveToLibrary { target, save });
+                    // Not shown as being removed any more (a removal this app no longer keeps).
+                    if let Target::Song(t) = &target {
+                        super::saved::set_removing_song(&t.id, false);
+                    }
+                    self.backend.request(Req::SaveToLibrary { target, save: true });
                 }
             }
+            Action::SpeedDial(target, pin) => self.backend.request(Req::SpeedDial { target, pin }),
             Action::Subscribe(on) => {
                 if !self.logged_in {
                     self.toast(tr!("status-sign-in-subscribe"));
@@ -468,7 +517,12 @@ impl App {
                     self.np_open = open;
                 }
             }
-            Action::Mini(on) => self.mini.request(on),
+            Action::Mini(on) => {
+                self.focus_mini_active = false;
+                self.focus_mini_interacted = false;
+                self.focus_mini_switch_at = None;
+                self.mini.request(on);
+            }
             Action::RevertQuality => {
                 // Mark the playing stream's id (a song version differs from the listed id)
                 // so resolve skips hi-res for it, then replay at the same position.
@@ -526,7 +580,7 @@ impl App {
         // and the playlist reloads when it confirms.
         c.remove_rows(rows);
         log::debug!("list {playlist}: removing {} entries", items.len());
-        self.lists.edits.remove(&playlist, items.iter().map(|(_, set)| set.clone()));
+        self.lists.edits.remove(&playlist, &items);
         // Picks are by row number, and only the open playlist's rows were picked.
         if self.page_list() == Some(playlist.as_str()) {
             self.selection.clear();
@@ -665,19 +719,47 @@ impl App {
         palette::shortcut(self, ctx);
         let keys = &self.keybinds.bindings;
         use keybinds::Cmd;
-        let (space, back, fwd, next, prev, seek_bwd, seek_fwd, lyr, queue, np, full, search, vol_up, vol_down, mute, mini) = (
+        // Whether something is in front of the player: the palette, a menu, a dialog,
+        // or the backup-stream prompt (counted from the frame it opens, before egui
+        // has its modal layer).
+        let covered = player_covered(self.palette.is_open(), modal_open, backup_prompt_open);
+        // N, and 0 to 9, pressed on their own (#1059): now playing open or shut, and
+        // a jump to that tenth of the song — with the same guards ← and → have, so
+        // not while typing and not with something in front of the player.
+        let bare = ctx.input(|i| bare_keys(&i.events, ctx.egui_wants_keyboard_input(), covered));
+        // A combination set to the bare key itself (TogglePlay=N, Mute=5) owns the
+        // press — saved bindings too — so its alias stands down, or one press would do
+        // both of them.
+        let bare = BareKeys {
+            now_playing: bare.now_playing && !keys.owns_bare(egui::Key::N),
+            tenth: bare.tenth.filter(|t| !keys.owns_bare(DIGITS[usize::from(*t)])),
+        };
+        // Shift+N / Shift+P join the rebindable pair as extra triggers (#834): once
+        // per press, and never while a text box or other widget has the focus.
+        let shift_key = |key: egui::Key| {
+            !ctx.text_edit_focused()
+                && ctx.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. }
+                            if *k == key && m.shift && !m.ctrl && !m.alt && !m.command)
+                    })
+                })
+        };
+        let (space, back, fwd, next, prev, seek_bwd, seek_fwd, lyr, queue, np, full, search, vol_up, vol_down, mute, mini, switch_device) = (
             keys.matches(Cmd::TogglePlay, ctx),
             keys.matches(Cmd::Back, ctx) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)),
             keys.matches(Cmd::Forward, ctx) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2)),
-            keys.matches(Cmd::Next, ctx),
-            keys.matches(Cmd::Prev, ctx),
+            keys.matches(Cmd::Next, ctx) || shift_key(egui::Key::N),
+            keys.matches(Cmd::Prev, ctx) || shift_key(egui::Key::P),
             keys.matches(Cmd::SeekBackward, ctx),
             keys.matches(Cmd::SeekForward, ctx),
             // Once per press, like the toggles below: L and Q flip their panel, and
             // holding the key doesn't flip back and forth.
             keys.matches_once(Cmd::Lyrics, ctx),
             keys.matches_once(Cmd::Queue, ctx),
-            keys.matches(Cmd::NowPlaying, ctx),
+            // The rebindable Now playing key, and N on its own beside it: N opens or
+            // shuts it on the panel it was last on. Shift+N stays the next song.
+            keys.matches(Cmd::NowPlaying, ctx) || bare.now_playing,
             keys.matches(Cmd::FullScreen, ctx) || ctx.input(|i| i.key_pressed(egui::Key::F11)),
             keys.matches(Cmd::Search, ctx),
             keys.matches(Cmd::VolumeUp, ctx),
@@ -685,6 +767,7 @@ impl App {
             // Once per press: holding it doesn't flip back and forth.
             keys.matches_once(Cmd::Mute, ctx),
             keys.matches_once(Cmd::MiniPlayer, ctx),
+            keys.matches_once(Cmd::SwitchDevice, ctx),
         );
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         // Quits for real, with Close to tray on too: GNOME has no tray to quit from (#143).
@@ -699,6 +782,9 @@ impl App {
         }
         if mini {
             self.actions.push(Action::Mini(!self.mini.target()));
+        }
+        if switch_device {
+            self.toggle_pinned_device();
         }
         // The mini player has no pages or now playing to go to, nor does a window on
         // its way back until it's there.
@@ -729,13 +815,11 @@ impl App {
         if queue {
             self.toggle_queue();
         }
-        // F opens and closes the now playing view; Shift+F is the player full screen
-        // (opening now playing first when it isn't up, since the full screen is its view).
+        // F (or N on its own) opens and closes the now playing view, on the panel it
+        // was last on; Shift+F is the player full screen (opening now playing first
+        // when it isn't up, since the full screen is its view).
         if np && self.current().is_some() {
-            self.np_open = !self.np_open;
-            if self.fullscreen && !self.np_open {
-                self.set_fullscreen(ctx, false);
-            }
+            self.toggle_now_playing(ctx);
         }
         if full && self.current().is_some() {
             self.toggle_fullscreen(ctx);
@@ -779,6 +863,9 @@ impl App {
                     }
                     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 }
+            } else if self.queue.sel.on && self.queue_shown() {
+                // Picking in the queue: its Esc, not the panel behind the picks.
+                self.queue.sel.clear();
             } else {
                 self.np_open = false;
             }
@@ -786,6 +873,10 @@ impl App {
         // Seek steps five seconds either way, and holding the key keeps stepping, a
         // key's repeats counting as presses. Keys a text box or slider wants stay with
         // it (`matches` leaves those alone), and without a song there's nothing to seek.
+        // 0 to 9: straight to that tenth of the song, as a click on the seek bar would.
+        if let Some(tenth) = bare.tenth {
+            self.seek_to_tenth(ctx, tenth);
+        }
         if self.current().is_some() && (seek_bwd || seek_fwd) {
             let at = self.audio.status.position().as_secs_f32() + if seek_fwd { 5.0 } else { -5.0 };
             self.seek_to(Duration::from_secs_f32(at.max(0.0)));
@@ -799,6 +890,38 @@ impl App {
         if mute {
             super::shell::toggle_mute(self, ctx);
         }
+    }
+
+    /// Plays on `to` from now on, `name` saying which it is while it isn't found.
+    pub(super) fn set_destination(&mut self, to: crate::destination::Destination, name: String) {
+        self.audio.send(crate::audio::AudioCmd::SetDestination(to.clone()));
+        self.destination = to;
+        self.destination_name = name;
+    }
+
+    /// The keyboard shortcut for it (Settings > Keyboard shortcuts): jump between the two
+    /// pinned devices. The pin the app isn't playing through wins. A pinned card that isn't
+    /// connected is still picked, as in Play on, and the system's default plays until it's
+    /// back: the toast says so rather than that it's playing there.
+    pub(super) fn toggle_pinned_device(&mut self) {
+        use crate::destination::Destination;
+        let Some((to, name)) = next_pin(&self.destination, self.pinned_a.clone(), self.pinned_b.clone()) else {
+            return;
+        };
+        let said = match &to {
+            Destination::Local(Some(id)) => {
+                // Listed as Play on lists them, around the device playing, so its label
+                // finds this one too.
+                self.output_devices = crate::audio::output_devices(Some(id));
+                super::pages::card_label(id, &name, &self.output_devices)
+            }
+            _ => Ok(name.clone()),
+        };
+        self.set_destination(to, name);
+        self.toast(match said {
+            Ok(name) => crate::tr!("settings-playing-on", name = name.as_str()),
+            Err(missing) => missing,
+        });
     }
 
     /// Now playing on its lyrics, or, on them already, on its art (L and the lyrics button).
@@ -906,6 +1029,24 @@ impl App {
     pub(super) fn click_replays(&self) -> bool {
         !super::queue::pauses_in(self.page_queue_list().as_ref(), self.queue_list.as_ref(), self.queue.plays_elsewhere())
     }
+
+    /// Now playing open or shut (N), on the panel it was last on. Full screen goes with it.
+    pub(super) fn toggle_now_playing(&mut self, ctx: &egui::Context) {
+        (self.np_open, self.np_tab) = now_playing_toggled(self.np_open, self.np_tab, self.current().is_some());
+        if self.fullscreen && !self.np_open {
+            self.set_fullscreen(ctx, false);
+        }
+    }
+}
+
+/// The song a song row's click would play, for choosing a transfer match with it instead
+/// (`Rows::play`). Only rows ask: a page's Play, Resume and Radio pills, a menu's Start
+/// radio and the like still play while a match is being chosen.
+pub(super) fn picked_track(a: &Action) -> Option<Track> {
+    match a {
+        Action::Play(tracks, i) => tracks.get(*i).cloned(),
+        _ => None,
+    }
 }
 
 fn share_url(target: &Target) -> String {
@@ -916,6 +1057,74 @@ fn share_url(target: &Target) -> String {
         Target::Artist(id) => format!("https://music.youtube.com/channel/{id}"),
     }
 }
+
+/// N, and 0 to 9, pressed on their own: now playing open or shut, and a jump to that
+/// tenth of the song.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct BareKeys {
+    pub now_playing: bool,
+    pub tenth: Option<u8>,
+}
+
+/// The digit keys, by the tenth each jumps to.
+const DIGITS: [egui::Key; 10] = [egui::Key::Num0, egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
+
+/// Whether something is in front of the player: the palette, a menu or dialog, or the
+/// backup-stream prompt (counted from its first frame, before egui has its modal layer).
+pub(super) fn player_covered(palette_open: bool, modal_open: bool, backup_prompt_open: bool) -> bool {
+    palette_open || modal_open || backup_prompt_open
+}
+
+/// The bare N and digit presses in `events`: none with Ctrl, Alt, Shift or Cmd (Shift+N is
+/// the next song, Ctrl+0 the zoom), none repeating from a key held down. None while
+/// `typing` (a text box, or any widget with the keyboard focus, as for Space, L and Q) or
+/// while something `covered` the player (a menu, a dialog or the palette, as for ← and →).
+/// The top row and the number pad both come as `Num0` to `Num9`.
+pub(super) fn bare_keys(events: &[egui::Event], typing: bool, covered: bool) -> BareKeys {
+    use egui::Key;
+    let mut keys = BareKeys::default();
+    if typing || covered {
+        return keys;
+    }
+    for e in events {
+        let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e else { continue };
+        if !modifiers.is_none() {
+            continue;
+        }
+        let tenth = match key {
+            Key::N => {
+                keys.now_playing = true;
+                continue;
+            }
+            Key::Num0 => 0,
+            Key::Num1 => 1,
+            Key::Num2 => 2,
+            Key::Num3 => 3,
+            Key::Num4 => 4,
+            Key::Num5 => 5,
+            Key::Num6 => 6,
+            Key::Num7 => 7,
+            Key::Num8 => 8,
+            Key::Num9 => 9,
+            _ => continue,
+        };
+        // The last one pressed this frame.
+        keys.tenth = Some(tenth);
+    }
+    keys
+}
+
+/// Where a jump to `tenth` (0 to 9) of a `total` seconds long song lands: none for a song
+/// whose length isn't known.
+pub(super) fn tenth_of(tenth: u8, total: f32) -> Option<f32> {
+    (tenth <= 9 && total.is_finite() && total > 0.0).then(|| total * f32::from(tenth) / 10.0)
+}
+
+/// Now playing after N: shut if open, open if a song is on, on the same panel either way.
+fn now_playing_toggled(open: bool, tab: NpTab, song: bool) -> (bool, NpTab) {
+    (!open && song, tab)
+}
+
 
 /// Subscribing and unsubscribing from artist pages: one at a time, and what each settled,
 /// so an artist page asked for before a change can't undo it.
@@ -957,6 +1166,133 @@ impl Subscriptions {
             (_, Some(&(on, at))) if asked < at => on,
             _ => says,
         }
+    }
+}
+
+#[cfg(test)]
+mod bare_key_tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn bare(key: Key) -> Event {
+        press(key, Modifiers::NONE)
+    }
+
+    #[test]
+    fn n_on_its_own_toggles_now_playing() {
+        assert_eq!(bare_keys(&[bare(Key::N)], false, false), BareKeys { now_playing: true, tenth: None });
+        // Released, or held down: nothing more.
+        let release = Event::Key { key: Key::N, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
+        let held = Event::Key { key: Key::N, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE };
+        assert_eq!(bare_keys(&[release, held], false, false), BareKeys::default());
+    }
+
+    #[test]
+    fn shift_n_stays_the_next_song() {
+        for m in [Modifiers::SHIFT, Modifiers::CTRL, Modifiers::ALT, Modifiers::COMMAND, Modifiers::MAC_CMD] {
+            assert_eq!(bare_keys(&[press(Key::N, m)], false, false), BareKeys::default(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn now_playing_keeps_its_panel() {
+        for tab in [NpTab::Lyrics, NpTab::UpNext, NpTab::Comments, NpTab::Art] {
+            let (open, kept) = now_playing_toggled(false, tab, true);
+            assert!(open);
+            assert!(kept == tab);
+            let (open, kept) = now_playing_toggled(true, tab, true);
+            assert!(!open);
+            assert!(kept == tab);
+        }
+        // Nothing to show: it doesn't open, and shuts if it was left open.
+        assert!(!now_playing_toggled(false, NpTab::Art, false).0);
+        assert!(!now_playing_toggled(true, NpTab::Art, false).0);
+    }
+
+    #[test]
+    fn digits_jump_to_their_tenth() {
+        let keys = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        for (n, key) in keys.into_iter().enumerate() {
+            let tenth = bare_keys(&[bare(key)], false, false).tenth;
+            assert_eq!(tenth, Some(n as u8));
+            assert_eq!(tenth_of(n as u8, 200.0), Some(20.0 * n as f32));
+        }
+        assert_eq!(tenth_of(0, 200.0), Some(0.0));
+        assert_eq!(tenth_of(5, 245.0), Some(122.5));
+        assert_eq!(tenth_of(9, 245.0), Some(220.5));
+        // The last pressed this frame wins.
+        assert_eq!(bare_keys(&[bare(Key::Num3), bare(Key::Num7)], false, false).tenth, Some(7));
+    }
+
+    #[test]
+    fn digits_with_a_modifier_do_nothing() {
+        // Ctrl+0 is the zoom's; Shift+1 is "!" on many layouts.
+        for m in [Modifiers::SHIFT, Modifiers::CTRL, Modifiers::ALT, Modifiers::COMMAND] {
+            assert_eq!(bare_keys(&[press(Key::Num0, m), press(Key::Num5, m)], false, false), BareKeys::default(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn no_jump_without_a_length() {
+        assert_eq!(tenth_of(5, 0.0), None);
+        assert_eq!(tenth_of(5, -1.0), None);
+        assert_eq!(tenth_of(5, f32::NAN), None);
+        assert_eq!(tenth_of(5, f32::INFINITY), None);
+        assert_eq!(tenth_of(10, 200.0), None);
+    }
+
+    #[test]
+    fn nothing_while_typing_or_covered() {
+        let events = [bare(Key::N), bare(Key::Num5)];
+        assert_eq!(bare_keys(&events, true, false), BareKeys::default());
+        assert_eq!(bare_keys(&events, false, true), BareKeys::default());
+        assert_eq!(bare_keys(&events, true, true), BareKeys::default());
+    }
+
+    /// The backup-stream prompt covers the player on its own, before egui has a modal layer.
+    #[test]
+    fn backup_prompt_covers_the_player() {
+        let events = [bare(Key::N), bare(Key::Num0), bare(Key::Num9)];
+        assert!(!player_covered(false, false, false));
+        assert_ne!(bare_keys(&events, false, player_covered(false, false, false)), BareKeys::default());
+        assert!(player_covered(false, false, true));
+        assert_eq!(bare_keys(&events, false, player_covered(false, false, true)), BareKeys::default());
+        assert!(player_covered(true, false, false));
+        assert!(player_covered(false, true, false));
+    }
+
+    /// The guards as `shortcuts` takes them from egui: a focused text box is typing, and
+    /// an open modal covers the player.
+    #[test]
+    fn egui_reports_the_guards() {
+        let ctx = egui::Context::default();
+        let typing = |ctx: &egui::Context| ctx.egui_wants_keyboard_input();
+        let covered = |ctx: &egui::Context| egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some();
+        let mut text = String::new();
+        let mut frame = |modal: bool| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let r = ui.text_edit_singleline(&mut text);
+                if !modal {
+                    r.request_focus();
+                } else {
+                    r.surrender_focus();
+                    egui::Modal::new(egui::Id::unique("test-modal")).show(ui.ctx(), |ui| ui.label("modal"));
+                }
+            });
+            out.textures_delta.clear();
+        };
+        frame(false);
+        frame(false);
+        assert!(typing(&ctx), "a focused text box");
+        assert_eq!(bare_keys(&[bare(Key::N), bare(Key::Num1)], typing(&ctx), covered(&ctx)), BareKeys::default());
+        frame(true);
+        frame(true);
+        assert!(covered(&ctx), "an open modal");
+        assert_eq!(bare_keys(&[bare(Key::N), bare(Key::Num1)], typing(&ctx), covered(&ctx)), BareKeys::default());
     }
 }
 
@@ -1031,5 +1367,55 @@ mod share_tests {
         assert_eq!(share_url(&Target::Playlist("MPSPPL123".into())), "https://music.youtube.com/playlist?list=PL123");
         assert_eq!(share_url(&Target::Album("MPRE123".into())), "https://music.youtube.com/browse/MPRE123");
         assert_eq!(share_url(&Target::Artist("UC123".into())), "https://music.youtube.com/channel/UC123");
+    }
+}
+
+#[cfg(test)]
+mod transfer_pick_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_that_plays_a_song_names_it_for_the_match() {
+        let track = |id: &str| Track { id: id.into(), ..Track::default() };
+        let t = track("abc123");
+        assert_eq!(picked_track(&Action::Play(vec![track("x"), t.clone()], 1)).unwrap().id, "abc123");
+        // No one song: a radio, an empty list, a whole album, a card opened, a page, no song.
+        assert_eq!(picked_track(&Action::Radio(t.clone())), None);
+        assert_eq!(picked_track(&Action::Play(vec![], 0)), None);
+        assert_eq!(picked_track(&Action::PlayCollection(Target::Album("MPRE123".into()), false)), None);
+        assert_eq!(picked_track(&Action::Open(Target::Song(t))), None);
+        assert_eq!(picked_track(&Action::Go(Page::Transfer)), None);
+    }
+}
+
+/// The pinned device a switch goes to: the one the app isn't playing through. With one
+/// pin or none, or the same device pinned twice, there is nowhere to go.
+fn next_pin(current: &crate::destination::Destination, a: Option<super::Pin>, b: Option<super::Pin>) -> Option<super::Pin> {
+    let (Some(a), Some(b)) = (a, b) else { return None };
+    if a.0 == b.0 {
+        return None;
+    }
+    if *current == a.0 { Some(b) } else { Some(a) }
+}
+
+#[cfg(test)]
+mod pinned_device_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_lands_on_the_pin_not_playing() {
+        use crate::destination::Destination;
+        let card = |id: &str| (Destination::Local(Some(id.to_owned())), id.to_owned());
+        let (a, b) = (card("a"), card("b"));
+        // Playing through A: to B. Playing through B, or the system's default: to A.
+        assert_eq!(next_pin(&Destination::Local(Some("a".into())), Some(a.clone()), Some(b.clone())).map(|(d, _)| d), Some(Destination::Local(Some("b".into()))));
+        assert_eq!(next_pin(&Destination::Local(Some("b".into())), Some(a.clone()), Some(b.clone())).map(|(d, _)| d), Some(Destination::Local(Some("a".into()))));
+        assert_eq!(next_pin(&Destination::Local(None), Some(a.clone()), Some(b.clone())).map(|(d, _)| d), Some(Destination::Local(Some("a".into()))));
+        // One pin or none: nowhere to go.
+        assert_eq!(next_pin(&Destination::Local(None), Some(a.clone()), None), None);
+        assert_eq!(next_pin(&Destination::Local(None), None, None), None);
+        // The same card pinned twice, as saved by hand: nowhere to go either.
+        assert_eq!(next_pin(&Destination::Local(Some("a".into())), Some(a.clone()), Some(a.clone())), None);
+        assert_eq!(next_pin(&Destination::Local(None), Some(a.clone()), Some((a.0.clone(), "other name".into()))), None);
     }
 }

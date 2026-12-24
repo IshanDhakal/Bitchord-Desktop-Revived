@@ -1784,6 +1784,8 @@ fn mix_ms(status: &AudioStatus, length: Option<Duration>, automix: bool) -> u32 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Normalize {
     Off,
+    /// -11 LUFS, like Spotify's Loud: 3 dB above Normal, for noisy places.
+    Loud,
     /// YouTube's (and Spotify's) -14 LUFS.
     #[default]
     Normal,
@@ -1792,11 +1794,12 @@ pub enum Normalize {
 }
 
 impl Normalize {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Normal, Self::Quiet];
+    pub const ALL: [Self; 4] = [Self::Off, Self::Loud, Self::Normal, Self::Quiet];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => tr!("ui-off"),
+            Self::Loud => tr!("ui-loud"),
             Self::Normal => tr!("ui-normal"),
             Self::Quiet => tr!("ui-quiet"),
         }
@@ -1806,6 +1809,7 @@ impl Normalize {
     pub fn key(self) -> &'static str {
         match self {
             Self::Off => "0",
+            Self::Loud => "loud",
             Self::Normal => "1",
             Self::Quiet => "quiet",
         }
@@ -1821,7 +1825,11 @@ impl Normalize {
 
     /// The level, in dB from YouTube's -14 LUFS target.
     fn offset_db(self) -> f32 {
-        if self == Self::Quiet { -5.0 } else { 0.0 }
+        match self {
+            Self::Loud => 3.0,
+            Self::Off | Self::Normal => 0.0,
+            Self::Quiet => -5.0,
+        }
     }
 }
 
@@ -1884,7 +1892,7 @@ fn cpal_device_name(device: &rodio::cpal::Device) -> String {
     device
         .description()
         .ok()
-        .map(|desc| desc.extended().first().cloned().unwrap_or_else(|| desc.name().to_owned()))
+        .map(|desc| desc.extended().next().unwrap_or(desc.name()).to_owned())
         .unwrap_or_else(|| tr!("settings-system-default").to_owned())
 }
 
@@ -2461,15 +2469,29 @@ impl Output {
         self.device = None;
         status.remote_gone();
         let report = self.reporter(tx);
+        // One that plays on is only logged, and not each time: a buffer can come late many
+        // times a second.
+        let mut glitch: Option<(Instant, u32)> = None;
         let Some(device) = target(card(&self.destination)) else {
             self.sync_mode_flags(status);
             return false;
         };
         let id = device_id(&device);
         let name = cpal_device_name(&device);
-        let on_error = move |e: rodio::cpal::StreamError| {
-            log::warn!("audio: output device error: {e}");
-            report();
+        let on_error = move |e: rodio::cpal::Error| {
+            if stream_ended(e.kind()) {
+                log::warn!("audio: output device error: {e}");
+                report();
+                return;
+            }
+            match &mut glitch {
+                Some((logged, more)) if logged.elapsed() < GLITCH_LOG_EVERY => *more += 1,
+                _ => {
+                    let more = glitch.map_or(0, |(_, more)| more);
+                    log::warn!("audio: output device glitch, playing on: {e} ({more} more since the last one logged)");
+                    glitch = Some((Instant::now(), 0));
+                }
+            }
         };
         // A device that defaults to more than two channels (a headset's virtual surround
         // output, say) is opened as stereo: the system mixer spreads it across the speakers
@@ -3011,20 +3033,58 @@ fn card(destination: &Destination) -> Option<&str> {
     }
 }
 
+/// How often at most an error the stream plays through is logged.
+const GLITCH_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether a stream that reports an error of this kind is over, so that its device is to
+/// be opened again (`DeviceLost`), as against one it plays through. Opening the device
+/// again for those can bring the same error straight back, over and over, with nothing
+/// heard (#1066).
+fn stream_ended(kind: rodio::cpal::ErrorKind) -> bool {
+    use rodio::cpal::ErrorKind as K;
+    match kind {
+        // A buffer came late: the stream is set going again where that's needed (ALSA) and
+        // plays on.
+        K::Xrun => false,
+        // The audio thread got no real-time priority: it plays all the same.
+        K::RealtimeDenied => false,
+        // The default output changed and the stream moved to the new one by itself (macOS):
+        // `default_changed` sees the new default and opens it.
+        K::DeviceChanged => false,
+        // The device is gone, or the stream has to be built again (the default output or
+        // the sample rate changed): nothing more plays on this one.
+        K::DeviceNotAvailable | K::StreamInvalidated => true,
+        // What the system's audio answered with while playing. Windows ends the stream on
+        // any of these, and where it's left going (ALSA) nothing says it still plays.
+        K::BackendError | K::DeviceBusy | K::HostUnavailable | K::PermissionDenied | K::ResourceExhausted => true,
+        K::InvalidInput | K::UnsupportedConfig | K::UnsupportedOperation | K::Other => true,
+        // A kind added since: opened again, as every error was.
+        _ => true,
+    }
+}
+
 /// The picked device if it's connected, else the system default.
 fn target(preferred: Option<&str>) -> Option<rodio::cpal::Device> {
     let host = rodio::cpal::default_host();
-    if let Some(want) = preferred
-        && let Some(d) = host.output_devices().ok().and_then(|mut all| all.find(|d| device_id(d).is_some_and(|i| device_id_matches(Some(&i), Some(want)))))
-    {
+    let find = |want: &str| host.output_devices().ok().and_then(|mut all| all.find(|d| device_id(d).is_some_and(|i| device_id_matches(Some(&i), Some(want)))));
+    if let Some(d) = preferred.and_then(find) {
         return Some(d);
     }
     // Only ALSA's default can point at an output that can't open (`hw:0` where the sound
     // server's ALSA plugin isn't set as the default). Other systems' default is what they
-    // play on, so it's kept even while it fails, as before. (By the host's id: a device's
-    // `id` leaks a string on Windows.)
-    if host.id().name() != "Alsa" {
-        return host.default_output_device();
+    // play on, so it's kept even while it fails, as before. (By the host's name, as the
+    // id for ALSA is only there on Linux.)
+    if !host.id().name().eq_ignore_ascii_case("alsa") {
+        let default = host.default_output_device()?;
+        // On Windows cpal's default isn't an output but stands for whichever is the default
+        // now, and a stream on it is over (as when its device goes, which pauses) as soon as
+        // another becomes the default: headphones connecting would pause the music. The
+        // output itself is opened, and `default_changed` follows the default.
+        #[cfg(windows)]
+        if let Some(d) = device_id(&default).and_then(|id| find(&id)) {
+            return Some(d);
+        }
+        return Some(default);
     }
     let default = Pcm::new(host.default_output_device()?)?;
     let stand_ins = || {
@@ -3153,32 +3213,26 @@ fn stand_in_rank(id: &str) -> Option<u8> {
     }
 }
 
-/// cpal's id of `d`, as settings keep the device picked. On Windows cpal 0.17 leaks the
-/// string the system gives it for each one it's asked (cpal#1389, fixed after 0.17), and
-/// `default_changed` asks every second while music plays: there each device's id is asked
-/// once and kept, and found again by comparing devices, which frees theirs.
+/// cpal's id of `d`, as settings keep the device picked. On Windows cpal leaks the string
+/// the system gives it for each one it's asked (cpal#1389, still so in 0.18.2), and
+/// `default_changed` asks every second while music plays: there the system is asked
+/// itself, and its string freed. (Keeping each device's id instead no longer does: cpal's
+/// default there is one device whichever output it stands for.)
 fn device_id(d: &rodio::cpal::Device) -> Option<String> {
+    // ASIO or JACK, where cpal has them turned on, are asked as they are.
     #[cfg(windows)]
-    {
-        use rodio::cpal::platform::DeviceInner;
-        static KNOWN: std::sync::Mutex<Vec<(rodio::cpal::Device, String)>> = std::sync::Mutex::new(Vec::new());
-        let same = |a: &rodio::cpal::Device, b: &rodio::cpal::Device| match (a.as_inner(), b.as_inner()) {
-            (DeviceInner::Wasapi(a), DeviceInner::Wasapi(b)) => a == b,
-            // ASIO or JACK, where cpal has them turned on: asked as they are.
-            #[allow(unreachable_patterns)]
-            _ => false,
+    #[allow(irrefutable_let_patterns)]
+    if let rodio::cpal::platform::DeviceInner::Wasapi(wasapi) = d.as_inner() {
+        let endpoint = wasapi.immdevice()?;
+        // SAFETY: the returned string is copied, then freed with CoTaskMemFree.
+        let id = unsafe {
+            let raw = endpoint.GetId().ok()?;
+            let id = raw.to_string();
+            windows::Win32::System::Com::CoTaskMemFree(Some(raw.0 as *const _));
+            id.ok()?
         };
-        let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, id)) = known.iter().find(|(k, _)| same(k, d)) {
-            return Some(id.clone());
-        }
-        let id = d.id().ok()?.to_string();
-        if matches!(d.as_inner(), DeviceInner::Wasapi(_)) {
-            known.push((d.clone(), id.clone()));
-        }
-        Some(id)
+        return Some(rodio::cpal::DeviceId::new(rodio::cpal::HostId::Wasapi, id).to_string());
     }
-    #[cfg(not(windows))]
     d.id().ok().map(|i| i.to_string())
 }
 
@@ -3199,7 +3253,7 @@ pub fn output_devices(picked: Option<&str>) -> Vec<OutputDevice> {
             let id = device_id(&d)?;
             let desc = d.description().ok()?;
             // "Speakers (Realtek(R) Audio)" rather than just "Speakers".
-            let name = desc.extended().first().cloned().unwrap_or_else(|| desc.name().to_owned());
+            let name = desc.extended().next().unwrap_or(desc.name()).to_owned();
             Some(OutputDevice { id, name })
         })
         .collect();
@@ -3332,6 +3386,9 @@ struct Bridge {
     muted: Arc<AtomicBool>,
     /// This frame's `muted`, set when the frame is pulled.
     muted_frame: bool,
+    /// This frame's native Dolby state, set when the frame is pulled.
+    #[cfg(any(windows, target_os = "macos"))]
+    native_dolby_frame: bool,
     /// The visualizer's tap: everything this bridge hands the device, analysed for drawing.
     tap: spectrum::Tap,
     #[cfg(target_os = "macos")]
@@ -3359,6 +3416,8 @@ impl Bridge {
             progress: Arc::default(),
             #[cfg(any(windows, target_os = "macos"))]
             native_dolby: status.native_dolby.clone(),
+            #[cfg(any(windows, target_os = "macos"))]
+            native_dolby_frame: status.native_dolby.load(Ordering::Acquire),
         }
     }
 }
@@ -3390,6 +3449,10 @@ impl Iterator for Bridge {
             }
             let muted = self.muted.load(Ordering::Acquire);
             self.muted_frame = muted;
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                self.native_dolby_frame = self.native_dolby.load(Ordering::Acquire);
+            }
             if !self.raw {
                 if muted {
                     self.reverb.reset();
@@ -3415,7 +3478,7 @@ impl Iterator for Bridge {
         };
         // While a native renderer owns this song, Meter already sent the pre-mute frame.
         #[cfg(any(windows, target_os = "macos"))]
-        if self.native_dolby.load(Ordering::Acquire) {
+        if self.native_dolby_frame {
             return Some(out);
         }
         if channel == 0 {
@@ -5192,6 +5255,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_that_plays_on_isnt_opened_again() {
+        use rodio::cpal::ErrorKind as K;
+        // A late buffer, no real-time priority, the default changed under a stream that
+        // followed it: opening the device again for these looped without a sound (#1066).
+        for kind in [K::Xrun, K::RealtimeDenied, K::DeviceChanged] {
+            assert!(!stream_ended(kind), "{kind:?}");
+        }
+        // Headphones unplugged (which pauses), the stream to build again, the system's
+        // audio failing: these still open it again.
+        for kind in [K::DeviceNotAvailable, K::StreamInvalidated, K::BackendError, K::DeviceBusy, K::HostUnavailable, K::PermissionDenied, K::ResourceExhausted, K::InvalidInput, K::UnsupportedConfig, K::UnsupportedOperation, K::Other] {
+            assert!(stream_ended(kind), "{kind:?}");
+        }
+    }
+
+    /// The id asked of Windows itself is the one cpal gives, which settings keep. (Nothing
+    /// to compare where there's no output, as on a build machine.)
+    #[cfg(windows)]
+    #[test]
+    fn a_devices_id_is_cpals() {
+        use rodio::cpal::traits::{DeviceTrait, HostTrait};
+        let host = rodio::cpal::default_host();
+        let all = host.output_devices().into_iter().flatten().chain(host.default_output_device());
+        for d in all {
+            let Ok(id) = d.id() else { continue };
+            assert_eq!(device_id(&d), Some(id.to_string()));
+            assert!(id.to_string().starts_with("wasapi:"));
+        }
+    }
+
+    #[test]
     fn a_default_that_plays_is_kept_till_forgotten() {
         let (mut state, now) = (stand_in(), Instant::now());
         assert_eq!(resolve_with(&mut state, now, &["alsa:default"]).0, Some("alsa:default"));
@@ -5911,10 +6004,32 @@ mod tests {
     }
 
     #[test]
+    fn loud_sits_3_db_above_normal() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
+        let status = &audio.status;
+        let song = |db| Shared::new(1, 0, Some(db), crate::stream::Format::Aac, None, false);
+        assert_eq!(Normalize::default(), Normalize::Normal);
+        audio.set_normalize(Normalize::Loud);
+        // Quiet songs are turned up past the 0 dB ceiling, so the limiter's on.
+        assert!(status.limit.load(Ordering::Relaxed));
+        assert_eq!(norm_db(status, Some(&song(6.5))), Some(-3.5));
+        assert_eq!(norm_db(status, Some(&song(1.0))), Some(2.0));
+        // Up by no more than 6 dB here either.
+        assert_eq!(norm_db(status, Some(&song(-5.0))), Some(MAX_BOOST_DB));
+        assert_eq!(norm_db(status, Some(&Shared::new(1, 0, None, crate::stream::Format::Aac, None, false))), None);
+        assert_eq!(norm_gain(status, None), 1.0);
+        audio.set_normalize(Normalize::Off);
+        assert!(!status.limit.load(Ordering::Relaxed));
+        assert_eq!(norm_db(status, Some(&song(6.5))), None);
+    }
+
+    #[test]
     fn the_old_switch_keeps_its_meaning() {
         assert_eq!(Normalize::from_key("1"), Normalize::Normal);
         assert_eq!(Normalize::from_key("0"), Normalize::Off);
         assert_eq!(Normalize::from_key("quiet"), Normalize::Quiet);
+        assert_eq!(Normalize::from_key("loud"), Normalize::Loud);
         assert_eq!(Normalize::from_key(""), Normalize::Normal);
         for l in Normalize::ALL {
             assert_eq!(Normalize::from_u8(l as u8), l);

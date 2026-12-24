@@ -163,7 +163,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
                     let area = if side_by_side { Rect::from_min_size(rect.min, Vec2::splat(rect.height())) } else { rect };
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
                     child.set_clip_rect(area);
-                    widgets::paint_cover_fill(&child, area, &track.thumbs, Color32::from_gray((b.np_dim.clamp(0.0, 1.0) * 255.0) as u8));
+                    widgets::paint_song_cover_fill(&child, area, track, Color32::from_gray((b.np_dim.clamp(0.0, 1.0) * 255.0) as u8));
                     if side_by_side {
                         let fade = Rect::from_min_max(pos2(area.center().x - area.width() * 0.1, area.top()), area.max);
                         super::shell::hgradient(&painter, fade, Color32::TRANSPARENT, solid);
@@ -382,7 +382,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     // inside it.
     let cover_hidden = (narrow || cs.layout == Layout::LyricsOnly) && app.np_tab != NpTab::Art && !no_lyrics;
     let heard = heard_track(app, &track, hold.is_some());
-    let lyrics_menu = app.np_tab == NpTab::Lyrics && !no_lyrics;
+    let lyrics_menu = app.np_tab == NpTab::Lyrics && (!no_lyrics || app.lyrics.is_some());
     // With the app's own title bar these go in the notches: the close arrow in its own
     // at the top left, and the ⋯, when the cover column hides it, in the window
     // buttons'. While now playing closes the notch is the page's again (the account
@@ -940,7 +940,8 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let bar_h = 104.0;
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let on_controls = pointer.is_some_and(|p| p.y >= rect.bottom() - bar_h || p.y <= rect.top() + 88.0);
-    let moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO || !i.events.is_empty());
+    // A held button counts, and a wheel turned for the volume, as for the pointer.
+    let moved = super::pointer_hide::stirred(&ctx) || ui.input(|i| !i.events.is_empty());
     let since = ctx.data(|d| d.get_temp::<f64>(still_since_id()));
     let since = match since {
         Some(t) if !moved => t,
@@ -950,13 +951,16 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         }
     };
     let busy = on_controls || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx) || !playing(app);
-    let quiet = !busy && now - since > 2.5;
+    let quiet = !busy && now - since > super::pointer_hide::STILL_SECS;
     let shown = theme::anim_bool(&ctx, "video-full-controls", !quiet, 0.25);
-    if !quiet {
-        // To see the pointer has been still long enough.
+    if !quiet && !busy {
+        // To see the pointer has been still long enough. Busy (paused, say), it never counts
+        // as still, so there's nothing to wait for.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    } else if pointer.is_some() {
-        ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
+    // Full screen hides the pointer once it's still, but not on the controls kept up for it.
+    if on_controls {
+        super::pointer_hide::keep(&ctx);
     }
     if shown <= 0.02 {
         return;
@@ -998,7 +1002,7 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         if let Some(p) = seek.hover_pos() {
             let t = ((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0) * total;
             let g = widgets::time_galley(ui, &super::fmt_time(t as u32), theme::semibold(12.0), Color32::WHITE);
-            let tip = Rect::from_center_size(pos2(p.x, line_y - 22.0), g.size() + vec2(12.0, 6.0));
+            let tip = widgets::keep_in_window(ui, Rect::from_center_size(pos2(p.x, line_y - 22.0), g.size() + vec2(12.0, 6.0)));
             ui.painter().rect_filled(tip, theme::menu_radius(), theme::shade(0.75));
             ui.painter().galley(tip.min + vec2(6.0, 3.0), g, Color32::WHITE);
         }
@@ -1112,6 +1116,12 @@ pub(super) fn video_placeholder(ui: &Ui, picture: Rect, track: &crate::model::Tr
         let ratio = t.width as f32 / t.height.max(1) as f32;
         // 16:9 inside a 4:3 frame, as the smaller ones are: the middle three quarters.
         let uv = if (1.2..1.6).contains(&ratio) { Rect::from_min_max(pos2(0.0, 0.125), pos2(1.0, 0.875)) } else { Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)) };
+        // Offline, a downloaded one's cover from its file: the 16:9 of that.
+        if let Some((texture, _)) = widgets::file_cover_for(ui, track, Some(&t.url), (picture.height() * ui.ctx().pixels_per_point()) as u32) {
+            let wide = crate::model::Thumb::wide_uv_for(texture.size.x.round() as u32, texture.size.y.round() as u32);
+            egui::Image::from_texture(texture).uv(wide).corner_radius(egui::CornerRadius::same(radius as u8)).paint_at(ui, picture);
+            return;
+        }
         widgets::paint_remote(ui, &t.url, picture, radius, uv, Color32::WHITE);
         if let Some(big) = crate::model::ytimg_max(&t.url) {
             widgets::paint_when_ready(ui, &big, picture, radius, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
@@ -1264,7 +1274,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / cs.spin_secs.max(4.0) as f64) % std::f64::consts::TAU;
         }
         let angle = if cs.shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
-        widgets::paint_disc(ui, egui::Id::unique("np-art"), drawn.center(), drawn.width() / 2.0, &track.thumbs, angle, tint, px);
+        widgets::paint_disc(ui, egui::Id::unique("np-art"), drawn.center(), drawn.width() / 2.0, track, angle, tint, px);
         if cs.shape == Shape::Record {
             // Vinyl: faint grooves and a spindle hole.
             let p = ui.painter();
@@ -1275,7 +1285,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             p.circle_filled(drawn.center(), drawn.width() * 0.022, Color32::from_rgb(10, 10, 12));
         }
     } else {
-        widgets::paint_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, &track.thumbs, drawn_radius, 1.0, px);
+        widgets::paint_song_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, track, drawn_radius, 1.0, px);
         // The song's animated cover over the still until its first frame arrives:
         // Apple's clip for its release, or Spotify's canvas where Apple has none.
         if let Some(s) = app.animated_cover(ui.ctx(), track, px) {
@@ -1363,9 +1373,11 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if gesture.activate {
         app.actions.push(Action::Like(heard.clone(), !liked));
     }
-    // The song's options, beside the star.
+    // The song's options, beside the star. The lyrics settings keep their place in it
+    // even when the answer came back empty — the Search lyrics row inside them is the
+    // recovery for a song nobody has lyrics for (the panel itself is closed then).
     let options = Rect::from_center_size(pos2(art.right() - 15.0, info_y + 14.0), Vec2::splat(34.0));
-    options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && !no_lyrics, false);
+    options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && (!no_lyrics || app.lyrics.is_some()), false);
 
     // Seek: a 4 px line that grows under the pointer, its times below.
     let status = app.audio.status.clone();
@@ -1395,14 +1407,36 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         None => status.position_smooth().as_secs_f32(),
     };
     let pos = app.seek_drag.unwrap_or(smooth).min(total.max(0.0));
+    // YouTube's "Most replayed" graph, risen over the seek line with Alt held over the
+    // sleeve — the fork's Now Playing keeps a seek line of its own here, apart from the
+    // bar at the foot, so it gets the graph too. Literal ids, so the state carries
+    // across the sleeve's two layouts (lyrics-only and column).
+    let heat_id = egui::Id::unique("np-heat-shown");
+    let open_id = egui::Id::unique("np-heat-open");
+    let heat = (total > 0.0).then(|| app.heatmap(total).cloned()).flatten();
+    let heat_was = if heat.is_some() { ui.ctx().data(|d| d.get_temp::<f32>(heat_id)).unwrap_or(0.0) } else { 0.0 };
     let hit = Rect::from_min_size(pos2(x0, info_y + 55.0), vec2(w, 16.0));
+    // Shown, the graph's strip over the line joins the seek's target: pointed at, it
+    // stays up, and a click on it seeks there. The line itself is laid out from the
+    // ungrown `hit` below, so it stays where it was as the target grows.
+    let target = Rect::from_min_max(pos2(x0, hit.top() - super::shell::HEAT_H * heat_was), hit.right_bottom());
     // Held for the handoff's first half: its last stretch is where the pointer is,
     // and seeking the queue's song from here would cut the mix.
-    let sresp = ui.interact(hit, ui.scope_id().with("np-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
+    let sresp = ui.interact(target, ui.scope_id().with("np-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
     let sresp = if total > 0.0 && !held { sresp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { sresp };
     sresp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, tr!("ui-seek")));
     app.seek_wheel.hover(&sresp);
     let focus = theme::anim_bool(ui.ctx(), "np-seek-h", total > 0.0 && !held && (sresp.hovered() || sresp.dragged()), 0.18);
+    // Alt over the sleeve brings the graph up; then pointing anywhere in the sleeve
+    // keeps it, Alt let go or not.
+    let on_sleeve = sresp.hovered() || sresp.dragged() || ui.rect_contains_pointer(col);
+    let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    // Asked every frame: it keeps track of when Alt went down.
+    let alt = super::shell::alt_alone(ui);
+    let open = heat.is_some() && on_sleeve && (was_open || alt);
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    let heat_shown = if heat.is_some() { theme::anim_bool(ui.ctx(), "np-heat", open, 0.2) } else { 0.0 };
+    ui.ctx().data_mut(|d| d.insert_temp(heat_id, heat_shown));
     let thick = 4.0 + 4.0 * focus;
     let bar = Rect::from_min_max(pos2(x0, hit.center().y - thick / 2.0), pos2(x0 + w, hit.center().y + thick / 2.0));
     ui.painter().rect_filled(bar, thick / 2.0, Color32::from_white_alpha(38));
@@ -1416,8 +1450,8 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         ui.painter().rect_filled(tick, 1.0, theme::with_alpha(app.accent_color(), 0.9));
     }
     let frac = if total > 0.0 { (pos / total).clamp(0.0, 1.0) } else { 0.0 };
+    let fill = theme::lerp_color(Color32::from_white_alpha(163), Color32::from_white_alpha(240), focus);
     if frac > 0.0 {
-        let fill = theme::lerp_color(Color32::from_white_alpha(163), Color32::from_white_alpha(240), focus);
         ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, thick)), thick / 2.0, fill);
     }
     let at = |p: egui::Pos2| (((p.x - x0) / w.max(1.0)).clamp(0.0, 1.0) * total).max(0.0);
@@ -1451,6 +1485,10 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             app.seek_drag = None;
             app.actions.push(Action::Seek(at(p)));
         }
+    }
+    if let Some(heat) = &heat {
+        // Over the sleeve's rows above the line (the artist line), so drawn after them.
+        super::shell::paint_heat(ui.painter(), heat, bar, bar.left() + bar.width() * frac, heat_shown, fill);
     }
 
     // Transport: the reference's row — shuffle, previous, play, next, repeat — 52 tall,
@@ -1561,7 +1599,64 @@ fn playing(app: &App) -> bool {
 
 // ------------------------------------------------------------------ lyrics
 
+/// The playing song's Spotify canvas behind the lyrics (BitChord-PC's
+/// CanvasBackdrop): a muted, looping clip, dimmed and frosted so the lines stay
+/// legible — a quarter-size decode blurred in its own pixels and scaled up
+/// four-fold, the way theirs keeps a blurred video cheap — with a 5% overscan so
+/// the soft edges stay out of view, fading in over 0.6 s once its first frame is
+/// in. The clip's clock follows the music (see `motion_sprite`), and its ask is
+/// gated by the setting and Reduce motion ([`App::lyrics_canvas`]).
+fn canvas_backdrop(app: &mut App, ui: &mut Ui, rect: Rect) {
+    // The song the lyrics belong to: a handoff's first half still shows the
+    // outgoing song, and the incoming clip must not paint behind its words.
+    let Some(track) = app.shown().cloned() else { return };
+    let Some(url) = app.lyrics_canvas(&track) else { return };
+    // the quarter-size decode, its blur 3 px wide in the frame's own pixels: about
+    // 12 px once scaled up four-fold
+    let max_width = (rect.width() / 4.0).round().max(64.0) as u32;
+    let key = format!("lyrics:{}", track.id);
+    let Some(sprite) = app.motion_sprite(ui.ctx(), &key, &url, max_width, 3) else { return };
+    let now = ui.input(|i| i.time);
+    // `transition-opacity duration-600`: the fade-in runs from the first frame this
+    // clip has shown, per clip
+    let fid = egui::Id::unique(("canvas-fade", &url));
+    let started = ui.ctx().data(|d| d.get_temp::<f64>(fid)).unwrap_or(now);
+    ui.ctx().data_mut(|d| d.insert_temp(fid, started));
+    let fade = cubic_bezier(0.25, 0.1, 0.25, 1.0, ((now - started) / 0.6).clamp(0.0, 1.0) as f32);
+    if fade < 1.0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    // the 5% overscan each side, clipped to the panel by the caller's own clip
+    let full = Rect::from_min_size(pos2(rect.left() - rect.width() * 0.05, rect.top() - rect.height() * 0.05), rect.size() * 1.10);
+    // object-cover: the clip fills the panel, cropping what runs past
+    let tex_aspect = sprite.size.x / sprite.size.y.max(1.0);
+    let rect_aspect = full.width() / full.height().max(1.0);
+    let uv = if rect_aspect > tex_aspect {
+        Rect::from_center_size(pos2(0.5, 0.5), vec2(1.0, tex_aspect / rect_aspect))
+    } else {
+        Rect::from_center_size(pos2(0.5, 0.5), vec2(rect_aspect / tex_aspect, 1.0))
+    };
+    // opacity-85 with a vertical mask to 0.85 at the foot, as their video wears it
+    let a = |y: f32| fade * 0.85 * (1.0 - 0.15 * y);
+    let v = |pos: Pos2, uv: Pos2, a: f32| egui::epaint::Vertex {
+        pos,
+        uv,
+        color: Color32::from_white_alpha((a * 255.0).round().clamp(0.0, 255.0) as u8),
+    };
+    // the clip's own texture, not the font atlas the default mesh samples
+    let mut mesh = egui::epaint::Mesh::with_texture(sprite.id);
+    let i0 = mesh.vertices.len() as u32;
+    mesh.vertices.push(v(full.min, uv.min, a(0.0)));
+    mesh.vertices.push(v(pos2(full.right(), full.top()), pos2(uv.right(), uv.top()), a(0.0)));
+    mesh.vertices.push(v(full.max, uv.max, a(1.0)));
+    mesh.vertices.push(v(pos2(full.left(), full.bottom()), pos2(uv.left(), uv.bottom()), a(1.0)));
+    mesh.indices.extend([i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3]);
+    ui.painter().add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+}
+
 fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool) {
+    // The playing song's Spotify canvas first, behind whatever the panel shows.
+    canvas_backdrop(app, ui, rect);
     // Lent out for the frame rather than cloned (the drawing needs `app` mutably).
     let Some((id, set)) = app.lyrics.take() else {
         ui.add_space(rect.height() * 0.35);
@@ -1571,10 +1666,16 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         });
         return;
     };
-    if let Some(lyrics) = app.lyric_prefs.choose(&id, &set).and_then(|p| set.get(p)) {
+    let mut open_search = false;
+    let chosen = app
+        .lyric_prefs
+        .choose(&id, &set)
+        .and_then(|p| set.get(p))
+        .or_else(|| app.lyrics_custom.then(|| set.sources.first()).flatten());
+    if let Some(lyrics) = chosen {
         let panel = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 4.0));
         if lyrics.sync == Sync::None {
-            plain_lyrics(app, ui, panel, lyrics);
+            plain_lyrics(app, ui, panel, &id, lyrics);
         } else {
             synced(app, ui, panel, &id, lyrics, now, centered);
         }
@@ -1582,9 +1683,16 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         ui.add_space(rect.height() * 0.4);
         ui.vertical_centered(|ui| {
             ui.label(egui::RichText::new("No lyrics found for this song").font(theme::semibold(20.0)).color(theme::text_dim()));
+            ui.add_space(14.0);
+            if widgets::pill(ui, tr!("player-search-lyrics"), Some(icon::SEARCH), false).clicked() {
+                open_search = true;
+            }
         });
     }
     app.lyrics = Some((id, set));
+    if open_search {
+        app.open_manual_lyrics_dialog();
+    }
 }
 
 /// Romanization and translation for each line, the way the extension picks them: what
@@ -1597,24 +1705,13 @@ pub(super) fn decorations<'a>(
     id: &str,
     lyrics: &'a Lyrics,
 ) -> (Vec<Option<karaoke::Roman<'a>>>, Vec<Option<&'a str>>) {
-    let extras = extras.filter(|(v, s, t, _)| v == id && s == lyrics.provider.key() && t == target).map(|(_, _, _, e)| e);
+    let extras = matching_extras(extras, id, lyrics, target);
     let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
-    // A blank romanization would draw an empty pill box with nothing inside it.
-    let worth = |r: &str, l: &crate::lyrics::Line| !r.trim().is_empty() && !same(r, &l.text);
     let roman = lyrics
         .lines
         .iter()
         .enumerate()
-        .map(|(i, l)| {
-            if !show_roman || l.instrumental {
-                return None;
-            }
-            if let Some(r) = l.romanization.as_deref().filter(|r| worth(r, l)) {
-                return Some(if l.timed_roman.is_empty() { karaoke::Roman::Text(r) } else { karaoke::Roman::Timed(&l.timed_roman, r) });
-            }
-            let r = extras?.roman.get(i)?.as_deref()?;
-            worth(r, l).then_some(karaoke::Roman::Text(r))
-        })
+        .map(|(i, l)| if show_roman { roman_for(l, extras, i) } else { None })
         .collect();
     let trans = lyrics
         .lines
@@ -1629,6 +1726,39 @@ pub(super) fn decorations<'a>(
         })
         .collect();
     (roman, trans)
+}
+
+fn matching_extras<'a>(
+    extras: Option<&'a (String, String, String, crate::translate::Extras)>,
+    id: &str,
+    lyrics: &Lyrics,
+    target: &str,
+) -> Option<&'a crate::translate::Extras> {
+    extras.filter(|(v, s, t, _)| v == id && s == lyrics.provider.key() && t == target).map(|(_, _, _, e)| e)
+}
+
+fn roman_for<'a>(line: &'a crate::lyrics::Line, extras: Option<&'a crate::translate::Extras>, i: usize) -> Option<karaoke::Roman<'a>> {
+    if line.instrumental {
+        return None;
+    }
+    // A blank romanization would draw an empty pill box with nothing inside it.
+    let usable = |r: &&str| !r.trim().is_empty() && !r.trim().eq_ignore_ascii_case(line.text.trim());
+    if let Some(r) = line.romanization.as_deref().filter(usable) {
+        return Some(if line.timed_roman.is_empty() { karaoke::Roman::Text(r) } else { karaoke::Roman::Timed(&line.timed_roman, r) });
+    }
+    extras?.roman.get(i)?.as_deref().filter(usable).map(karaoke::Roman::Text)
+}
+
+/// Feeds the romanization into a lyrics view's key, so the view is laid out again when
+/// it arrives or is switched off.
+pub(super) fn hash_roman(roman: &[Option<karaoke::Roman<'_>>], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    for r in roman {
+        match r {
+            Some(karaoke::Roman::Timed(_, s)) | Some(karaoke::Roman::Text(s)) => s.hash(h),
+            None => 0u8.hash(h),
+        }
+    }
 }
 
 fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now: f64, narrow: bool) {
@@ -1676,9 +1806,10 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     };
     let pos = app.lyric_clock.tick(pos, playing, now, speed);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
+    let translate = app.show_trans && !app.lyric_prefs.skips_translation(lyrics.language.as_deref());
     let (roman, trans) = decorations(
         app.show_roman,
-        app.show_trans,
+        translate,
         &app.lyric_prefs.target,
         app.lyrics_extras.as_deref(),
         id,
@@ -1695,7 +1826,10 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         lyrics.provider.key().hash(&mut h);
         look.hash(&mut h);
         app.show_roman.hash(&mut h);
-        app.show_trans.hash(&mut h);
+        // The effective flag, not the setting: a language added to (or taken out of) the
+        // skip list changes what's decorated while the setting stands still.
+        translate.hash(&mut h);
+        app.roman_only.hash(&mut h);
         app.lyric_prefs.target.hash(&mut h);
         app.lyrics_extras
             .as_ref()
@@ -1713,12 +1847,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
                 lyrics.provider.key().hash(&mut h);
                 lyrics.unison.hash(&mut h);
                 look.hash(&mut h);
-                for r in &roman {
-                    match r {
-                        Some(karaoke::Roman::Timed(_, s)) | Some(karaoke::Roman::Text(s)) => s.hash(&mut h),
-                        None => 0u8.hash(&mut h),
-                    }
-                }
+                app.roman_only.hash(&mut h);
+                hash_roman(&roman, &mut h);
                 trans.hash(&mut h);
                 h.finish()
             };
@@ -1728,7 +1858,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     };
     let glow_boost = if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 };
     let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false };
-    let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false, copy_menu: true };
+    let frame = karaoke::Frame { lyrics, key, roman, trans, roman_only: app.roman_only, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false, copy_menu: true };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
     let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None } } else { view.show(ui, frame) };
@@ -1783,7 +1913,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     copied_toast(app, out.copied);
 }
 
-fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
+fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics) {
+    let extras = matching_extras(app.lyrics_extras.as_deref(), id, lyrics, &app.lyric_prefs.target);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     let mut copied = None;
     egui::ScrollArea::vertical().id_salt("plain-lyrics").auto_shrink(false).show(&mut child, |ui| {
@@ -1792,19 +1923,24 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
         let style = &app.look().lyrics;
         let size = (32.0 * style.size.clamp(0.6, 1.6)).min(rect.width() / 12.5).max(18.0);
         for (i, l) in lyrics.lines.iter().enumerate() {
-            let font = theme::lyric_font_for(&style.font, style.weight, size, &l.text);
+            let weight = style.weight;
+            let roman = if app.show_roman && app.roman_only { roman_for(l, extras, i) } else { None };
+            let (text, font) = match roman.map(karaoke::Roman::text) {
+                Some(t) => (t, theme::lyric_font_for(&style.font, weight, size, t)),
+                None => (l.text.as_str(), theme::lyric_line_font_for(&style.font, weight, size, &l.text)),
+            };
             let color = theme::with_alpha(Color32::WHITE, 0.85);
-            let resp = if crate::bidi::has_rtl(&l.text) {
+            let resp = if crate::bidi::has_rtl(text) {
                 // Wrapped in reading order, each row in display order; RTL lines start on the right.
                 let width = ui.available_width();
-                let g = super::widgets::galley_wrapped(ui, &l.text, font, color, width, usize::MAX);
+                let g = super::widgets::galley_wrapped(ui, text, font, color, width, usize::MAX);
                 // Right-click only: no Tab stop, as there's nothing for a key to do.
                 let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::CLICK);
-                let x = if crate::bidi::rtl_base(&l.text) { r.right() - g.size().x } else { r.left() };
+                let x = if crate::bidi::rtl_base(text) { r.right() - g.size().x } else { r.left() };
                 ui.painter().galley(pos2(x, r.top()), g, color);
                 resp
             } else {
-                ui.add(egui::Label::new(egui::RichText::new(&l.text).font(font).color(color)).sense(Sense::CLICK))
+                ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).sense(Sense::CLICK))
             };
             copied = karaoke::copy_menu(&resp, lyrics, i).or(copied);
             ui.add_space(size * 0.25);
@@ -1840,7 +1976,7 @@ fn copied_toast(app: &mut App, copied: Option<karaoke::Copied>) {
 }
 
 /// Sync-type colours from the extension's dock (syllable, word, line, unsynced).
-fn sync_color(k: SyncKind) -> Color32 {
+pub(super) fn sync_color(k: SyncKind) -> Color32 {
     match k {
         SyncKind::Syllable => Color32::from_rgb(196, 160, 255),
         SyncKind::Word => Color32::from_rgb(130, 200, 255),
@@ -1849,7 +1985,7 @@ fn sync_color(k: SyncKind) -> Color32 {
     }
 }
 
-fn sync_label(k: SyncKind) -> &'static str {
+pub(super) fn sync_label(k: SyncKind) -> &'static str {
     match k {
         SyncKind::Syllable => tr!("player-sync-syllable"),
         SyncKind::Word => tr!("player-sync-word"),
@@ -1940,6 +2076,15 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         {
             app.actions.push(Action::RemoveQueuedFromPlaylist(row));
         }
+        // The song's stream details, without a badge to click for them: a lossy
+        // word or a Shared fallback carries its own click, but a stream with no
+        // information at all draws none, a remote destination draws none, and a
+        // blend hides the one showing mid-flight — the ⋯ menu keeps the details
+        // themselves within reach.
+        menu_divider(ui);
+        submenu_row(ui, tr!("player-audio-details"), "", None, true, |ui| {
+            playing_details_menu(ui, app);
+        });
         // Quality toggle at the bottom: revert when hi-res is playing, upgrade when not.
         let hires_playing = app.audio_info.as_ref().is_some_and(|(_, i)| i.lossless() || i.atmos);
         // The upgrade button shows whenever an upgrade could come from somewhere —
@@ -2031,49 +2176,72 @@ fn sleep_row(app: &mut App, ui: &mut Ui) {
 }
 
 fn lyric_options(app: &mut App, ui: &mut Ui) {
-    let Some((id, set)) = app.lyrics.as_ref() else { return };
-    let id = id.clone();
-    let available = app.lyric_prefs.available(set);
-    let Some(shown) = app.lyric_prefs.choose(&id, set) else { return };
-    let n = available.len();
-    let mut pick = None;
-    // One row, the source shown on it; the others open beside the menu.
-    let label = if n > 1 { "Lyrics source" } else { "Only lyrics source" };
-    submenu_row(ui, label, shown.name(), Some(sync_color(shown.sync())), n > 1, |ui| {
-        ui.set_width(300.0);
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.add_space(4.0);
-        for p in &available {
-            if source_row(ui, p.name(), p.sync(), *p == shown) {
-                pick = Some(*p);
-                ui.close();
+    if let Some((id, set)) = app.lyrics.as_ref() {
+        let id = id.clone();
+        let available = app.lyric_prefs.available(set);
+        let shown = app
+            .lyric_prefs
+            .choose(&id, set)
+            .or_else(|| app.lyrics_custom.then(|| set.sources.first().map(|l| l.provider)).flatten());
+        if let Some(shown) = shown {
+            let n = available.len();
+            let mut pick = None;
+            // One row, the source shown on it; the others open beside the menu.
+            let label = if n > 1 { "Lyrics source" } else { "Only lyrics source" };
+            submenu_row(ui, label, shown.name(), Some(sync_color(shown.sync())), n > 1, |ui| {
+                ui.set_width(300.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(4.0);
+                for p in &available {
+                    if source_row(ui, p.name(), p.sync(), *p == shown) {
+                        pick = Some(*p);
+                        ui.close();
+                    }
+                }
+                ui.add_space(4.0);
+            });
+            let tip = format!("Translation · {}", lang_name(&app.lyric_prefs.target));
+            switch_row(ui, &tip, &mut app.show_trans);
+            switch_row(ui, tr!("settings-romanization"), &mut app.show_roman);
+            // This song's timing for the shown source: ‹ +0.0s ›
+            let off = app.lyric_prefs.song_offset(&id, shown);
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+            ui.painter().text(pos2(row.left() + 12.0, row.center().y), egui::Align2::LEFT_CENTER, tr!("player-timing"), theme::regular(14.0), theme::text());
+            let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            sub.spacing_mut().item_spacing.x = 2.0;
+            if mini_icon(&mut sub, icon::CHEVRON_RIGHT, tr!("player-lyrics-later"), true).clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, off + 0.1);
+            }
+            let label = format!("{off:+.1}s").replace("+0.0", "0.0");
+            if mini_text(&mut sub, &label, false, tr!("player-timing-reset")).double_clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, 0.0);
+            }
+            if mini_icon(&mut sub, icon::CHEVRON_LEFT, tr!("player-lyrics-earlier"), true).clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, off - 0.1);
+            }
+            if let Some(p) = pick.filter(|p| *p != shown) {
+                app.lyric_prefs.pick(&id, set, p);
+                log::info!("lyrics: showing {} ({}/{}) by choice", p.key(), available.iter().position(|x| *x == p).map_or(0, |i| i + 1), n);
+                app.lyric_view.reset();
             }
         }
-        ui.add_space(4.0);
-    });
-    let tip = format!("Translation · {}", lang_name(&app.lyric_prefs.target));
-    switch_row(ui, &tip, &mut app.show_trans);
-    switch_row(ui, tr!("settings-romanization"), &mut app.show_roman);
-    // This song's timing for the shown source: ‹ +0.0s ›
-    let off = app.lyric_prefs.song_offset(&id, shown);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-    ui.painter().text(pos2(row.left() + 12.0, row.center().y), egui::Align2::LEFT_CENTER, tr!("player-timing"), theme::regular(14.0), theme::text());
-    let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    sub.spacing_mut().item_spacing.x = 2.0;
-    if mini_icon(&mut sub, icon::CHEVRON_RIGHT, tr!("player-lyrics-later"), true).clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, off + 0.1);
     }
-    let label = format!("{off:+.1}s").replace("+0.0", "0.0");
-    if mini_text(&mut sub, &label, false, tr!("player-timing-reset")).double_clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, 0.0);
+    if widgets::menu_action(ui, Some(icon::SEARCH), tr!("player-search-lyrics")) {
+        app.open_manual_lyrics_dialog();
     }
-    if mini_icon(&mut sub, icon::CHEVRON_LEFT, tr!("player-lyrics-earlier"), true).clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, off - 0.1);
-    }
-    if let Some(p) = pick.filter(|p| *p != shown) {
-        app.lyric_prefs.pick(&id, set, p);
-        log::info!("lyrics: showing {} ({}/{}) by choice", p.key(), available.iter().position(|x| *x == p).map_or(0, |i| i + 1), n);
+    if app.lyrics_custom && widgets::menu_action(ui, None, tr!("player-reset-lyrics"))
+        && let Some(track) = app.playing_track().cloned()
+    {
+        app.lyrics = None;
+        app.lyrics_custom = false;
+        app.lyrics_extras = None;
+        app.extras_asked = None;
+        app.lyrics_extras_gen += 1;
         app.lyric_view.reset();
+        // Its answer is the song's lyrics: not asked for again meanwhile.
+        app.lyrics_ask.asked_elsewhere(&track.id, std::time::Instant::now());
+        let edit = app.lyric_edits.begin(&track.id);
+        app.backend.request(crate::backend::Req::ClearCustomLyrics { track, edit });
     }
 }
 
@@ -2082,7 +2250,8 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
 fn submenu_row(ui: &mut Ui, label: &str, value: &str, dot: Option<Color32>, opens: bool, contents: impl FnOnce(&mut Ui)) {
     let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), if opens { Sense::click() } else { Sense::hover() });
     let resp = named(resp, label);
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::containers::menu::SubMenu::id_from_widget_id(resp.id));
+    let resp = if opens { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let open = opens && widgets::submenu_open(ui, &resp);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), opens && (resp.hovered() || open), 0.12);
     if h > 0.0 {
         ui.painter().rect_filled(row, theme::menu_row_radius(), theme::glass(0.12 * h));
@@ -2120,75 +2289,22 @@ fn badge_font(small: bool) -> egui::FontId {
     theme::semibold(if small { 9.0 } else { 11.0 })
 }
 
-fn glyph_side(small: bool) -> f32 {
-    if small { 11.0 } else { 13.0 }
-}
+/// The glyphs' own sizes, the ones BitChord-PC's badge draws them at — the same mark
+/// in the full badge and the compact one: the lossless wave 15×8, Dolby's double-D
+/// 13×9, Bit-Perfect's waveform 17×11.
+const WAVE_SIDE: f32 = 8.0;
+const DOLBY_SIDE: f32 = 9.0;
+const BITPERFECT_SIDE: f32 = 11.0;
+/// The glyph-to-word gap (`gap-1`), and the extra room a morphing word asks while it
+/// still carries its blur.
+const BADGE_GAP: f32 = 4.0;
 
-/// Whether the mark leads with an icon: Apple's lossless wave, or Dolby's double-D.
+/// Whether the mark draws a glyph, the way the phone's badge filters (LosslessOrStats):
+/// only a measured Lossless, Hi-Res Lossless or Dolby Atmos tier gets one. A lossy
+/// stream, its codec names (AAC, MP3, a plain E-AC-3 bed) and its bitrate tiers are
+/// not qualities the badge announces — the fork keeps their word, without the glyph.
 fn has_quality_glyph(info: &crate::hires::Info) -> bool {
     info.atmos || info.lossless()
-}
-
-/// Apple's lossless wave, and Dolby's own Atmos lockup from its newsroom asset page.
-fn quality_icon(atmos: bool) -> &'static [u8] {
-    if atmos {
-        include_bytes!("../../assets/quality/atmos.png")
-    } else {
-        include_bytes!("../../assets/quality/lossless.png")
-    }
-}
-
-fn quality_icon_aspect(atmos: bool) -> f32 {
-    if atmos { 665.0 / 95.0 } else { 86.0 / 60.0 }
-}
-
-/// Just the glyph: the double-D cropped off the lockup's left, for the mini player and
-/// the mixing badge where the words come from elsewhere.
-fn quality_mark_aspect(atmos: bool) -> f32 {
-    if atmos { 106.0 / 95.0 } else { 86.0 / 60.0 }
-}
-
-/// The icon as white pixels with its own alpha, so it takes the badge's tint.
-fn quality_icon_texture(ui: &Ui, atmos: bool, mark: bool) -> egui::TextureHandle {
-    let ctx = ui.ctx();
-    let id = egui::Id::unique(("quality-icon", atmos, mark));
-    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
-        return tex;
-    }
-    let rgba = image::load_from_memory(quality_icon(atmos)).expect("quality icon").to_rgba8();
-    let rgba = if mark && atmos {
-        image::imageops::crop_imm(&rgba, 0, 0, 106, rgba.height()).to_image()
-    } else {
-        rgba
-    };
-    let mut img = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-    for p in &mut img.pixels {
-        *p = Color32::from_white_alpha(p.a());
-    }
-    let tex = ctx.load_texture(if atmos { "dolby-atmos" } else { "apple-lossless" }, img, egui::TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
-    tex
-}
-
-fn paint_quality_icon(ui: &Ui, center: egui::Pos2, height: f32, atmos: bool, tint: Color32, mark: bool) {
-    let w = height * if mark { quality_mark_aspect(atmos) } else { quality_icon_aspect(atmos) };
-    let rect = Rect::from_center_size(center, vec2(w, height));
-    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    ui.painter().image(quality_icon_texture(ui, atmos, mark).id(), rect, uv, tint);
-}
-
-/// Output pill label shown when playing a standard YouTube stream under Exclusive/ASIO or fallback.
-fn output_only_label(active: &crate::audio::ActiveOutput) -> Option<&'static str> {
-    if active.remote {
-        return None;
-    }
-    if active.fallback_reason.is_some() {
-        Some("Shared")
-    } else if active.mode.is_exclusive() {
-        Some(active.mode.short_label())
-    } else {
-        None
-    }
 }
 
 // ------------------------------------------------------------------ quality wave
@@ -2212,9 +2328,23 @@ const LOSSLESS_ARCHES: [&str; 3] = [
 /// The wave's box, so the glyph draws as wide as the path is.
 const WAVE_ASPECT: f32 = 100.0 / 53.36;
 
+/// The phone's Dolby Atmos double-D (ic_dolby_atmos.xml) — BitChord-PC's `DolbyMark`,
+/// not the lockup: the word beside it is the badge's own, so the glyph is the mark alone.
+const DOLBY_D_D: &str = "M12.882,9.987 L25.264,9.987 C38.156,9.987 48.932,22.857 48.932,38.151 C48.935,53.883 38.156,66.612 25.264,66.612 L12.882,66.612 L12.882,9.987 z M83.688,9.987 L96.17,9.987 L96.17,66.612 L83.688,66.612 C70.79,66.612 60.017,53.883 60.017,38.151 C60.017,22.857 70.79,9.987 83.688,9.987 z";
+/// The D's own box, off the glyph's origin: [x, y, width, height] in path units.
+const DOLBY_VIEW: [f32; 4] = [12.882, 9.987, 83.288, 56.625];
+const DOLBY_ASPECT: f32 = 83.288 / 56.625;
+
+/// Bit-Perfect's monochrome bit-exact waveform (QualityBadge.tsx), in its 20 × 12 box.
+const BITPERFECT_D: &str = "M1.5 6H4.2L6.3 1.7L9.5 10.3L12.7 1.7L14.8 6H18.5";
+const BITPERFECT_ASPECT: f32 = 20.0 / 12.0;
+/// The waveform's stroke weight, in its own 20 × 12 units.
+const BITPERFECT_STROKE: f32 = 1.75;
+
 /// CSS `cubic-bezier(x1, y1, x2, y2)` easing over a linear 0..1, solved by
-/// bisection — the timing functions BitChord-PC's quality wave runs under.
-fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+/// bisection — the timing functions BitChord-PC's quality wave and menu morph run
+/// under.
+pub(super) fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -2249,20 +2379,23 @@ fn badge_pulse(now: f64) -> f32 {
 static WAVE_SHAPE: std::sync::LazyLock<Vec<Vec<[f32; 2]>>> = std::sync::LazyLock::new(|| super::vector::polylines(LOSSLESS_WAVE_D));
 static ARCH_SHAPES: std::sync::LazyLock<Vec<Vec<Vec<[f32; 2]>>>> =
     std::sync::LazyLock::new(|| LOSSLESS_ARCHES.iter().map(|d| super::vector::polylines(d)).collect());
+static DOLBY_SHAPE: std::sync::LazyLock<Vec<Vec<[f32; 2]>>> = std::sync::LazyLock::new(|| super::vector::polylines(DOLBY_D_D));
+static BITPERFECT_SHAPE: std::sync::LazyLock<Vec<Vec<[f32; 2]>>> = std::sync::LazyLock::new(|| super::vector::polylines(BITPERFECT_D));
 
-/// The wave's silhouette as an alpha mask, one byte per pixel, cached per size.
-fn wave_mask(w: usize, h: usize) -> std::sync::Arc<Vec<u8>> {
-    static MASKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<u8>>>>> =
+/// A filled path's silhouette as an alpha mask, one byte per pixel, the path's own
+/// `view` box mapped onto the w × h pixels, cached per size.
+fn path_mask(name: &'static str, shapes: &[Vec<[f32; 2]>], view: [f32; 4], w: usize, h: usize) -> std::sync::Arc<Vec<u8>> {
+    static MASKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(&'static str, usize, usize), std::sync::Arc<Vec<u8>>>>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut masks = MASKS.lock().unwrap();
-    if let Some(m) = masks.get(&(w, h)) {
+    if let Some(m) = masks.get(&(name, w, h)) {
         return m.clone();
     }
-    let sx = w as f32 / 100.0;
-    let sy = h as f32 / 53.36;
+    let sx = w as f32 / view[2];
+    let sy = h as f32 / view[3];
     let inside = |x: f32, y: f32| {
-        WAVE_SHAPE.iter().any(|poly| {
-            // ray cast: the path's own fill rule is a union of the three bumps
+        shapes.iter().any(|poly| {
+            // ray cast: the path's own fill rule is a union of its shapes
             let mut hit = false;
             let n = poly.len();
             for i in 0..n {
@@ -2278,12 +2411,22 @@ fn wave_mask(w: usize, h: usize) -> std::sync::Arc<Vec<u8>> {
         .map(|i| {
             let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
             // the mask samples the path's own box, not the stretched canvas
-            inside(x / sx, y / sy) as u8 * 255
+            inside(view[0] + x / sx, view[1] + y / sy) as u8 * 255
         })
         .collect();
     let mask = std::sync::Arc::new(mask);
-    masks.insert((w, h), mask.clone());
+    masks.insert((name, w, h), mask.clone());
     mask
+}
+
+/// The wave's silhouette as an alpha mask, one byte per pixel, cached per size.
+fn wave_mask(w: usize, h: usize) -> std::sync::Arc<Vec<u8>> {
+    path_mask("wave", &WAVE_SHAPE, [0.0, 0.0, 100.0, 53.36], w, h)
+}
+
+/// Dolby's double-D as an alpha mask.
+fn dolby_mask(w: usize, h: usize) -> std::sync::Arc<Vec<u8>> {
+    path_mask("dolby", &DOLBY_SHAPE, DOLBY_VIEW, w, h)
 }
 
 /// The stretch of a unit-length path the dash covers at `offset` with dash `dash`,
@@ -2327,10 +2470,38 @@ fn paint_segment(alpha: &mut [f32], w: usize, h: usize, a: [f32; 2], b: [f32; 2]
     }
 }
 
+/// A stroked polyline with the dash windows an offset leaves open, painted into
+/// `alpha` — the wave's arches and Bit-Perfect's waveform walk the same way.
+fn paint_dashes(alpha: &mut [f32], w: usize, h: usize, pts: &[[f32; 2]], stroke: f32, windows: &[(f32, f32)]) {
+    // walk the line by its own length, painting the dash windows the offset leaves open
+    let mut lens = Vec::with_capacity(pts.len());
+    let mut total = 0.0;
+    lens.push(0.0);
+    for pair in pts.windows(2) {
+        total += ((pair[1][0] - pair[0][0]).powi(2) + (pair[1][1] - pair[0][1]).powi(2)).sqrt();
+        lens.push(total);
+    }
+    if total <= 0.0 {
+        return;
+    }
+    for j in 0..pts.len() - 1 {
+        let (la, lb) = (lens[j] / total, lens[j + 1] / total);
+        for &(a, b) in windows {
+            let (a, b) = (a.max(la).min(lb), b.max(la).min(lb));
+            if b <= a {
+                continue;
+            }
+            let at = |l: f32| [pts[j][0] + (pts[j + 1][0] - pts[j][0]) * l, pts[j][1] + (pts[j + 1][1] - pts[j][1]) * l];
+            paint_segment(alpha, w, h, at((a - la) / (lb - la)), at((b - la) / (lb - la)), stroke);
+        }
+    }
+}
+
 /// The wave's live phases: marching while the upgrade runs, then the 0.8 s
-/// resolve-and-seal finale after it lands.
+/// resolve-and-seal finale after it lands; the idle mark is the solid wave.
 #[derive(Clone, Copy)]
 enum WaveAnim {
+    Idle,
     Upgrading,
     Settle(f64),
 }
@@ -2400,6 +2571,7 @@ fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f
     let stroke = (8.5 * sx / 2.0).max(0.75);
     let mut alpha = vec![0.0f32; w_px * h_px];
     let (seal, bloom) = match anim {
+        WaveAnim::Idle => (1.0, 1.0),
         WaveAnim::Upgrading => (0.0, 1.0),
         WaveAnim::Settle(t0) => {
             // `lossless-seal`: the solid wave fades in over 0.18 s from 0.44 s
@@ -2411,6 +2583,7 @@ fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f
     };
     for (i, arch) in ARCH_SHAPES.iter().flatten().enumerate() {
         let (offset, dash) = match anim {
+            WaveAnim::Idle => break,
             WaveAnim::Upgrading => {
                 // `lossless-wave`: 1.6 s a lap, the arches staggered into it
                 let delay = [0.0, -1.360, -1.120][i];
@@ -2425,28 +2598,7 @@ fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f
             }
         };
         let pts: Vec<[f32; 2]> = arch.iter().map(|p| [p[0] * sx, p[1] * sy]).collect();
-        // walk the arch by its own length, painting the dash windows the offset leaves open
-        let mut lens = Vec::with_capacity(pts.len());
-        let mut total = 0.0;
-        lens.push(0.0);
-        for pair in pts.windows(2) {
-            total += ((pair[1][0] - pair[0][0]).powi(2) + (pair[1][1] - pair[0][1]).powi(2)).sqrt();
-            lens.push(total);
-        }
-        if total <= 0.0 {
-            continue;
-        }
-        for j in 0..pts.len() - 1 {
-            let (la, lb) = (lens[j] / total, lens[j + 1] / total);
-            for (a, b) in dash_windows(offset, dash) {
-                let (a, b) = (a.max(la).min(lb), b.max(la).min(lb));
-                if b <= a {
-                    continue;
-                }
-                let at = |l: f32| [pts[j][0] + (pts[j + 1][0] - pts[j][0]) * l, pts[j][1] + (pts[j + 1][1] - pts[j][1]) * l];
-                paint_segment(&mut alpha, w_px, h_px, at((a - la) / (lb - la)), at((b - la) / (lb - la)), stroke);
-            }
-        }
+        paint_dashes(&mut alpha, w_px, h_px, &pts, stroke, &dash_windows(offset, dash));
     }
     let mask = wave_mask(w_px, h_px);
     let mut img = egui::ColorImage::new([w_px, h_px], vec![Color32::TRANSPARENT; w_px * h_px]);
@@ -2456,21 +2608,267 @@ fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f
         img.pixels[i] = Color32::from_white_alpha((a * 255.0).round().clamp(0.0, 255.0) as u8);
     }
     let id = egui::Id::unique("quality-wave-anim");
+    // the fourth slot says whether the texture already stands at the resting
+    // wave: a still image uploads nothing and asks for no frames while it rests
+    let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize, bool)>(id));
+    let solid = matches!(anim, WaveAnim::Idle);
+    let (mut tex, rested) = match stored {
+        Some((t, w, h, drawn)) if w == w_px && h == h_px && (drawn || !solid) => (t, drawn),
+        _ => {
+            let t = ctx.load_texture("quality-wave-anim", img.clone(), egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px, solid)));
+            (t, solid)
+        }
+    };
+    if solid {
+        if !rested {
+            // the handle held the animation's last frame: the resting wave takes it back
+            tex.set(img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, (tex.clone(), w_px, h_px, true)));
+        }
+    } else {
+        // the marching and the resolve run on the frame's clock
+        tex.set(img, egui::TextureOptions::LINEAR);
+        if rested {
+            ctx.data_mut(|d| d.insert_temp(id, (tex.clone(), w_px, h_px, false)));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    let side = height * bloom;
+    let rect = Rect::from_center_size(center, vec2(side * WAVE_ASPECT, side));
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    ui.painter().image(tex.id(), rect, uv, tint);
+}
+
+/// Dolby's double-D, the solid mark of a confirmed Atmos tier, `height` tall.
+fn draw_dolby(ui: &Ui, center: Pos2, height: f32, tint: Color32) {
+    let ctx = ui.ctx();
+    let ppp = ctx.pixels_per_point();
+    let h_px = (height * ppp * 2.0).round().max(8.0) as usize;
+    let w_px = (h_px as f32 * DOLBY_ASPECT).round() as usize;
+    let mask = dolby_mask(w_px, h_px);
+    let img = egui::ColorImage {
+        size: [w_px, h_px],
+        source_size: vec2(w_px as f32, h_px as f32),
+        pixels: mask.iter().map(|&m| Color32::from_white_alpha(m)).collect(),
+    };
+    let id = egui::Id::unique("quality-dolby");
     let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize)>(id));
     let mut tex = match stored {
         Some((t, w, h)) if w == w_px && h == h_px => t,
         _ => {
-            let t = ctx.load_texture("quality-wave-anim", img.clone(), egui::TextureOptions::LINEAR);
+            let t = ctx.load_texture("quality-dolby", img.clone(), egui::TextureOptions::LINEAR);
             ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px)));
             t
         }
     };
     tex.set(img, egui::TextureOptions::LINEAR);
-    let side = height * bloom;
-    let rect = Rect::from_center_size(center, vec2(side * WAVE_ASPECT, side));
+    let rect = Rect::from_center_size(center, vec2(height * DOLBY_ASPECT, height));
     let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     ui.painter().image(tex.id(), rect, uv, tint);
-    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// Bit-Perfect's waveform phases: the 1.15 s `bitperfect-resolve` draws the line
+/// in from its start once per song, with the 0.55 s bloom at its end; then the
+/// solid stroke.
+#[derive(Clone, Copy)]
+enum BitPerfectAnim {
+    Idle,
+    Settle(f64),
+}
+
+/// Draws the Bit-Perfect waveform `height` tall, tinted `tint`.
+fn draw_bitperfect(ui: &Ui, center: Pos2, height: f32, anim: BitPerfectAnim, now: f64, tint: Color32) {
+    let ctx = ui.ctx();
+    let ppp = ctx.pixels_per_point();
+    // the svg fits its 20 × 12 box into 17 × 11: a uniform 0.85, centred
+    let h_px = (height * ppp * 2.0).round().max(8.0) as usize;
+    let w_px = (h_px as f32 * BITPERFECT_ASPECT).round() as usize;
+    let (sx, sy) = (w_px as f32 / 20.0, h_px as f32 / 12.0);
+    let stroke = (BITPERFECT_STROKE * sx / 2.0).max(0.75);
+    let mut alpha = vec![0.0f32; w_px * h_px];
+    let mut bloom = 1.0;
+    let windows = match anim {
+        BitPerfectAnim::Idle => vec![(0.0, 1.0)],
+        BitPerfectAnim::Settle(t0) => {
+            // `bitperfect-resolve`: 1.15 s from a 1.0 offset to none, 0.08 s in —
+            // the waveform draws in from its start
+            let u = ((now - t0 - 0.08) / 1.15).clamp(0.0, 1.0) as f32;
+            // `bitperfect-bloom`: the group scales to 1.09 at the 45% mark and back, 1.08 s in
+            let v = ((now - t0 - 1.08) / 0.55).clamp(0.0, 1.0) as f32;
+            bloom = 1.0 + 0.09 * if v < 0.45 { v / 0.45 } else { 1.0 - (v - 0.45) / 0.55 };
+            vec![(0.0, cubic_bezier(0.22, 1.0, 0.36, 1.0, u))]
+        }
+    };
+    let pts: Vec<[f32; 2]> = BITPERFECT_SHAPE.iter().flatten().map(|p| [p[0] * sx, p[1] * sy]).collect();
+    paint_dashes(&mut alpha, w_px, h_px, &pts, stroke, &windows);
+    let mut img = egui::ColorImage::new([w_px, h_px], vec![Color32::TRANSPARENT; w_px * h_px]);
+    for i in 0..alpha.len() {
+        img.pixels[i] = Color32::from_white_alpha((alpha[i].min(1.0) * 255.0).round() as u8);
+    }
+    let id = egui::Id::unique("quality-bitperfect");
+    // the fourth slot says whether the texture already stands at the resting
+    // stroke: a still image uploads nothing and asks for no frames while it rests
+    let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize, bool)>(id));
+    let solid = matches!(anim, BitPerfectAnim::Idle);
+    let (mut tex, rested) = match stored {
+        Some((t, w, h, drawn)) if w == w_px && h == h_px && (drawn || !solid) => (t, drawn),
+        _ => {
+            let t = ctx.load_texture("quality-bitperfect", img.clone(), egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px, solid)));
+            (t, solid)
+        }
+    };
+    if solid {
+        if !rested {
+            // the handle held the resolve's last frame: the resting stroke takes it back
+            tex.set(img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, (tex.clone(), w_px, h_px, true)));
+        }
+    } else {
+        // the resolve and its bloom run on the frame's clock
+        tex.set(img, egui::TextureOptions::LINEAR);
+        if rested {
+            ctx.data_mut(|d| d.insert_temp(id, (tex.clone(), w_px, h_px, false)));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    let side = height * bloom;
+    let rect = Rect::from_center_size(center, vec2(side * BITPERFECT_ASPECT, side));
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    ui.painter().image(tex.id(), rect, uv, tint);
+}
+
+// ------------------------------------------------------------------ badge fx
+//
+// BitChord-PC's badge mount and label re-mount: a mark coming in rides the 0.3 s
+// `enter` (opacity 0, scale 1.02), and the word melting into the next tier rides
+// the 0.32 s `morph` (opacity 0, scale 0.74, its blur clearing) — both on the
+// panel's ease-out. The confirmed word wears the phone's ShimmerText: 55% white,
+// with a soft white band sweeping it once every 3 s.
+
+/// What one badge site drew last frame, so it can tell a mount from a word change.
+#[derive(Clone, Default)]
+struct BadgeSeen {
+    drawn: bool,
+    word: Option<String>,
+    enter_at: Option<f64>,
+    morph_at: Option<f64>,
+}
+
+/// The enter and morph a badge site runs this frame — each the eased progress it
+/// rides, 1 settled. `drawn`/`word` are what the badge shows this frame; nothing
+/// drawn resets both.
+fn badge_fx(ui: &Ui, site: &str, drawn: bool, word: Option<&str>, now: f64) -> (f32, f32) {
+    let id = egui::Id::unique(("badge-fx", site));
+    let mut s = ui.ctx().data(|d| d.get_temp::<BadgeSeen>(id)).unwrap_or_default();
+    let out;
+    if theme::speed() <= 0.0 {
+        // Reduce motion lands the mark and its word at once.
+        s.drawn = drawn;
+        s.word = word.map(str::to_owned);
+        s.enter_at = None;
+        s.morph_at = None;
+        out = (1.0, 1.0);
+    } else {
+        if drawn && !s.drawn {
+            s.enter_at = Some(now);
+        }
+        if drawn && s.drawn && s.word.as_deref() != word {
+            s.morph_at = Some(now);
+        }
+        s.drawn = drawn;
+        s.word = if drawn { word.map(str::to_owned) } else { None };
+        let step = |t: Option<f64>, dur: f32| -> f32 {
+            let Some(t0) = t else { return 1.0 };
+            let u = ((now - t0) / (dur * theme::speed()) as f64).clamp(0.0, 1.0) as f32;
+            if u < 1.0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            // `ease-out-panel`
+            cubic_bezier(0.215, 0.61, 0.355, 1.0, u)
+        };
+        out = (step(s.enter_at, 0.3), step(s.morph_at, 0.32));
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, s));
+    out
+}
+
+/// BitChord-PC's `badge-shine` (the phone's ShimmerText): the confirmed word sits
+/// at 55% white, and a soft white band — full white at its crest, ramping back over
+/// 20% of the word either side — sweeps it once every 3 s. The word's strips carry
+/// the band's ramp; outside it the word is the resting ink.
+fn paint_shine_word(ui: &Ui, at: Pos2, g: &std::sync::Arc<egui::Galley>, now: f64) {
+    // Reduce motion: the resting word alone — no band crossing it, no frames spent
+    // sweeping one.
+    if theme::speed() <= 0.0 {
+        ui.painter().galley_with_override_text_color(at, g.clone(), Color32::from_white_alpha(140));
+        return;
+    }
+    let w = g.size().x;
+    let h = g.size().y;
+    // `background-position` 150% → −50%: the crest crosses left to right each lap
+    let u = (now / 3.0).rem_euclid(1.0) as f32;
+    let peak = w * (2.0 * u - 0.5);
+    let ramp = 0.2 * w;
+    let crest = |x: f32| 0.55 + 0.45 * (1.0 - ((x - peak) / ramp).abs().min(1.0));
+    // the resting word, then the band's strips over it
+    ui.painter().galley_with_override_text_color(at, g.clone(), Color32::from_white_alpha(140));
+    if peak + ramp <= 0.0 || peak - ramp >= w {
+        // the band is out of the word: with the resting glyphs asking for no frames
+        // of their own, the next frame it owes is its return, and this is what
+        // brings it back on time
+        let wait = (if peak + ramp <= 0.0 { 0.15 - u } else { 1.15 - u }) * 3.0;
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(f64::from(wait.max(0.0))));
+        return;
+    }
+    const STRIPS: usize = 12;
+    for i in 0..STRIPS {
+        let (a, b) = ((peak - ramp) + 2.0 * ramp * i as f32 / STRIPS as f32, (peak - ramp) + 2.0 * ramp * (i + 1) as f32 / STRIPS as f32);
+        let (a, b) = (a.max(0.0).min(w), b.max(0.0).min(w));
+        if b <= a {
+            continue;
+        }
+        let p = ui.painter().with_clip_rect(Rect::from_min_max(pos2(at.x + a, at.y), pos2(at.x + b, at.y + h)));
+        p.galley_with_override_text_color(at, g.clone(), Color32::from_white_alpha((crest((a + b) / 2.0) * 255.0) as u8));
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// The badge's word — the confirmed word in its shine, and when the tier changed,
+/// the word melting in (their `morph`): 0.74 with its blur clearing behind the
+/// crisp letters, on the panel's ease-out. The unconfirmed word (a lossy stream's
+/// name, the Shared fallback) takes the same mount in its own flat register —
+/// `text-white/45`, no band crossing it.
+fn badge_word(app: &mut App, ui: &mut Ui, at: Pos2, g: &std::sync::Arc<egui::Galley>, morph: f32, now: f64, confirmed: bool) {
+    let morphing = morph < 0.9995 && theme::speed() > 0.0;
+    let prev = ui.opacity();
+    if morphing {
+        ui.multiply_opacity(morph);
+        // its blur clearing: the word's own glow, fading as the letters arrive
+        if let Some((tex, glow_rect, uv)) = app.lyric_view.text_glow(ui.ctx(), g.clone(), at, 5.0) {
+            ui.painter().image(tex, glow_rect, uv, theme::with_alpha(Color32::WHITE, (1.0 - morph) * 0.55));
+        }
+    }
+    let layer = ui.layer_id();
+    let start = ui.painter().add(egui::Shape::Noop);
+    if confirmed {
+        paint_shine_word(ui, at, g, now);
+    } else {
+        // the unconfirmed register: the phone's `text-white/45`, flat
+        ui.painter().galley_with_override_text_color(at, g.clone(), Color32::from_white_alpha(115));
+    }
+    if morphing {
+        let s = 0.74 + 0.26 * morph;
+        let o = at + g.size() / 2.0;
+        ui.ctx().graphics_mut(|gfx| {
+            let list = gfx.entry(layer);
+            let end = list.next_idx();
+            let t = egui::emath::TSTransform::from_translation(o.to_vec2()) * egui::emath::TSTransform::from_scaling(s) * egui::emath::TSTransform::from_translation(-o.to_vec2());
+            list.transform_range(start, end, t);
+        });
+        ui.set_opacity(prev);
+    }
 }
 
 // ------------------------------------------------------------------ mixing badge
@@ -2620,76 +3018,137 @@ fn mixing_label(app: &mut App, ui: &mut Ui, at: Pos2, ink: Color32, frame: MixFr
     x - at.x
 }
 
+/// Bit-Perfect — the output mode's own state, not a stream tier: the exclusive
+/// output running, the way BitChord-PC's badge reads its `exclusiveState`. A remote
+/// destination or a fallback shares the mix, not the bits, so it is not the
+/// badge's to say.
+fn bit_perfect(active: &crate::audio::ActiveOutput) -> bool {
+    !active.remote && active.fallback_reason.is_none() && active.mode.is_exclusive()
+}
+
 /// What the quality area shows: a verified upgrade in progress wins over an
-/// already-shown mark, lossy or not, because that mark is about to change.
+/// already-shown mark, lossy or not, because that mark is about to change; Bit-Perfect
+/// over the measured tiers; and of those only Lossless, Hi-Res Lossless and Dolby
+/// Atmos wear a glyph. A lossy stream keeps the fork's own word — the phone's
+/// filter drops it, the fork keeps its name — and the Shared fallback its own,
+/// when no quality word takes the line.
 enum QualityBadge<'a> {
     None,
     Upgrading,
+    BitPerfect,
     Info(&'a crate::hires::Info),
+    /// A lossy stream's own word (its codec's name or its bitrate tier), drawn
+    /// without a glyph: the fork's own info, kept in the badge's new language.
+    Lossy(&'a crate::hires::Info),
+    /// The output's standalone Shared fallback word, with no quality word taking
+    /// the line.
+    Output(&'static str),
 }
 
-fn quality_badge(audio_info: Option<&crate::hires::Info>, upgrading: bool) -> QualityBadge<'_> {
+fn quality_badge<'a>(audio_info: Option<&'a crate::hires::Info>, upgrading: bool, bit_perfect: bool, output: Option<&'static str>) -> QualityBadge<'a> {
     if upgrading {
         QualityBadge::Upgrading
+    } else if bit_perfect {
+        QualityBadge::BitPerfect
     } else if let Some(info) = audio_info {
-        QualityBadge::Info(info)
+        if has_quality_glyph(info) {
+            QualityBadge::Info(info)
+        } else {
+            QualityBadge::Lossy(info)
+        }
     } else {
-        QualityBadge::None
+        output.map_or(QualityBadge::None, QualityBadge::Output)
     }
+}
+
+/// The output's standalone word, the fork's own label: the exclusive ask fell back
+/// to the shared mixer, and with no quality word taking the line the fallback is
+/// worth its say. A plain Shared mix never asked for exclusivity, so it keeps its
+/// silence — and the exclusive ask is Bit-Perfect's to answer, not a label's.
+fn output_only_label(active: &crate::audio::ActiveOutput) -> Option<&'static str> {
+    (!active.remote && active.fallback_reason.is_some()).then_some("Shared")
 }
 
 /// How wide the quality mark is, so a line can leave room for it.
 pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
     let now = ui.input(|i| i.time);
     let frame = mix_frame(ui.ctx(), app.mixing(), now);
-    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
+    let word = |ui: &Ui, text: &str| widgets::galley(ui, text, badge_font(small), Color32::WHITE, 200.0).size().x;
+    let bitperfect = bit_perfect(&app.audio.active_output());
+    let output = output_only_label(&app.audio.active_output());
+    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect, output) {
         QualityBadge::Upgrading => {
-            let label = tr!("player-quality-upgrading");
-            let text = widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
-            text + glyph_side(small) * WAVE_ASPECT + 5.0
+            let drawn = true;
+            let text = word(ui, tr!("player-quality-upgrading"));
+            let _ = badge_fx(ui, "np", drawn, Some(tr!("player-quality-upgrading")), now);
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            text + WAVE_SIDE * WAVE_ASPECT + BADGE_GAP
         }
-        QualityBadge::Info(info) => {
-            let gh = glyph_side(small);
-            if info.atmos && !frame.active {
-                return gh * quality_icon_aspect(true);
-            }
+        QualityBadge::BitPerfect => {
             // A mix in progress wears its own name in place of the mark: while the
             // cover ramps, each keeps the share of the line it still fills.
-            let quality = widgets::galley(ui, info.badge(), badge_font(small), Color32::WHITE, 200.0).size().x * frame.quality_fade;
-            let glyph = if has_quality_glyph(info) { (gh * quality_mark_aspect(info.atmos) + 5.0) * frame.quality_fade } else { 0.0 };
-            let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x * frame.mix_fade;
-            quality + glyph + mixing
+            let glyph = (BITPERFECT_SIDE * BITPERFECT_ASPECT + BADGE_GAP) * frame.quality_fade;
+            let text = word(ui, "Bit-Perfect") * frame.quality_fade;
+            let mixing = word(ui, tr!("player-quality-mixing")) * frame.mix_fade;
+            let track = app.current().map(|t| t.id.clone());
+            let _ = bitperfect_anim(ui.ctx(), track.as_deref(), true, now);
+            let _ = badge_fx(ui, "np", !frame.active, Some("Bit-Perfect"), now);
+            glyph + text + mixing
+        }
+        QualityBadge::Info(info) => {
+            // A mix in progress wears its own name in place of the mark: while the
+            // cover ramps, each keeps the share of the line it still fills.
+            let glyph_w = if info.atmos { DOLBY_SIDE * DOLBY_ASPECT } else { WAVE_SIDE * WAVE_ASPECT };
+            let glyph = (glyph_w + BADGE_GAP) * frame.quality_fade;
+            let text = word(ui, info.badge()) * frame.quality_fade;
+            let mixing = word(ui, tr!("player-quality-mixing")) * frame.mix_fade;
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            let _ = badge_fx(ui, "np", !frame.active, Some(info.badge()), now);
+            glyph + text + mixing
+        }
+        QualityBadge::Lossy(info) => {
+            // The word's own width is all the room it asks: no glyph dresses a
+            // lossy stream, and a blend still takes its share of the line.
+            let text = word(ui, info.badge()) * frame.quality_fade;
+            let mixing = word(ui, tr!("player-quality-mixing")) * frame.mix_fade;
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            let _ = badge_fx(ui, "np", !frame.active, Some(info.badge()), now);
+            text + mixing
+        }
+        QualityBadge::Output(out) => {
+            let text = word(ui, out) * frame.quality_fade;
+            let mixing = word(ui, tr!("player-quality-mixing")) * frame.mix_fade;
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            let _ = badge_fx(ui, "np", !frame.active, Some(out), now);
+            text + mixing
         }
         QualityBadge::None => {
-            let label = output_only_label(&app.audio.active_output());
-            let text = label.map_or(0.0, |label| widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x);
-            let mixing = if frame.mix_fade > 0.001 {
-                widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x * frame.mix_fade + if label.is_some() { 5.0 } else { 0.0 }
-            } else {
-                0.0
-            };
-            text + mixing
+            let mixing = word(ui, tr!("player-quality-mixing")) * frame.mix_fade;
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            let _ = badge_fx(ui, "np", false, None, now);
+            mixing
         }
     }
 }
 
-/// The quality mark — a glyph and the stream's name, tinted with the theme — drawn at
-/// `at`; a click opens its details. Returns how much room it took.
+/// The quality mark — BitChord-PC's QualityBadge, 1:1: the tier's own glyph at its
+/// own size, the confirmed word in white wearing the phone's ShimmerText, a mount
+/// riding the 0.3 s enter and a word change the 0.32 s morph — drawn at `at`; a
+/// click opens its details. Returns how much room it took.
 pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: bool) -> f32 {
     let now = ui.input(|i| i.time);
-    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
+    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bit_perfect(&app.audio.active_output()), output_only_label(&app.audio.active_output())) {
         QualityBadge::Upgrading => {
             // A verified upgrade at work: the wave's arches march while the copy is
             // prepared, and the label breathes with them.
             let font = badge_font(small);
-            let gh = glyph_side(small);
             let pulse = badge_pulse(now);
             let accent = app.accent_color();
             let ink = theme::with_alpha(theme::lerp_color(accent, Color32::WHITE, 0.20), pulse);
             let mark = theme::with_alpha(accent, pulse);
             let g = widgets::galley(ui, tr!("player-quality-upgrading"), font, ink, 200.0);
             let w = audio_badge_width(ui, app, small);
-            let h = g.size().y.max(gh);
+            let h = g.size().y.max(WAVE_SIDE);
             let rect = Rect::from_min_size(at, vec2(w, h));
             // The details stay reachable while the copy is prepared: the click keeps
             // its target on what plays now — the stream's, or the output's without a
@@ -2698,103 +3157,197 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             let mut x = at.x;
             let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
-            draw_lossless_wave(ui, pos2(x + gh * WAVE_ASPECT / 2.0, at.y + h / 2.0), gh, anim, now, mark);
-            x += gh * WAVE_ASPECT + 5.0;
+            draw_lossless_wave(ui, pos2(x + WAVE_SIDE * WAVE_ASPECT / 2.0, at.y + h / 2.0), WAVE_SIDE, anim, now, mark);
+            x += WAVE_SIDE * WAVE_ASPECT + BADGE_GAP;
             ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
-            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| playing_details_menu(ui, app));
+            w
+        }
+        QualityBadge::BitPerfect => {
+            let font = badge_font(small);
+            let frame = mix_frame(ui.ctx(), app.mixing(), now);
+            let g = widgets::galley(ui, "Bit-Perfect", font.clone(), Color32::WHITE, 200.0);
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
+            let w = audio_badge_width(ui, app, small);
+            let (enter, morph) = badge_fx(ui, "np", !frame.active, Some("Bit-Perfect"), now);
+            let h = g.size().y.max(BITPERFECT_SIDE);
+            let rect = Rect::from_min_size(at, vec2(w, h));
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
+            let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            // `hover:opacity-80`: the mark dips, never tints
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
+            let prev = ui.opacity();
+            ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
+            let track = app.current().map(|t| t.id.clone());
+            let anim = bitperfect_anim(ui.ctx(), track.as_deref(), true, now);
+            let qf = frame.quality_fade;
+            // the confirmed mark: white at 75%, the word at 55% with its passing shine
+            let glyph_ink = theme::with_alpha(Color32::WHITE, 0.75 * qf);
+            let bp_w = BITPERFECT_SIDE * BITPERFECT_ASPECT;
+            draw_bitperfect(ui, pos2(at.x + bp_w / 2.0, at.y + h / 2.0), BITPERFECT_SIDE, anim, now, glyph_ink);
+            let mut x = at.x + (bp_w + BADGE_GAP) * qf;
+            // The word fades with the mark: full-width and opaque it would outstay
+            // the width the line still reserves for it, mid-handoff.
+            let word_opacity = ui.opacity();
+            ui.multiply_opacity(qf);
+            if qf > 0.005 {
+                badge_word(app, ui, pos2(x, at.y + (h - g.size().y) / 2.0), &g, morph, now, true);
+            }
+            ui.set_opacity(word_opacity);
+            // While the two songs blend, the name ripples centre-outward over the mark.
+            if frame.mix_fade > 0.001 {
+                let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
+                mixing_label(app, ui, pos2(x, at.y + (h - gm.size().y) / 2.0), ink, frame, small);
+            }
+            ui.set_opacity(prev);
+            // Stats carry their song's generation: one skipped past must not show for the next.
+            let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+            let app_ref: &App = &*app;
+            super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, app_ref, stats));
             w
         }
         QualityBadge::Info(info) => {
             let info = info.clone();
             let font = badge_font(small);
             let frame = mix_frame(ui.ctx(), app.mixing(), now);
-            let gh = glyph_side(small);
-            // Dolby's lockup carries its own words, so it stands alone instead of beside them.
-            let lockup = info.atmos && !frame.active;
-            let glyph = has_quality_glyph(&info) && !lockup;
             let g = widgets::galley(ui, info.badge(), font.clone(), Color32::WHITE, 200.0);
             let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
             let w = audio_badge_width(ui, app, small);
-            let h = if lockup { gh } else { g.size().y.max(if glyph { gh } else { 0.0 }) };
+            let (enter, morph) = badge_fx(ui, "np", !frame.active, Some(info.badge()), now);
+            let atmos = info.atmos;
+            let side = if atmos { DOLBY_SIDE } else { WAVE_SIDE };
+            let glyph_w = if atmos { DOLBY_SIDE * DOLBY_ASPECT } else { WAVE_SIDE * WAVE_ASPECT };
+            let h = g.size().y.max(side);
             let rect = Rect::from_min_size(at, vec2(w, h));
             let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
             let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
-            // Lossless and Atmos wear the song's colour; anything lossy stays quiet.
-            let (ink, tint) = if info.lossless() || info.atmos {
-                let accent = app.accent_color();
-                (theme::lerp_color(accent, Color32::WHITE, 0.10 + 0.30 * hover), theme::with_alpha(accent, 0.85 + 0.15 * hover))
-            } else {
-                (theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover), theme::text_dim())
-            };
-            if lockup {
-                paint_quality_icon(ui, rect.center(), gh, true, tint, false);
-            } else {
-                let qf = frame.quality_fade;
-                let mut x = at.x;
-                if glyph {
-                    let icon_w = gh * quality_mark_aspect(info.atmos);
-                    // An upgrade just landed for this song: the arches resolve and the
-                    // wave seals in before the mark is the ordinary one again.
-                    if !info.atmos && let Some(anim) = wave_anim(app, ui) {
-                        draw_lossless_wave(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, anim, now, theme::with_alpha(tint, qf));
-                    } else {
-                        paint_quality_icon(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, info.atmos, theme::with_alpha(tint, qf), true);
-                    }
-                    x += (icon_w + 5.0) * qf;
-                }
-                if qf > 0.005 {
-                    ui.painter().galley_with_override_text_color(pos2(x, at.y + (h - g.size().y) / 2.0), g.clone(), theme::with_alpha(ink, qf));
-                }
-                // While the two songs blend, the name ripples centre-outward over the mark.
-                if frame.mix_fade > 0.001 {
-                    let my = at.y + (h - gm.size().y) / 2.0;
-                    mixing_label(app, ui, pos2(x, my), ink, frame, small);
-                }
-            }
-            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
-            w
-        }
-        QualityBadge::None => {
-            let active = app.audio.active_output();
-            let label = output_only_label(&active);
-            let font = badge_font(small);
-            let frame = mix_frame(ui.ctx(), app.mixing(), now);
-            let mixing = frame.mix_fade > 0.001;
-            if label.is_none() && !mixing {
-                return 0.0;
-            }
-            let g = label.map(|label| widgets::galley(ui, label, font.clone(), Color32::WHITE, 200.0));
-            let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
-            let w = g.as_ref().map_or(0.0, |g| g.size().x) + if mixing { gm.size().x * frame.mix_fade + if g.is_some() { 5.0 } else { 0.0 } } else { 0.0 };
-            let h = g.as_ref().map_or(gm.size().y, |g| g.size().y);
+            // `hover:opacity-80`: the mark dips, never tints
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
+            let prev = ui.opacity();
+            ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
+            let qf = frame.quality_fade;
+            // the confirmed mark: white at 75%, the word at 55% with its passing shine
+            let glyph_ink = theme::with_alpha(Color32::WHITE, 0.75 * qf);
             let mut x = at.x;
-            if let Some(g) = &g {
-                let rect = Rect::from_min_size(at, vec2(w, h));
-                let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
-                let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
-                let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-                let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
-                let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
-                ui.painter().galley(at, g.clone(), ink);
-                x += g.size().x;
-                // Stats carry their song's generation: one skipped past must not show for the next.
-                {
-                    let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
-                    let app_ref: &App = &*app;
-                    super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
-                        output_only_menu(ui, app_ref, stats)
-                    });
-                }
+            // An upgrade just landed for this song: the arches resolve and the wave
+            // seals in before the mark is the ordinary one again.
+            if atmos {
+                draw_dolby(ui, pos2(x + glyph_w / 2.0, at.y + h / 2.0), side, glyph_ink);
+            } else if let Some(anim) = wave_anim(app, ui) {
+                draw_lossless_wave(ui, pos2(x + glyph_w / 2.0, at.y + h / 2.0), side, anim, now, glyph_ink);
+            } else {
+                draw_lossless_wave(ui, pos2(x + glyph_w / 2.0, at.y + h / 2.0), side, WaveAnim::Idle, now, glyph_ink);
             }
-            if mixing {
-                if g.is_some() {
-                    x += 5.0;
-                }
+            x += (glyph_w + BADGE_GAP) * qf;
+            // The word fades with the mark: full-width and opaque it would outstay
+            // the width the line still reserves for it, mid-handoff.
+            let word_opacity = ui.opacity();
+            ui.multiply_opacity(qf);
+            if qf > 0.005 {
+                badge_word(app, ui, pos2(x, at.y + (h - g.size().y) / 2.0), &g, morph, now, true);
+            }
+            ui.set_opacity(word_opacity);
+            // While the two songs blend, the name ripples centre-outward over the mark.
+            if frame.mix_fade > 0.001 {
                 let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
                 mixing_label(app, ui, pos2(x, at.y + (h - gm.size().y) / 2.0), ink, frame, small);
             }
+            ui.set_opacity(prev);
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
+            w
+        }
+        QualityBadge::Lossy(info) => {
+            // The fork keeps a lossy stream's name where the phone's filter drops
+            // it: the word alone in the badge's unconfirmed register — no glyph to
+            // dress a lossy stream in, no shine to confirm it — its stream's
+            // details the same click away the measured tiers' are.
+            let info = info.clone();
+            let font = badge_font(small);
+            let frame = mix_frame(ui.ctx(), app.mixing(), now);
+            let g = widgets::galley(ui, info.badge(), font.clone(), Color32::WHITE, 200.0);
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
+            let w = audio_badge_width(ui, app, small);
+            let (enter, morph) = badge_fx(ui, "np", !frame.active, Some(info.badge()), now);
+            let h = g.size().y;
+            let rect = Rect::from_min_size(at, vec2(w, h));
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            // `hover:opacity-80`: the mark dips, never tints
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
+            let prev = ui.opacity();
+            ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
+            let qf = frame.quality_fade;
+            // The word fades with the mark: full-width and opaque it would outstay
+            // the width the line still reserves for it, mid-handoff.
+            let word_opacity = ui.opacity();
+            ui.multiply_opacity(qf);
+            if qf > 0.005 {
+                badge_word(app, ui, at, &g, morph, now, false);
+            }
+            ui.set_opacity(word_opacity);
+            // While the two songs blend, the name ripples centre-outward over the mark.
+            if frame.mix_fade > 0.001 {
+                let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
+                mixing_label(app, ui, pos2(at.x, at.y + (h - gm.size().y) / 2.0), ink, frame, small);
+            }
+            ui.set_opacity(prev);
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
+            w
+        }
+        QualityBadge::Output(out) => {
+            // The Shared fallback's own word, the last word on the line when no
+            // quality word takes it — the output's details a click away, the same
+            // mount and register the stream's words ride.
+            let font = badge_font(small);
+            let frame = mix_frame(ui.ctx(), app.mixing(), now);
+            let g = widgets::galley(ui, out, font.clone(), Color32::WHITE, 200.0);
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
+            let w = audio_badge_width(ui, app, small);
+            let (enter, morph) = badge_fx(ui, "np", !frame.active, Some(out), now);
+            let h = g.size().y;
+            let rect = Rect::from_min_size(at, vec2(w, h));
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
+            let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            // `hover:opacity-80`: the mark dips, never tints
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
+            let prev = ui.opacity();
+            ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
+            let qf = frame.quality_fade;
+            // The word fades with the mark: full-width and opaque it would outstay
+            // the width the line still reserves for it, mid-handoff.
+            let word_opacity = ui.opacity();
+            ui.multiply_opacity(qf);
+            if qf > 0.005 {
+                badge_word(app, ui, at, &g, morph, now, false);
+            }
+            ui.set_opacity(word_opacity);
+            // While the two songs blend, the name ripples centre-outward over the mark.
+            if frame.mix_fade > 0.001 {
+                let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
+                mixing_label(app, ui, pos2(at.x, at.y + (h - gm.size().y) / 2.0), ink, frame, small);
+            }
+            ui.set_opacity(prev);
+            // Stats carry their song's generation: one skipped past must not show for the next.
+            let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+            let app_ref: &App = &*app;
+            super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, app_ref, stats));
+            w
+        }
+        QualityBadge::None => {
+            // No mark of its own: only a blend in progress wears the line, until it ends.
+            let frame = mix_frame(ui.ctx(), app.mixing(), now);
+            if frame.mix_fade <= 0.001 {
+                return 0.0;
+            }
+            let w = audio_badge_width(ui, app, small);
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0);
+            let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
+            let at = pos2(at.x + (w - gm.size().x * frame.mix_fade) / 2.0, at.y);
+            mixing_label(app, ui, at, ink, frame, small);
             w
         }
     }
@@ -2805,16 +3358,37 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
 pub(super) fn audio_badge_icon_width(ui: &Ui, app: &App, small: bool) -> f32 {
     let now = ui.input(|i| i.time);
     let frame = mix_frame(ui.ctx(), app.mixing(), now);
-    let gh = glyph_side(small);
-    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
-        QualityBadge::Upgrading => gh * WAVE_ASPECT,
+    let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x;
+    let bitperfect = bit_perfect(&app.audio.active_output());
+    let output = output_only_label(&app.audio.active_output());
+    match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect, output) {
+        QualityBadge::Upgrading => {
+            let _ = badge_fx(ui, "mini", true, None, now);
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            WAVE_SIDE * WAVE_ASPECT
+        }
+        QualityBadge::BitPerfect => {
+            let _ = badge_fx(ui, "mini", !frame.active, None, now);
+            let track = app.current().map(|t| t.id.clone());
+            let _ = bitperfect_anim(ui.ctx(), track.as_deref(), true, now);
+            BITPERFECT_SIDE * BITPERFECT_ASPECT * frame.quality_fade + mixing * frame.mix_fade
+        }
         QualityBadge::Info(info) => {
-            let glyph = if has_quality_glyph(info) { gh * quality_mark_aspect(info.atmos) } else { 0.0 };
-            let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x;
+            let _ = badge_fx(ui, "mini", !frame.active, None, now);
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            let glyph = if info.atmos { DOLBY_SIDE * DOLBY_ASPECT } else { WAVE_SIDE * WAVE_ASPECT };
             glyph * frame.quality_fade + mixing * frame.mix_fade
         }
+        // A word without a glyph has no compact mark: the mini player keeps its
+        // plain line, a blend's rippling name its only extra.
+        QualityBadge::Lossy(_) | QualityBadge::Output(_) => {
+            let _ = badge_fx(ui, "mini", false, None, now);
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
+            mixing * frame.mix_fade
+        }
         QualityBadge::None => {
-            let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x;
+            let _ = badge_fx(ui, "mini", false, None, now);
+            let _ = bitperfect_anim(ui.ctx(), None, false, now);
             mixing * frame.mix_fade
         }
     }
@@ -2823,55 +3397,129 @@ pub(super) fn audio_badge_icon_width(ui: &Ui, app: &App, small: bool) -> f32 {
 pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, small: bool) {
     let now = ui.input(|i| i.time);
     let frame = mix_frame(ui.ctx(), app.mixing(), now);
-    let gh = glyph_side(small);
-    let info = match quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality) {
+    let bitperfect = bit_perfect(&app.audio.active_output());
+    let what = quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect, output_only_label(&app.audio.active_output()));
+    let (enter, _) = match &what {
+        QualityBadge::Upgrading => badge_fx(ui, "mini", true, None, now),
+        QualityBadge::BitPerfect | QualityBadge::Info(_) => badge_fx(ui, "mini", !frame.active, None, now),
+        QualityBadge::Lossy(_) | QualityBadge::Output(_) | QualityBadge::None => badge_fx(ui, "mini", false, None, now),
+    };
+    match what {
         QualityBadge::Upgrading => {
             let accent = app.accent_color();
             let mark = theme::with_alpha(accent, badge_pulse(now));
-            let rect = Rect::from_center_size(center, vec2(gh * WAVE_ASPECT, gh));
+            let rect = Rect::from_center_size(center, vec2(WAVE_SIDE * WAVE_ASPECT, WAVE_SIDE));
             // The glyph keeps its details target while the copy is prepared, the
             // same one the full badge's carries.
             let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
-            draw_lossless_wave(ui, center, gh, anim, now, mark);
-            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
+            draw_lossless_wave(ui, center, WAVE_SIDE, anim, now, mark);
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| playing_details_menu(ui, app));
             return;
         }
-        QualityBadge::Info(info) if has_quality_glyph(info) => info.clone(),
-        QualityBadge::Info(_) | QualityBadge::None if frame.mix_fade > 0.001 => {
-            // No mark of its own while a blend runs: the compact name ripples in its place.
-            let gm = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0);
-            let accent = app.accent_color();
-            let ink = theme::lerp_color(accent, Color32::WHITE, 0.10);
-            let at = pos2(center.x - gm.size().x * frame.mix_fade / 2.0, center.y - gm.size().y / 2.0);
-            mixing_label(app, ui, at, ink, frame, true);
+        QualityBadge::BitPerfect => {
+            // The compact mark: the primary colour at 75% (`text-primary/75`), its
+            // entry resolve once per song.
+            let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), BITPERFECT_SIDE));
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
+            let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
+            let prev = ui.opacity();
+            ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
+            let track = app.current().map(|t| t.id.clone());
+            let anim = bitperfect_anim(ui.ctx(), track.as_deref(), true, now);
+            let tint = theme::with_alpha(app.accent_color(), 0.75 * frame.quality_fade);
+            draw_bitperfect(ui, center, BITPERFECT_SIDE, anim, now, tint);
+            if frame.mix_fade > 0.001 {
+                compact_mixing(app, ui, center, frame, small);
+            }
+            ui.set_opacity(prev);
+            // Stats carry their song's generation: one skipped past must not show for the next.
+            let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+            let app_ref: &App = &*app;
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, app_ref, stats));
             return;
         }
-        _ => return,
-    };
-    let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), gh));
-    let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
-    let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-    let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
+        QualityBadge::Info(info) => {
+            let info = info.clone();
+            let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), WAVE_SIDE));
+            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
+            let prev = ui.opacity();
+            ui.multiply_opacity((1.0 - 0.2 * hover) * enter);
+            // The compact mark: the primary colour at 75% (`text-primary/75`) — the
+            // accent the fork's own marks always wore, the phone's own compact read
+            let tint = theme::with_alpha(app.accent_color(), 0.75 * frame.quality_fade);
+            // An upgrade just landed for this song: the arches resolve and the wave seals
+            // in before the mark is the ordinary one again.
+            if info.atmos {
+                draw_dolby(ui, center, DOLBY_SIDE, tint);
+            } else if let Some(anim) = wave_anim(app, ui) {
+                draw_lossless_wave(ui, center, WAVE_SIDE, anim, now, tint);
+            } else {
+                draw_lossless_wave(ui, center, WAVE_SIDE, WaveAnim::Idle, now, tint);
+            }
+            if frame.mix_fade > 0.001 {
+                // The mark fades out as the name ripples in, over the same place.
+                compact_mixing(app, ui, center, frame, small);
+            }
+            ui.set_opacity(prev);
+            glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
+        }
+        // A word without a glyph has no compact mark either: a blend's rippling
+        // name is the mini player's only word then.
+        QualityBadge::Lossy(_) | QualityBadge::Output(_) | QualityBadge::None => {
+            if frame.mix_fade > 0.001 {
+                // No mark of its own while a blend runs: the compact name ripples in its place.
+                compact_mixing(app, ui, center, frame, small);
+            }
+        }
+    }
+}
+
+/// The compact rippling name over the mini player's mark, while a blend runs.
+fn compact_mixing(app: &mut App, ui: &mut Ui, center: egui::Pos2, frame: MixFrame, small: bool) {
+    let gm = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0);
     let accent = app.accent_color();
-    let tint = theme::with_alpha(accent, (0.85 + 0.15 * hover) * frame.quality_fade);
-    // An upgrade just landed for this song: the arches resolve and the wave seals
-    // in before the mark is the ordinary one again.
-    if !info.atmos && let Some(anim) = wave_anim(app, ui) {
-        draw_lossless_wave(ui, center, gh, anim, now, tint);
+    let ink = theme::lerp_color(accent, Color32::WHITE, 0.10);
+    let at = pos2(center.x - gm.size().x * frame.mix_fade / 2.0, center.y - gm.size().y / 2.0);
+    mixing_label(app, ui, at, ink, frame, true);
+}
+
+/// The Bit-Perfect entry's shared state — the song whose mark already played its
+/// resolve-and-bloom draw (their `animatedBitPerfectKey`), so the mini player's
+/// and the full badge's stay steady across each other.
+#[derive(Clone, Default)]
+struct BpState {
+    track: Option<String>,
+    start: Option<f64>,
+}
+
+/// What the Bit-Perfect mark does this frame: the 1.7 s entry once per song, then
+/// the solid stroke. A frame the badge isn't Bit-Perfect resets it, so the same
+/// song's exclusive coming back replays the draw.
+fn bitperfect_anim(ctx: &egui::Context, track: Option<&str>, active: bool, now: f64) -> BitPerfectAnim {
+    let id = egui::Id::unique("bitperfect-entry");
+    let mut s = ctx.data(|d| d.get_temp::<BpState>(id)).unwrap_or_default();
+    if active {
+        if s.track.as_deref() != track {
+            s.track = track.map(str::to_owned);
+            s.start = Some(now);
+        }
     } else {
-        paint_quality_icon(ui, center, gh, info.atmos, tint, true);
+        s.track = None;
+        s.start = None;
     }
-    if frame.mix_fade > 0.001 {
-        // The mark fades out as the name ripples in, over the same place.
-        let gm = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0);
-        let ink = theme::lerp_color(accent, Color32::WHITE, 0.10);
-        let at = pos2(center.x - gm.size().x * frame.mix_fade / 2.0, center.y - gm.size().y / 2.0);
-        mixing_label(app, ui, at, ink, frame, true);
-    }
-    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, &info, app));
+    let anim = match (s.start, theme::speed() > 0.0) {
+        (Some(t0), true) if now - t0 < 1.7 => BitPerfectAnim::Settle(t0),
+        _ => BitPerfectAnim::Idle,
+    };
+    ctx.data_mut(|d| d.insert_temp(id, s));
+    anim
 }
 
 fn stream_stats_rows(
@@ -3022,10 +3670,11 @@ fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
     });
 }
 
-/// What an upgrading badge opens: the details of what plays now — the stream's
-/// when its information is in, the output's otherwise — so the click target stays
-/// through the upgrade rather than falling back to the ⋯ menu.
-fn upgrading_details_menu(ui: &mut Ui, app: &App) {
+/// The details of what plays now — the stream's when its information is in, the
+/// output's otherwise — so the click target never falls away: the upgrading
+/// badge's while the copy is prepared, the ⋯ menu's own row when no badge
+/// carries one.
+fn playing_details_menu(ui: &mut Ui, app: &App) {
     match app.audio_info.as_ref().map(|(_, i)| i) {
         Some(info) => audio_info_menu(ui, info, app),
         None => {
@@ -3117,21 +3766,19 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
     menu_caption(ui, &tr!("player-audio-quality").to_uppercase());
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     let g = widgets::galley(ui, info.badge(), theme::semibold(17.0), theme::text(), 200.0);
+    let now = ui.input(|i| i.time);
     let mut x = r.left() + 12.0;
+    // The mark and the word, the badge's own pair, a step larger for this row.
     if info.atmos {
-        // The lockup says "Dolby Atmos" itself.
-        let ih = 15.0;
-        let icon_w = ih * quality_icon_aspect(true);
-        paint_quality_icon(ui, pos2(x + icon_w / 2.0, r.center().y), ih, true, theme::text(), false);
-    } else {
-        if has_quality_glyph(info) {
-            let ih = 17.0;
-            let icon_w = ih * quality_mark_aspect(false);
-            paint_quality_icon(ui, pos2(x + icon_w / 2.0, r.center().y), ih, false, theme::text(), true);
-            x += icon_w + 8.0;
-        }
-        ui.painter().galley(pos2(x, r.center().y - g.size().y / 2.0), g.clone(), theme::text());
+        let side = DOLBY_SIDE * 1.25;
+        draw_dolby(ui, pos2(x + side * DOLBY_ASPECT / 2.0, r.center().y), side, theme::text());
+        x += side * DOLBY_ASPECT + 8.0;
+    } else if has_quality_glyph(info) {
+        let side = WAVE_SIDE * 1.5;
+        draw_lossless_wave(ui, pos2(x + side * WAVE_ASPECT / 2.0, r.center().y), side, WaveAnim::Idle, now, theme::text());
+        x += side * WAVE_ASPECT + 8.0;
     }
+    ui.painter().galley(pos2(x, r.center().y - g.size().y / 2.0), g.clone(), theme::text());
     menu_divider(ui);
     if let Some(id) = app.playing_id()
         && !crate::local::is_local(id)
@@ -3429,28 +4076,70 @@ fn lang_name(code: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{QualityBadge, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
+    use super::{QualityBadge, bit_perfect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
 
-    /// A verified upgrade wins over a badge already on screen, lossy or not.
+    /// A verified upgrade wins over every mark, and Bit-Perfect over the tiers; of
+    /// those only the lossless ones and Atmos wear a glyph — a lossy stream keeps the
+    /// fork's own word without one, and the Shared fallback its own when no quality
+    /// word takes the line.
     #[test]
-    fn upgrade_progress_shows_over_an_existing_lossy_badge() {
-        let lossy = crate::hires::Info {
+    fn the_badge_filters_the_way_bit_chord_pc_does() {
+        let info = |codec: &str, atmos: bool| crate::hires::Info {
             source: "Addon".into(),
             host: "example".into(),
-            codec: "MP3".into(),
+            codec: codec.into(),
             quality: String::new(),
-            bitrate_kbps: Some(192),
+            bitrate_kbps: None,
             sample_rate: None,
             bit_depth: None,
             channels: None,
-            atmos: false,
+            atmos,
             size: 1,
             duration_ms: 1,
         };
-        assert!(matches!(quality_badge(Some(&lossy), true), QualityBadge::Upgrading));
-        assert!(matches!(quality_badge(Some(&lossy), false), QualityBadge::Info(_)));
-        assert!(matches!(quality_badge(None, true), QualityBadge::Upgrading));
-        assert!(matches!(quality_badge(None, false), QualityBadge::None));
+        let lossy = info("MP3", false);
+        let dolby_bed = info("E-AC-3", false);
+        let flac = info("FLAC", false);
+        let atmos = info("E-AC-3", true);
+        assert!(matches!(quality_badge(Some(&lossy), true, false, None), QualityBadge::Upgrading));
+        assert!(matches!(quality_badge(None, true, false, None), QualityBadge::Upgrading));
+        // lossy streams keep their word — the fork's own, no glyph for it — but a
+        // quality word wins the line over the output's
+        assert!(matches!(quality_badge(Some(&lossy), false, false, Some("Shared")), QualityBadge::Lossy(_)));
+        assert!(matches!(quality_badge(Some(&dolby_bed), false, false, None), QualityBadge::Lossy(_)));
+        assert!(matches!(quality_badge(None, false, false, Some("Shared")), QualityBadge::Output(_)));
+        assert!(matches!(quality_badge(None, false, false, None), QualityBadge::None));
+        // the measured tiers, and Bit-Perfect above them — and the fallback is not
+        // the badge's to say while the bits are the output's own
+        assert!(matches!(quality_badge(Some(&flac), false, false, Some("Shared")), QualityBadge::Info(_)));
+        assert!(matches!(quality_badge(Some(&atmos), false, false, None), QualityBadge::Info(_)));
+        assert!(matches!(quality_badge(Some(&flac), false, true, Some("Shared")), QualityBadge::BitPerfect));
+        assert!(matches!(quality_badge(None, false, true, Some("Shared")), QualityBadge::BitPerfect));
+    }
+
+    /// Bit-Perfect is the exclusive output running — not a remote destination, not
+    /// one that fell back to the shared mixer.
+    #[test]
+    fn bit_perfect_is_the_exclusive_output_running() {
+        use crate::audio::OutputMode;
+        let output = |mode: OutputMode, remote: bool, fallback: Option<&str>| crate::audio::ActiveOutput {
+            mode,
+            device_name: String::new(),
+            sample_rate: 48_000,
+            channels: 2,
+            program_channels: None,
+            format_label: String::new(),
+            buffer_ms: 0,
+            bit_perfect: false,
+            bit_perfect_block: None,
+            remote,
+            fallback_reason: fallback.map(str::to_owned),
+        };
+        assert!(bit_perfect(&output(OutputMode::WasapiExclusive, false, None)));
+        assert!(bit_perfect(&output(OutputMode::Asio, false, None)));
+        assert!(!bit_perfect(&output(OutputMode::Shared, false, None)));
+        assert!(!bit_perfect(&output(OutputMode::WasapiExclusive, true, None)));
+        assert!(!bit_perfect(&output(OutputMode::WasapiExclusive, false, Some("device busy"))));
     }
 
     /// A frame the texture's size is written into it; another size makes it anew.

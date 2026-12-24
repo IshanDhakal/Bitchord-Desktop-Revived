@@ -4,6 +4,8 @@
 player-full-screen = Full screen
 player-pip = Picture in picture
 player-comments = Comments
+# YouTube's graph of the parts of a song people play again, shown over the seek line.
+player-most-replayed = Most replayed
 player-no-lyrics = No lyrics for this song
 player-loading-lyrics = Loading lyrics…
 player-lyrics-unsynced = These lyrics aren't synced
@@ -50,6 +52,7 @@ player-format-reset = This song now uses your default settings.
 player-format-unavailable = Couldn’t switch to Lossless. Keeping the current audio.
 player-audio-quality = Audio quality
 player-audio-output = Audio output
+player-audio-details = Audio details
 player-quality-mixing = Mixing
 player-quality-missing = None of your hi-res sources has a copy of this song.
 player-quality-upgrading = Upgrading quality
@@ -96,3 +99,5 @@ player-dolby-digital = Dolby Digital
 player-dolby-plus = Dolby Digital Plus
 player-sleep-off = Off
 player-sleep-song-end = End of song
+player-search-lyrics = Search lyrics…
+player-reset-lyrics = Reset to automatic lyrics

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Ui, pos2, vec2};
 
-use super::pages::{divider, settings_card};
+use super::pages::{divider, settings_card, toggle};
 use super::widgets::pill;
 use super::{App, Repeat};
 use crate::connect::{
@@ -2626,7 +2626,7 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
             56.0,
             Some(|ui: &mut Ui, c: Pos2| draw_wifi_icon(ui.painter(), c, theme::text_dim())),
             |ui| {
-                phone_switch(ui, egui::Id::unique("phone-find-toggle"), &mut enabled);
+                toggle(ui, &mut enabled, "Find Phones on This Network");
             },
         );
         if enabled != snap.enabled {
@@ -3553,27 +3553,6 @@ fn circle_back_button(ui: &mut Ui, id: egui::Id) -> bool {
         theme::text(),
     );
     resp.clicked()
-}
-
-fn phone_switch(ui: &mut Ui, id: egui::Id, on: &mut bool) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 26.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.clicked() {
-        *on = !*on;
-    }
-    let t = theme::anim_bool(ui.ctx(), id, *on, 0.14).clamp(0.0, 1.0);
-    let off_col = theme::glass(0.18);
-    let on_col = Color32::from_rgb(0x34, 0xc7, 0x59);
-    let track = Color32::from_rgba_unmultiplied(
-        egui::lerp(off_col.r() as f32..=on_col.r() as f32, t) as u8,
-        egui::lerp(off_col.g() as f32..=on_col.g() as f32, t) as u8,
-        egui::lerp(off_col.b() as f32..=on_col.b() as f32, t) as u8,
-        egui::lerp(off_col.a() as f32..=255.0, t) as u8,
-    );
-    let painter = ui.painter();
-    painter.rect_filled(rect, 13.0, track);
-    let kx = egui::lerp((rect.left() + 13.0)..=(rect.right() - 13.0), t);
-    painter.circle_filled(pos2(kx, rect.center().y), 10.5, Color32::WHITE);
 }
 
 fn phone_name_box(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {

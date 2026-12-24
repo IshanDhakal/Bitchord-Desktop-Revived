@@ -37,7 +37,7 @@ const LRCRED_UA: &str = concat!("BitChord/", env!("CARGO_PKG_VERSION"), " (+http
 /// One source of lyrics, in the extension's default priority order (its
 /// `PROVIDER_CONFIGS`, without the two YouTube sources; the ones past the stream
 /// are fetched by the app itself, like ForkChord's own providers fetch them).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Provider {
     BLyricsRich,
     UnisonRich,
@@ -61,6 +61,10 @@ pub enum Provider {
     YoutubePlain,
     LrclibPlain,
     GeniusPlain,
+    /// User-loaded local `.lrc` lyrics file (line-synced).
+    LocalSynced,
+    /// User-loaded local plain-text lyrics file.
+    LocalPlain,
 }
 
 /// How finely a provider's lyrics are timed.
@@ -128,11 +132,22 @@ impl Provider {
             Provider::YoutubePlain => "youtube-music",
             Provider::LrclibPlain => "lrclib-plain",
             Provider::GeniusPlain => "genius-plain",
+            Provider::LocalSynced => "local-synced",
+            Provider::LocalPlain => "local-plain",
         }
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+
+    /// [`Self::from_key`], also for local-file sources.
+    pub fn from_pin_key(key: &str) -> Option<Self> {
+        Self::from_key(key).or_else(|| match key {
+            "local-synced" => Some(Provider::LocalSynced),
+            "local-plain" => Some(Provider::LocalPlain),
+            _ => None,
+        })
     }
 
     pub fn name(self) -> &'static str {
@@ -151,6 +166,7 @@ impl Provider {
             Provider::YoutubeCaptions => "YouTube captions",
             Provider::YoutubePlain => "YouTube Music",
             Provider::GeniusPlain => "Genius",
+            Provider::LocalSynced | Provider::LocalPlain => crate::tr!("lyrics-source-local-file"),
         }
     }
 
@@ -166,14 +182,15 @@ impl Provider {
             | Provider::MusixmatchSynced
             | Provider::LrcredSynced
             | Provider::OriginalRetimed
-            | Provider::YoutubeCaptions => SyncKind::Line,
-            Provider::UnisonPlain | Provider::YoutubePlain | Provider::LrclibPlain | Provider::GeniusPlain => SyncKind::Unsynced,
+            | Provider::YoutubeCaptions
+            | Provider::LocalSynced => SyncKind::Line,
+            Provider::UnisonPlain | Provider::YoutubePlain | Provider::LrclibPlain | Provider::GeniusPlain | Provider::LocalPlain => SyncKind::Unsynced,
         }
     }
 }
 
 /// How a set of lines is timed, decided from the lines themselves (`deriveSyncType`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Sync {
     None,
     Line,
@@ -181,7 +198,7 @@ pub enum Sync {
 }
 
 /// A timed piece of a line: a syllable, a word or several words.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Part {
     pub start: i32,
     pub dur: i32,
@@ -190,7 +207,7 @@ pub struct Part {
     pub bg: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Line {
     pub start: i32,
     pub dur: i32,
@@ -214,7 +231,7 @@ impl Line {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Lyrics {
     pub lines: Vec<Line>,
     pub sync: Sync,
@@ -227,7 +244,7 @@ pub struct Lyrics {
 }
 
 /// Unison asks every app to credit it and the lyrics' submitter, both linked.
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct UnisonCredit {
     pub video_id: String,
     /// `submitter.displayName` and `submitter.keyId`.
@@ -266,7 +283,7 @@ fn derive_sync(lines: &[Line]) -> Sync {
 }
 
 /// Every source that had lyrics for a song, in default priority order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LyricsSet {
     pub sources: Vec<Lyrics>,
 }
@@ -314,10 +331,33 @@ pub struct Client {
     /// Apple's web-player token, scraped once per session for PaxSenix's Apple
     /// lyrics (cleared when it stops working, so the next song tries again).
     apple_jwt: tokio::sync::Mutex<Option<String>>,
+    /// The user's own saved lyrics for a song (Settings' Search lyrics dialog): never
+    /// swept, expired or shared with any cache.
+    custom_dir: PathBuf,
 }
 
 /// What a shared fetch came back with, handed to the asks that waited on it.
 type FetchResult = Result<std::sync::Arc<LyricsSet>, String>;
+
+/// Custom lyrics are the user's own data, not a disposable cache: their own version, so
+/// any future format change tells them apart.
+const CUSTOM_VERSION: u32 = 1;
+
+/// One saved custom-lyrics file: the version it was written at, the song it's for (a
+/// file that landed in the folder another way isn't read), and the lyrics themselves.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CustomEntry {
+    version: u32,
+    video_id: String,
+    set: LyricsSet,
+}
+
+/// A custom-lyrics file's path. A video id is letters, digits, `-` and `_`: anything
+/// else never names a file.
+fn custom_file(dir: &Path, video_id: &str) -> Option<PathBuf> {
+    let safe = !video_id.is_empty() && video_id.len() <= 32 && video_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    safe.then(|| dir.join(format!("{video_id}.json")))
+}
 
 const CHALLENGE_RETRY: Duration = Duration::from_secs(15 * 60);
 const RECENT: usize = 8;
@@ -346,12 +386,62 @@ impl Client {
             recent: Default::default(),
             in_flight: Default::default(),
             apple_jwt: tokio::sync::Mutex::new(None),
+            custom_dir: data_dir.join("lyrics_custom"),
         }
     }
 
     /// The cached set for a song, if it's still around.
     pub fn cached_for(&self, video_id: &str) -> Option<std::sync::Arc<LyricsSet>> {
         self.recent.lock().unwrap().iter().find(|(id, _)| id == video_id).map(|(_, set)| std::sync::Arc::clone(set))
+    }
+
+    /// Drop a song's cached set, so its next ask looks fresh (a custom pick).
+    pub fn invalidate_recent(&self, video_id: &str) {
+        self.recent.lock().unwrap().retain(|(id, _)| id != video_id);
+    }
+
+    /// The user's saved lyrics for a song, if any. A file that can't be read is left
+    /// alone: it's the user's own lyrics, not a cache to throw away.
+    pub fn load_custom(&self, video_id: &str) -> Option<LyricsSet> {
+        let path = custom_file(&self.custom_dir, video_id)?;
+        let bytes = std::fs::read(&path).ok()?;
+        match serde_json::from_slice::<CustomEntry>(&bytes) {
+            Ok(e) if e.version == CUSTOM_VERSION && e.video_id == video_id => Some(e.set),
+            _ => {
+                log::warn!("lyrics custom: {video_id} unreadable or from another version, kept but not used");
+                None
+            }
+        }
+    }
+
+    /// Whether `video_id` has saved custom lyrics on disk.
+    pub fn has_custom(&self, video_id: &str) -> bool {
+        custom_file(&self.custom_dir, video_id).is_some_and(|p| p.is_file())
+    }
+
+    /// Atomically save the user's own lyrics for `video_id`.
+    pub fn save_custom(&self, video_id: &str, set: &LyricsSet) -> anyhow::Result<()> {
+        let path = custom_file(&self.custom_dir, video_id).ok_or_else(|| anyhow::anyhow!("invalid video id"))?;
+        let entry = CustomEntry { version: CUSTOM_VERSION, video_id: video_id.to_owned(), set: set.clone() };
+        let bytes = serde_json::to_vec(&entry).map_err(|_| anyhow::anyhow!("failed to encode custom lyrics"))?;
+        std::fs::create_dir_all(&self.custom_dir)?;
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+        log::info!("lyrics custom: saved {video_id} ({} sources, {} bytes)", set.sources.len(), bytes.len());
+        Ok(())
+    }
+
+    /// Remove any saved custom lyrics for `video_id`. None saved counts as removed.
+    pub fn clear_custom(&self, video_id: &str) -> std::io::Result<()> {
+        let Some(path) = custom_file(&self.custom_dir, video_id) else { return Ok(()) };
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Every source's lyrics for a song: the Better Lyrics stream, Unison, lrc.red,
@@ -398,6 +488,9 @@ impl Client {
     }
 
     async fn fetch_all(&self, q: &Query<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
+        // A source failed to answer: the set is looked up again on the next play, like
+        // an empty answer, instead of kept for replays missing what it missed.
+        let mut incomplete = false;
         let (stream, unison, lrcred, paxsenix, lyricsplus, genius) = tokio::join!(
             self.fetch_stream(q),
             self.fetch_unison(q),
@@ -409,15 +502,24 @@ impl Client {
         let mut sources = Vec::new();
         match stream {
             Ok(s) => sources.extend(s),
-            Err(e) => log::warn!("better lyrics failed: {e:#}"),
+            Err(e) => {
+                incomplete = true;
+                log::warn!("better lyrics failed: {e:#}");
+            }
         }
         match unison {
             Ok(s) => sources.extend(s),
-            Err(e) => log::info!("unison: {e:#}"),
+            Err(e) => {
+                incomplete = true;
+                log::info!("unison: {e:#}");
+            }
         }
         match lrcred {
             Ok(s) => sources.extend(s),
-            Err(e) => log::info!("lrc.red: {e:#}"),
+            Err(e) => {
+                incomplete = true;
+                log::info!("lrc.red: {e:#}");
+            }
         }
         sources.extend(paxsenix);
         sources.extend(lyricsplus);
@@ -427,13 +529,19 @@ impl Client {
         if !sources.iter().any(|l| matches!(l.provider, Provider::LrclibSynced | Provider::LrclibPlain)) {
             match self.fetch_lrclib(q).await {
                 Ok(s) => sources.extend(s),
-                Err(e) => log::info!("lrclib: {e:#}"),
+                Err(e) => {
+                    incomplete = true;
+                    log::info!("lrclib: {e:#}");
+                }
             }
         }
         if let Some((title, edit, duration)) = original_lookup(q, &sources) {
-            match self.search_lrclib(&title, q.main_artist).await {
+            match self.search_lrclib(&title, q.main_artist, None).await {
                 Ok(hits) => sources.extend(from_lrclib_original(&hits, &title, q.main_artist, edit, duration)),
-                Err(e) => log::info!("lrclib original: {e:#}"),
+                Err(e) => {
+                    incomplete = true;
+                    log::info!("lrclib original: {e:#}");
+                }
             }
         }
         if sources.is_empty() {
@@ -441,12 +549,75 @@ impl Client {
         }
         sources.sort_by_key(|l| Provider::ALL.iter().position(|p| *p == l.provider));
         let set = std::sync::Arc::new(LyricsSet { sources });
-        let mut recent = self.recent.lock().unwrap();
-        if recent.len() == RECENT {
-            recent.pop_front();
+        if !incomplete {
+            let mut recent = self.recent.lock().unwrap();
+            if recent.len() == RECENT {
+                recent.pop_front();
+            }
+            recent.push_back((q.video_id.to_owned(), set.clone()));
         }
-        recent.push_back((q.video_id.to_owned(), set.clone()));
         Ok(set)
+    }
+
+    /// Manually search lyrics providers using user-supplied metadata without reading or
+    /// writing the in-memory cache.
+    pub async fn search_manual(&self, video_id: &str, title: &str, artist: &str, album: Option<&str>, duration: Option<u32>) -> anyhow::Result<LyricsSet> {
+        let title = title.trim();
+        let artist = artist.trim();
+        let album = album.map(str::trim).filter(|a| !a.is_empty());
+        let duration = duration.filter(|d| *d > 0);
+        let q = Query {
+            // The stream needs the song's own id: the lyrics server rejects an empty `videoId`.
+            video_id,
+            song: title,
+            artist,
+            album,
+            duration,
+            bare_song: title,
+            main_artist: artist,
+        };
+        let lrclib = async {
+            if q.bare_song.is_empty() {
+                return anyhow::Ok(vec![]);
+            }
+            let hits = self.search_lrclib(q.bare_song, q.main_artist, q.album).await?;
+            anyhow::Ok(from_lrclib_manual(&hits, q.duration))
+        };
+        let (stream, unison, lrclib) = tokio::join!(self.fetch_stream(&q), self.fetch_unison(&q), lrclib);
+        let mut sources = Vec::new();
+        let mut failures = Vec::new();
+        match stream {
+            Ok(s) => sources.extend(s),
+            Err(e) => {
+                log::warn!("manual search: better lyrics failed: {e:#}");
+                failures.push(e);
+            }
+        }
+        match unison {
+            Ok(s) => sources.extend(s),
+            Err(e) => {
+                log::info!("manual search: unison: {e:#}");
+                failures.push(e);
+            }
+        }
+        match lrclib {
+            Ok(s) => sources.extend(s),
+            Err(e) => {
+                log::info!("manual search: lrclib: {e:#}");
+                failures.push(e);
+            }
+        }
+        sources.retain(usable);
+        // Nothing found because nothing answered is not the same as nothing found: say so
+        // instead of claiming there are no lyrics.
+        if sources.is_empty() && !failures.is_empty() {
+            let why = failures.iter().map(|e| format!("{e:#}")).collect::<Vec<_>>().join("; ");
+            anyhow::bail!("no lyrics source answered: {why}");
+        }
+        sources.sort_by_key(|l| Provider::ALL.iter().position(|p| *p == l.provider));
+        let mut seen = std::collections::HashSet::new();
+        sources.retain(|l| seen.insert(l.provider));
+        Ok(LyricsSet { sources })
     }
 
     async fn fetch_stream(&self, q: &Query<'_>) -> anyhow::Result<Vec<Lyrics>> {
@@ -498,14 +669,21 @@ impl Client {
         if q.bare_song.is_empty() || q.main_artist.is_empty() || q.duration.is_none_or(|d| d == 0) {
             return Ok(vec![]);
         }
-        let hits = self.search_lrclib(q.bare_song, q.main_artist).await?;
+        let hits = self.search_lrclib(q.bare_song, q.main_artist, None).await?;
         Ok(from_lrclib(&hits, q.duration.unwrap_or(0) as i32 * 1000))
     }
 
-    async fn search_lrclib(&self, title: &str, artist: &str) -> anyhow::Result<Vec<Value>> {
+    async fn search_lrclib(&self, title: &str, artist: &str, album: Option<&str>) -> anyhow::Result<Vec<Value>> {
+        let mut params = vec![("track_name", title)];
+        if !artist.is_empty() {
+            params.push(("artist_name", artist));
+        }
+        if let Some(a) = album.filter(|a| !a.is_empty()) {
+            params.push(("album_name", a));
+        }
         Ok(self.http
             .get(LRCLIB_SEARCH)
-            .query(&[("track_name", title), ("artist_name", artist)])
+            .query(&params)
             // LRCLib asks clients to say who they are.
             .header(reqwest::header::USER_AGENT, concat!("BitChord/", env!("CARGO_PKG_VERSION"), " (+https://github.com/LoserDenji/Bitchord-Desktop-Revived)"))
             .timeout(Duration::from_secs(10))
@@ -1441,6 +1619,70 @@ pub fn usable(l: &Lyrics) -> bool {
     l.lines.iter().any(|x| !x.instrumental && !x.text.trim().is_empty())
 }
 
+/// Parse a user-supplied local `.lrc` or plain-text lyrics file.
+pub fn from_local_file(text: &str, song_ms: i32) -> Option<Lyrics> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let has_timestamps = text.lines().any(|line| !line_stamps(line.trim()).is_empty());
+    if has_timestamps {
+        let lines = parse_lrc(text, song_ms);
+        let synced = Lyrics {
+            lines,
+            sync: Sync::Line,
+            provider: Provider::LocalSynced,
+            language: None,
+            songwriters: lrc_songwriters(text),
+            unison: None,
+        };
+        if usable(&synced) {
+            return Some(synced);
+        }
+    }
+    let lines = parse_plain(text);
+    let plain = Lyrics {
+        lines,
+        sync: Sync::None,
+        provider: Provider::LocalPlain,
+        language: None,
+        songwriters: vec![],
+        unison: None,
+    };
+    usable(&plain).then_some(plain)
+}
+
+/// Parse user-entered track duration: `mm:ss`, `h:mm:ss`, or raw seconds (`"225"`).
+/// Returns `None` for empty, invalid, or zero durations.
+pub fn parse_duration_input(input: &str) -> Option<u32> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let parse_part = |p: &str| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse::<u32>().ok()).flatten();
+    let parts: Vec<&str> = s.split(':').collect();
+    let total = match parts.as_slice() {
+        [secs] => parse_part(secs)?,
+        [mins, secs] => {
+            let m = parse_part(mins)?;
+            let s = parse_part(secs)?;
+            if s >= 60 {
+                return None;
+            }
+            m.checked_mul(60)?.checked_add(s)?
+        }
+        [hours, mins, secs] => {
+            let h = parse_part(hours)?;
+            let m = parse_part(mins)?;
+            let s = parse_part(secs)?;
+            if m >= 60 || s >= 60 {
+                return None;
+            }
+            h.checked_mul(3600)?.checked_add(m.checked_mul(60)?)?.checked_add(s)?
+        }
+        _ => return None,
+    };
+    // No song is longer than a day, and the milliseconds of one stay in range.
+    (1..=86_400).contains(&total).then_some(total)
+}
+
 /// The best of LRCLib's search hits for a song `dur_ms` long.
 fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
     let off = |h: &Value| h["duration"].as_f64().map_or(i32::MAX, |d| ((d * 1000.0) as i32 - dur_ms).abs());
@@ -1453,6 +1695,32 @@ fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
     else {
         return vec![];
     };
+    let mut out = Vec::new();
+    if let Some(t) = text(best, "syncedLyrics") {
+        out.extend(Lyrics::new(Provider::LrclibSynced, parse_lrc(&t, dur_ms), None, lrc_songwriters(&t)));
+    }
+    if let Some(t) = text(best, "plainLyrics") {
+        out.extend(Lyrics::new(Provider::LrclibPlain, parse_plain(&t), None, vec![]));
+    }
+    out
+}
+
+/// LRCLib's best hits for a manual search without a duration to match by: the best
+/// hit with lyrics, its own duration in their place. Only a synced/plain pair for one
+/// hit, so the dialog isn't a wall of near-duplicates.
+fn from_lrclib_manual(hits: &[Value], duration: Option<u32>) -> Vec<Lyrics> {
+    if let Some(d) = duration.filter(|d| *d > 0) {
+        return from_lrclib(hits, d.min(86_400) as i32 * 1000);
+    }
+    let text = |h: &Value, k: &str| h[k].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned);
+    let Some(best) = hits
+        .iter()
+        .filter(|h| h["instrumental"] != true && (text(h, "syncedLyrics").is_some() || text(h, "plainLyrics").is_some()))
+        .min_by_key(|h| text(h, "syncedLyrics").is_none())
+    else {
+        return vec![];
+    };
+    let dur_ms = (best["duration"].as_f64().unwrap_or(0.0) * 1000.0) as i32;
     let mut out = Vec::new();
     if let Some(t) = text(best, "syncedLyrics") {
         out.extend(Lyrics::new(Provider::LrclibSynced, parse_lrc(&t, dur_ms), None, lrc_songwriters(&t)));
@@ -1923,11 +2191,13 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
         }
     }
     if let Some(off) = meta.get("offset") {
+        // A cast that saturates and a subtraction that does: a file's offset can be any
+        // number, and an absurd one mustn't overflow.
         let off = (off.trim().parse::<f64>().unwrap_or(0.0) * 1000.0) as i32;
         for a in &mut lines {
-            a.start -= off;
+            a.start = a.start.saturating_sub(off);
             for p in &mut a.parts {
-                p.start -= off;
+                p.start = p.start.saturating_sub(off);
             }
         }
     }
@@ -2525,9 +2795,153 @@ pub fn parse_ttml(text: &str, song_ms: i32) -> Ttml {
     Ttml { lines: insert_instrumentals(lines, song), word_synced, language, songwriters }
 }
 
+fn latin(s: &str) -> bool {
+    s.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_ascii() || matches!(c, '\u{C0}'..='\u{24F}' | '\u{1E00}'..='\u{1EFF}'))
+}
+
+/// The title before its translation: "晴天" for "晴天 (Sunny Day)", "孤勇者" for "孤勇者 -
+/// Warrior of the Darkness", and for "孤勇者 (《英雄聯盟》主題曲) - Warrior of the Darkness"
+/// too, one at a time from the end. Only a title in another script has one, and a bracket
+/// or dash naming a version ("(Live)", "- Slowed") or a guest ("(feat. Someone)") isn't a
+/// translation. After a dash it's Latin letters alone, as "A - B" can be all of a title.
+/// What's left is as YouTube wrote it, full-width letters and all.
+///
+/// The fork has no NetEase matching to use it at run time (upstream's lrc.red lookups
+/// differ); it stays for the tests.
+#[cfg(test)]
+fn title_before_translation(title: &str) -> Option<String> {
+    before_translation(title, false)
+}
+
+/// The title to scrobble: the song's own, without the romanized or English one YouTube adds
+/// after it ("夜に駆ける" for "夜に駆ける (Yoru ni Kakeru)"). A bracket in the title's own
+/// script ("(TVサイズ)") is part of it.
+pub(crate) fn scrobble_title(title: &str) -> String {
+    before_translation(title, true).unwrap_or_else(|| title.to_owned())
+}
+
+/// `title_before_translation`, or with `latin_only` taking off only what's in Latin letters.
+fn before_translation(title: &str, latin_only: bool) -> Option<String> {
+    const VERSION_WORDS: &[&str] =
+        &["live", "remix", "mix", "edit", "slowed", "sped", "speed", "nightcore", "daycore", "reverb", "acoustic", "unplugged", "orchestral", "instrumental", "inst", "version", "ver", "cover", "demo", "karaoke", "remaster", "remastered", "piano", "tv", "short", "vocal", "from"];
+    const GUEST_WORDS: &[&str] = &["feat", "ft", "featuring", "with", "w", "prod"];
+    const OPEN: [char; 5] = ['(', '[', '（', '［', '【'];
+    const CLOSE: [char; 5] = [')', ']', '）', '］', '】'];
+    // In one width, so "（Ｌｉｖｅ）" reads as "(Live)".
+    let fold = |s: &str| s.nfkc().collect::<String>();
+    let t = title.trim_end();
+    let (base, extra) = match t.rfind(OPEN) {
+        Some(open) if t.ends_with(CLOSE) => t.split_at(open),
+        _ => [" - ", " – ", " — ", " － "].into_iter().find_map(|dash| t.rsplit_once(dash)).filter(|(_, extra)| extra.chars().any(char::is_alphabetic) && latin(&fold(extra)))?,
+    };
+    // A bracket inside another ("曲 (Foo (Bar))") isn't cut in two.
+    if extra.matches(CLOSE).count() > 1 || base.matches(OPEN).count() != base.matches(CLOSE).count() {
+        return None;
+    }
+    let extra = fold(extra).to_lowercase();
+    if latin_only && !(extra.chars().any(char::is_alphabetic) && latin(&extra)) {
+        return None;
+    }
+    let mut words = extra.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    let guest = words.clone().next().is_some_and(|w| GUEST_WORDS.contains(&w));
+    // A version phrase is headed or closed by its qualifier word — "(Live at Budokan)",
+    // "(Orchestral)", "(MTV Unplugged)". One named inside a translation — "(A Night of
+    // Orchestral Music)" — is the translation's own word, not the recording's kind.
+    let version = {
+        let (first, last) = (words.next(), words.last());
+        first.is_some_and(|w| VERSION_WORDS.contains(&w)) || last.is_some_and(|w| VERSION_WORDS.contains(&w))
+    } || ["版", "现场", "現場", "伴奏", "翻唱"].iter().any(|w| extra.contains(w));
+    let base = (!guest && !version && base.chars().any(char::is_alphabetic) && !latin(&fold(base))).then(|| base.trim_end().to_owned())?;
+    Some(before_translation(&base, latin_only).unwrap_or(base))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_before_its_translation_keeps_versions_and_guests() {
+        for (title, base) in [
+            ("夜に駆ける (Yoru ni Kakeru)", "夜に駆ける"),
+            ("夜に駆ける（Yoru ni Kakeru）", "夜に駆ける"),
+            ("夜に駆ける 【Yoru ni Kakeru】", "夜に駆ける"),
+            ("夜に駆ける [Yoru ni Kakeru]", "夜に駆ける"),
+            ("孤勇者 - Warrior of the Darkness", "孤勇者"),
+            ("夜［Yoru］", "夜"),
+            ("夜 － Ｙｏｒｕ", "夜"),
+            ("夜 (Yoru)\u{3000} ", "夜"),
+            // As it was written, not in one width.
+            ("すき！ (Suki!)", "すき！"),
+        ] {
+            assert_eq!(title_before_translation(title).as_deref(), Some(base), "{title}");
+        }
+        // A title in Latin letters, a version, a guest, and the translation first stay whole.
+        for title in [
+            "Lemon",
+            "Lemon (Remix)",
+            "夜に駆ける (Live)",
+            "夜に駆ける（Ｌｉｖｅ）",
+            "夜に駆ける (Unplugged)",
+            "夜に駆ける (Orchestral)",
+            "夜に駆ける (feat. Someone)",
+            "夜に駆ける (Feat Someone)",
+            "夜に駆ける (featuring Someone)",
+            "夜に駆ける (with Someone)",
+            "夜に駆ける [Prod. Someone]",
+            "夜に駆ける - feat. Someone",
+            "アイドル (ft. X)",
+            "夜 (w/ Someone)",
+            // A bracket inside another, or one that never opened.
+            "曲 (Foo (Bar))",
+            "曲 [Yoru (Night)]",
+            "曲 (Foo [Bar)",
+            "夜)",
+            "Yoru ni Kakeru (夜に駆ける)",
+            "(Yoru ni Kakeru)",
+            // A translation closing in a qualifier word reads as a version phrase: kept
+            // whole, for the title to err long rather than short.
+            "夜 (Yoru ni Kakeru Live)",
+        ] {
+            assert_eq!(title_before_translation(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn scrobbles_take_the_title_without_its_romanization() {
+        for (title, own) in [
+            ("夜に駆ける (Yoru ni Kakeru)", "夜に駆ける"),
+            ("夜に駆ける（Yoru ni Kakeru）", "夜に駆ける"),
+            ("夜に駆ける 【Yoru ni Kakeru】", "夜に駆ける"),
+            ("孤勇者 - Warrior of the Darkness", "孤勇者"),
+            // A qualifier named inside a translation is the translation's word, not the
+            // recording's kind — the romanization still comes off.
+            ("交響楽の夜 (A Night of Orchestral Music)", "交響楽の夜"),
+            // A bracket in the title's own script is part of it, and so is a number.
+            ("曲名 (TVサイズ)", "曲名 (TVサイズ)"),
+            ("曲名 (弾き語り)", "曲名 (弾き語り)"),
+            ("曲名 (2)", "曲名 (2)"),
+            ("曲 (Foo (Bar))", "曲 (Foo (Bar))"),
+            ("曲 [Yoru (Night)]", "曲 [Yoru (Night)]"),
+            ("夜 (w/ Someone)", "夜 (w/ Someone)"),
+            ("夜)", "夜)"),
+            ("孤勇者 (《英雄聯盟》主題曲) - Warrior of the Darkness", "孤勇者 (《英雄聯盟》主題曲)"),
+            ("夜に駆ける (Live)", "夜に駆ける (Live)"),
+            // A recording qualifier the romanization doesn't carry: it stays too —
+            // headed or closed by its own word, wherever in the phrase the venue goes.
+            ("夜に駆ける (Unplugged)", "夜に駆ける (Unplugged)"),
+            ("夜に駆ける (Orchestral)", "夜に駆ける (Orchestral)"),
+            ("夜に駆ける (Live at Budokan)", "夜に駆ける (Live at Budokan)"),
+            ("夜に駆ける (MTV Unplugged)", "夜に駆ける (MTV Unplugged)"),
+            ("夜に駆ける (feat. Someone)", "夜に駆ける (feat. Someone)"),
+            ("Yoru ni Kakeru (夜に駆ける)", "Yoru ni Kakeru (夜に駆ける)"),
+            ("Lemon (Remix)", "Lemon (Remix)"),
+            ("Lemon", "Lemon"),
+        ] {
+            assert_eq!(scrobble_title(title), own, "{title}");
+        }
+        // For lyrics it comes off too.
+        assert_eq!(title_before_translation("曲名 (弾き語り)").as_deref(), Some("曲名"));
+    }
 
     #[test]
     fn speed_markers_leave_the_original_title() {
@@ -2806,5 +3220,81 @@ mod tests {
         assert_eq!(bl.sync, Sync::Word);
         assert!(bl.lines.iter().any(|l| l.timed_roman.len() > 3));
         assert_eq!(bl.songwriters, vec!["野田洋次郎"]);
+    }
+
+    #[test]
+    fn from_local_file_parses_lrc_bom_plain_and_empty() {
+        let lrc = "[00:01.50]First line\n[00:04.00]Second line";
+        let got = from_local_file(lrc, 10_000).expect("synced lrc");
+        assert_eq!(got.provider, Provider::LocalSynced);
+        assert_eq!(got.sync, Sync::Line);
+        assert_eq!(got.lines.len(), 2);
+        assert_eq!(got.lines[0].start, 1500);
+        assert_eq!(got.lines[0].text, "First line");
+
+        let with_bom = format!("\u{feff}{lrc}");
+        let got_bom = from_local_file(&with_bom, 10_000).expect("lrc with BOM");
+        assert_eq!(got_bom.provider, Provider::LocalSynced);
+        assert_eq!(got_bom.sync, Sync::Line);
+        assert_eq!(got_bom.lines[0].text, "First line");
+
+        let plain = from_local_file("Just plain\nlyrics text", 0).expect("plain fallback");
+        assert_eq!(plain.provider, Provider::LocalPlain);
+        assert_eq!(plain.sync, Sync::None);
+        assert_eq!(plain.lines.len(), 2);
+        assert_eq!(plain.lines[0].text, "Just plain");
+
+        assert!(from_local_file("", 0).is_none());
+        assert!(from_local_file("   \n\t  \n", 0).is_none());
+        assert!(from_local_file("\u{feff}   ", 0).is_none());
+    }
+
+    #[test]
+    fn parse_duration_input_handles_valid_and_invalid() {
+        assert_eq!(parse_duration_input("3:45"), Some(225));
+        assert_eq!(parse_duration_input(" 3:45 "), Some(225));
+        assert_eq!(parse_duration_input("1:02:03"), Some(3723));
+        assert_eq!(parse_duration_input("225"), Some(225));
+        assert_eq!(parse_duration_input(""), None);
+        assert_eq!(parse_duration_input("   "), None);
+        assert_eq!(parse_duration_input("0"), None);
+        assert_eq!(parse_duration_input("0:00"), None);
+        assert_eq!(parse_duration_input("abc"), None);
+        assert_eq!(parse_duration_input("3:99"), None);
+        assert_eq!(parse_duration_input("1:60:00"), None);
+        assert_eq!(parse_duration_input("-5"), None);
+        // Up to a day; past it is a typo, and its milliseconds wouldn't fit.
+        assert_eq!(parse_duration_input("24:00:00"), Some(86_400));
+        assert_eq!(parse_duration_input("24:00:01"), None);
+        assert_eq!(parse_duration_input("4294967295"), None);
+    }
+
+    #[test]
+    fn an_absurd_lrc_offset_saturates_instead_of_overflowing() {
+        for off in ["+99999999999", "-99999999999", "1e300", "-inf"] {
+            let l = parse_lrc(&format!("[offset:{off}]\n[00:01.00]<00:01.00>one <00:01.50>two\n[00:05.00]three"), 10_000);
+            assert_eq!(l.len(), 2, "{off}");
+        }
+        let early = parse_lrc("[offset:+99999999999]\n[00:01.00]one", 10_000);
+        assert_eq!(early[0].start, 1000 - i32::MAX);
+        let late = parse_lrc("[offset:-99999999999]\n[00:01.00]one", 10_000);
+        assert_eq!(late[0].start, i32::MAX);
+    }
+
+    #[test]
+    fn local_providers_stay_out_of_all_but_work_in_pins() {
+        assert!(!Provider::ALL.contains(&Provider::LocalSynced));
+        assert!(!Provider::ALL.contains(&Provider::LocalPlain));
+        assert_eq!(Provider::from_key("local-synced"), None);
+        assert_eq!(Provider::from_key("local-plain"), None);
+        assert_eq!(Provider::from_pin_key("local-synced"), Some(Provider::LocalSynced));
+        assert_eq!(Provider::from_pin_key("local-plain"), Some(Provider::LocalPlain));
+        assert_eq!(Provider::from_pin_key("bLyrics-synced"), Some(Provider::BLyricsSynced));
+        assert_eq!(Provider::LocalSynced.key(), "local-synced");
+        assert_eq!(Provider::LocalPlain.key(), "local-plain");
+        assert_eq!(Provider::LocalSynced.name(), "Local file");
+        assert_eq!(Provider::LocalPlain.name(), "Local file");
+        assert_eq!(Provider::LocalSynced.sync(), SyncKind::Line);
+        assert_eq!(Provider::LocalPlain.sync(), SyncKind::Unsynced);
     }
 }

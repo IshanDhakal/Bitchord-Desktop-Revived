@@ -78,6 +78,17 @@ impl App {
             self.clip_art.retain(|id, _| self.motion_views.contains_key(id));
             self.canvas_apple_done.clear();
         }
+        if self.canvas_lyrics_missed.len() > 512 {
+            self.canvas_lyrics_missed
+                .retain(|_, t| t.elapsed() < std::time::Duration::from_secs(600));
+        }
+        if self.canvas_lyrics_failed.len() > 512 {
+            self.canvas_lyrics_failed
+                .retain(|_, t| t.elapsed() < std::time::Duration::from_secs(60));
+        }
+        if self.canvas_lyrics.len() > 512 {
+            self.canvas_lyrics.clear();
+        }
         // Sorted playlists load again when it's time, for their new order. One whose load
         // ended without its first page (it failed) stops waiting, so Sort comes back.
         let mut due = Vec::new();
@@ -117,7 +128,12 @@ impl App {
                         } else if self.repeats_one() {
                             self.play_current();
                         } else {
+                            let before = self.generation;
                             self.next();
+                            // Nothing started (the last song, or only hidden ones after it).
+                            if self.generation == before {
+                                self.park_at_start();
+                            }
                         }
                     }
                 }
@@ -336,8 +352,18 @@ impl App {
                     self.on_resp(ctx, *answer, now);
                 }
             }
+            // Parsed before Show music videos on Home changed: it would bring back what the
+            // switch took away (or the other way round), and be cached under the new setting.
+            Resp::Home(page) if home_is_stale(&page, self.home_videos) => {}
+            // Asked of an older feed (the switch flipped or a fresh Home arrived since):
+            // its shelves and continuation belong to one no longer shown.
+            Resp::HomeMore { page, generation } if generation != self.home_gen || home_is_stale(&page, self.home_videos) => {
+                if let Some(h) = &mut self.home {
+                    h.loading_more = None;
+                }
+            }
             Resp::Home(page) => self.on_home(page),
-            Resp::HomeMore(page) => {
+            Resp::HomeMore { page, .. } => {
                 if let Some(h) = &mut self.home {
                     h.shelves.extend(drop_banned_shelves(page.shelves, &self.listening.banned));
                     h.continuation = page.continuation;
@@ -400,6 +426,17 @@ impl App {
                 self.forgets_pending = self.forgets_pending.saturating_sub(1);
                 if self.forgets_pending == 0 {
                     self.suggest_due = Some(now);
+                }
+            }
+            Resp::SpeedDialChanged { pinned } => {
+                self.toast(if pinned { tr!("status-speed-dial-pinned") } else { tr!("status-speed-dial-unpinned") });
+                // The shelf is YouTube Music's to fill: ask for it again so a pinned item
+                // shows where it now belongs, and one unpinned that isn't played anymore goes.
+                if self.page == Page::Home && !self.home_mood {
+                    self.request_home(None);
+                } else {
+                    // Picked up by the next visit to Home.
+                    self.invalidate_home();
                 }
             }
             Resp::Suggest { query, round, terms, mut hits } => {
@@ -466,6 +503,7 @@ impl App {
             Resp::Library(mut l) => {
                 // A half that didn't load keeps what was shown (or last launch's sidebar),
                 // rather than emptying it.
+                let playlists_listed = !l.playlists_failed;
                 if l.playlists_failed {
                     l.playlists = self.library.as_ref().map(|o| o.playlists.clone()).or_else(|| self.sidebar_cache.clone()).unwrap_or_default();
                 }
@@ -475,8 +513,17 @@ impl App {
                 if l.artists_failed {
                     l.artists = self.library.as_ref().map(|o| o.artists.clone()).unwrap_or_default();
                 }
-                // One deleted here, waiting on its Undo, stays out.
-                l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p)));
+                // One made here that it doesn't list yet stays in. The failed half's
+                // fallback is a copy this app filled in: it can't acknowledge a
+                // playlist, so its markers stay for the server's next list.
+                if playlists_listed {
+                    super::collections::keep_made(&mut l.playlists, &mut self.made_playlists);
+                } else {
+                    super::collections::add_made(&mut l.playlists, &mut self.made_playlists);
+                }
+                // One deleted or removed from library here, waiting on its Undo, stays out.
+                l.playlists.retain(|c| !matches!(&c.target, Target::Playlist(p) if self.deleting_soon(p) || self.removing_playlist_from_library(p)));
+                l.albums.retain(|c| !matches!(&c.target, Target::Album(a) if self.removing_album_from_library(a)));
                 super::saved::albums_in(l.albums.iter().filter_map(|c| match &c.target {
                     Target::Album(id) => Some(id.as_str()),
                     _ => None,
@@ -528,9 +575,17 @@ impl App {
                 }
             }
             Resp::Uploads(t) => {
-                self.uploads = Some(t);
+                self.set_uploads(t);
                 if self.page == Page::Library(LibTab::Uploads) {
                     self.loading = false;
+                }
+            }
+            Resp::PlaylistExported { title, path } => {
+                log::info!("exported to {}", path.display());
+                let msg = tr!("status-playlist-exported", title = title.as_str());
+                match path.parent() {
+                    Some(dir) => self.toast_folder(msg, dir.to_owned()),
+                    None => self.toast(msg),
                 }
             }
             Resp::Downloaded { title, path } => {
@@ -580,8 +635,11 @@ impl App {
                     _ => format!("Uploaded {}; failed: {}", songs(done), failed.join(", ")),
                 });
             }
-            Resp::Lyrics { video_id, lyrics } => {
-                if self.shown().is_some_and(|t| t.id == video_id) {
+            Resp::Lyrics { video_id, lyrics, custom, edit } => {
+                self.lyrics_ask.got(&video_id);
+                // A look already on its way when custom lyrics were saved or reset comes
+                // back from before: it must not replace what the user picked or reset.
+                if self.shown().is_some_and(|t| t.id == video_id) && self.lyric_edits.current(&video_id, edit) {
                     let available = self.lyric_prefs.available(&lyrics);
                     let shown = self.lyric_prefs.choose(&video_id, &lyrics);
                     let missing: Vec<&str> = self.lyric_prefs.order.iter().filter(|(p, on)| *on && !available.contains(p)).map(|(p, _)| p.key()).collect();
@@ -594,6 +652,48 @@ impl App {
                         missing.join(", ")
                     );
                     self.lyrics = Some((video_id, lyrics));
+                    self.lyrics_custom = custom;
+                }
+            }
+            Resp::ManualLyricsSearch { video_id, generation, results } => {
+                if let Some(Dialog::ManualLyrics(d)) = &mut self.dialog
+                    && d.video_id == video_id
+                    && d.generation == generation
+                {
+                    d.searching = false;
+                    d.results = Some(results);
+                }
+            }
+            Resp::CustomLyricsSaved { video_id, lyrics, edit } => {
+                // A reset or save made after this one stands.
+                if !self.lyric_edits.current(&video_id, edit) {
+                    return;
+                }
+                if self.shown().is_some_and(|t| t.id == video_id.as_str()) {
+                    self.lyrics = Some((video_id, lyrics));
+                    self.lyrics_custom = true;
+                    self.lyrics_extras = None;
+                    // The picked lyrics may share a source key with what was shown before,
+                    // so the ask has to be forgotten for them to be asked for again, and an
+                    // answer still on its way for the old ones must not land on these.
+                    self.extras_asked = None;
+                    self.lyrics_extras_gen += 1;
+                    self.lyric_view.reset();
+                }
+                self.toast(tr!("toast-lyrics-saved"));
+            }
+            Resp::CustomLyricsSaveFailed { video_id, edit } => {
+                // A later save or reset owns the song now; its own reply says what happened.
+                if !self.lyric_edits.current(&video_id, edit) {
+                    return;
+                }
+                if let Some(track) = self.shown().filter(|t| t.id == video_id.as_str()).cloned() {
+                    self.toast(tr!("toast-lyrics-save-failed"));
+                    // The save's edit was begun, so an automatic answer asked for before it
+                    // is out of date and lands nowhere, and its ask is spent: the song's
+                    // lyrics go out again under the begun edit, as the reset's failure does.
+                    self.lyrics_ask.asked_elsewhere(&video_id, std::time::Instant::now());
+                    self.backend.request(Req::Lyrics { track, edit });
                 }
             }
             Resp::CommentsPage { token, page } => super::comments::on_page(&token, page),
@@ -603,8 +703,26 @@ impl App {
                     self.segments = Some((video_id, segments));
                 }
             }
-            Resp::LyricsExtras { video_id, source, target, extras } => {
-                if self.shown().is_some_and(|t| t.id == video_id) {
+            Resp::Heatmap { video_id, heatmap } => {
+                match heatmap {
+                    Ok(heatmap) => {
+                        match &heatmap {
+                            Some(h) => log::info!("most replayed {video_id}: {:.0} s, peak {:?}", h.secs, h.peak.map(|p| (p * h.secs).round())),
+                            None => log::info!("most replayed {video_id}: none"),
+                        }
+                        self.heatmaps.insert(video_id, heatmap);
+                    }
+                    // Asked again the next time it plays.
+                    Err(e) => {
+                        log::warn!("most replayed {video_id}: {e}");
+                        self.heatmaps.remove(&video_id);
+                    }
+                }
+            }
+            Resp::LyricsExtras { video_id, source, target, extras, generation } => {
+                // The lyrics may have been picked anew (or reset) while this was on its
+                // way, so an answer about the ones shown before is dropped.
+                if self.shown().is_some_and(|t| t.id == video_id) && generation == self.lyrics_extras_gen {
                     self.lyrics_extras = Some(std::sync::Arc::new((video_id, source, target, extras)));
                 }
             }
@@ -664,15 +782,57 @@ impl App {
                     }
                 }
             }
-            Resp::SpotifyCanvas { key, url } => {
-                self.canvas_waiting.remove(&key);
-                match url {
-                    Some(url) => {
-                        self.canvas_missed.remove(&key);
-                        self.canvas_covers.insert(key, url);
+            Resp::SpotifyCanvas { key, url, lyrics, failed } => {
+                if lyrics {
+                    // the lyrics panel's own ask: routed to its own map, so the
+                    // sleeve's Apple-first order never hears of it
+                    self.canvas_lyrics_waiting.remove(&key);
+                    // A reply from work started before a sign-out carries no
+                    // session of its own: the backdrop ends with the sign-in, and
+                    // the map must not refill behind its back.
+                    if self.transfer.spotify_session() {
+                        match (url, failed) {
+                            (Some(url), _) => {
+                                self.canvas_lyrics_missed.remove(&key);
+                                self.canvas_lyrics_failed.remove(&key);
+                                self.canvas_lyrics.insert(key, url);
+                            }
+                            // the song has no canvas — an answer, held for ten minutes
+                            (None, false) => {
+                                self.canvas_lyrics_failed.remove(&key);
+                                self.canvas_lyrics_missed.insert(key, std::time::Instant::now());
+                            }
+                            // the ask itself broke — a backoff, not an absence
+                            (None, true) => {
+                                self.canvas_lyrics_missed.remove(&key);
+                                self.canvas_lyrics_failed.insert(key, std::time::Instant::now());
+                            }
+                        }
                     }
-                    None => {
-                        self.canvas_missed.insert(key, std::time::Instant::now());
+                } else {
+                    self.canvas_waiting.remove(&key);
+                    match url {
+                        Some(url) => {
+                            self.canvas_missed.remove(&key);
+                            self.canvas_covers.insert(key, url);
+                        }
+                        None => {
+                            self.canvas_missed.insert(key, std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+            Resp::SongAlbum { video_id, album } => {
+                if self.queue.name_album(&video_id, &album) && self.current_id() == Some(video_id.as_str()) {
+                    // What shows the song follows: the media controls here, Discord at its
+                    // next sync, and the animated cover, which isn't looked for without an
+                    // album.
+                    if let Some(shown) = self.playing_track().cloned() {
+                        self.show_in_media(&shown);
+                    }
+                    // Apple's canvas lookup went without the album: it can run again now.
+                    if !self.canvas_covers.contains_key(&video_id) {
+                        self.canvas_apple_done.remove(&video_id);
                     }
                 }
             }
@@ -699,8 +859,12 @@ impl App {
                 // would line up behind rows the phone never queued, and its own
                 // autoplay (a setting that follows) keeps it going instead.
                 if self.steered().is_none() {
+                    // Held is buffering or playing — not a park at the queue's end
+                    // (`park_at_start`), which is exhaustion, not a listener's hold: it
+                    // keeps its resume point for Play without standing in the way of this
+                    // reply. An explicit hold mid-song never finished its generation.
                     let exhausted = radio_can_continue(self.finished_generation, self.generation,
-                        self.resume_at.is_some() || self.buffering || self.playing(),
+                        self.buffering || self.playing(),
                         self.sleep_blocked_generation, self.sleep, std::time::Instant::now());
                     if self.queue.extend_radio(&seed, tracks, exhausted) {
                         // The track ended while radio was loading: continue now.
@@ -806,7 +970,19 @@ impl App {
                 }
             }
             Resp::LikedMany { video_ids, failed, like } => self.on_liked_many(video_ids, failed, like),
-            Resp::PlaylistCreated { id, songs } => {
+            Resp::PlaylistCreated { id, title, songs } => {
+                // In the sidebar and Add to playlist at once: the library asked for below
+                // can come back without it.
+                let card = crate::model::Card { title, subtitle: String::new(), thumbs: Vec::new(), target: Target::Playlist(id.clone()), round: false, links: Vec::new(), album: None };
+                self.made_playlists.push((card, std::time::Instant::now()));
+                let mut made = std::mem::take(&mut self.made_playlists);
+                if let Some(cards) = self.playlist_cards() {
+                    // The copy is this app's own — inserted here, nothing acknowledged:
+                    // a marker made after it (a playlist made before YouTube Music
+                    // lists any) must survive to the server's next list.
+                    super::collections::add_made(cards, &mut made);
+                }
+                self.made_playlists = made;
                 self.request_library();
                 self.toast(match songs {
                     0 => tr!("status-playlist-created").to_owned(),
@@ -815,25 +991,44 @@ impl App {
                 });
                 self.go(Page::Playlist(id));
             }
-            Resp::PlaylistChanged { id, message, seq } => self.on_playlist_changed(id, message, seq),
-            Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
-            Resp::AddFailed { id, video_ids, error, ask } => {
-                // Ticked in the Add to playlist dialog: not after all — but only while
-                // this edit owns the tick. An older add's failure leaves a newer picker's
-                // tick as the listener left it; its error still shows.
+            Resp::PlaylistChanged { id, message, seq } => {
+                // Done's toast says the adds were sent, not that they landed: one that
+                // lands (or a duplicate's question) is what says so. The marker is still
+                // taken here, so a late question or failure can't take it for a newer ask.
+                if message == "status-playlist-added" {
+                    self.done_adds.answered_playlist(&id);
+                }
+                self.on_playlist_changed(id, message, seq, true);
+            }
+            Resp::AlreadyInPlaylist { id, tracks, done } => {
+                let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                let from_done = done && self.done_adds.answered(&id, &video_ids);
+                self.already_in_playlist(id, tracks, from_done);
+            }
+            Resp::AddFailed { id, video_ids, error, done } => {
+                if done {
+                    self.done_adds.answered(&id, &video_ids);
+                }
+                // Ticked in the Add to playlist dialog: not after all — but only one
+                // YouTube Music said was there when it opened. A pick made since isn't
+                // this failure's to take out: the failed add was an earlier ask's.
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && tracks.iter().any(|t| video_ids.contains(&t.id))
-                    && ask.is_some_and(|ask| ticks.owns_add(&id, ask))
+                    && ticks.opened_with(&id)
                 {
-                    ticks.on.remove(&id);
-                    ticks.clear_add(&id);
+                    ticks.take_out(&id);
                 }
                 self.toast(error);
             }
             Resp::PlaylistsWith { video_id, ids } => {
                 // A playlist the song was just unticked out of still says it has it —
-                // its Undo stands or its removal is still in flight — but its box stays off.
+                // its Undo stands, its removal is in flight, or it went through here
+                // lately — but its box stays off.
                 let pending = self.removal_pending_playlists(&video_id);
+                let ids = ids.map(|mut ids| {
+                    self.lists.correct_playlists_with(&video_id, &mut ids);
+                    ids
+                });
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && matches!(&tracks[..], [t] if t.id == video_id)
                 {
@@ -853,10 +1048,9 @@ impl App {
                     && let Some(Dialog::PickPlaylist { ticks, .. }) = &mut self.dialog
                 {
                     ticks.put_back(&id);
-                    ticks.clear_add(&id);
                 }
                 self.removal_failed_result(&id, &video_ids, seq);
-                self.removal_failed(&id, &set_ids);
+                self.removal_failed(&id, &set_ids, &video_ids);
                 if self.lists.known(&id) {
                     self.load_list(&id, false, true);
                 }
@@ -884,6 +1078,22 @@ impl App {
                     (false, false) => tr!("status-unsubscribe-failed"),
                 });
             }
+            Resp::Suggestions { id, generation, epoch, batch } => {
+                self.suggested.on_resp(&id, generation, epoch, self.backend.api().epoch(), batch, now);
+            }
+            Resp::RemovedFromLibrary { target, result } => {
+                if let Target::Song(t) = &target {
+                    super::saved::set_removing_song(&t.id, false);
+                }
+                match result {
+                    Ok(id) => match self.library_removal_done(&target) {
+                        // Saved again meanwhile: its answer reloads the library.
+                        Some(save) => self.backend.request(save),
+                        None => self.on_playlist_changed(id, "status-library-removed", None, true),
+                    },
+                    Err(error) => self.library_removal_failed(&target, error),
+                }
+            }
             Resp::Collaboration(c) => {
                 if let Some(Dialog::Collaborate { id, info, busy, .. }) = &mut self.dialog
                     && *id == c.playlist_id
@@ -898,6 +1108,8 @@ impl App {
                     && self.current_id() == Some(listed.as_str())
                     && let Some(track) = self.current().cloned()
                 {
+                    // What plays is known now: SponsorBlock may be asked about it.
+                    self.song_lookup = None;
                     let shown = match song {
                         // The song keeps the listed track's album and art when it has none.
                         Some(song) => {
@@ -919,7 +1131,7 @@ impl App {
             Resp::MusicVideo { song, video } => {
                 self.music_videos.insert(song, video);
             }
-            Resp::PlayError { generation, msg, offer_backup_at } => self.on_play_error(generation, msg, offer_backup_at),
+            Resp::PlayError { generation, msg, offer_backup_at, without_premium } => self.on_play_error(generation, msg, offer_backup_at, without_premium),
             Resp::AudioInfo { generation, info } => {
                 // The stream that answered may already have been skipped past.
                 if generation == self.generation {
@@ -1127,6 +1339,8 @@ impl App {
         let (listed, loading, more) = match section {
             SearchSection::Songs => (&mut r.tracks, &mut r.tracks_more_loading, &mut r.tracks_more),
             SearchSection::Videos => (&mut r.videos, &mut r.videos_more_loading, &mut r.videos_more),
+            // These arrive whole.
+            SearchSection::Artists | SearchSection::Albums | SearchSection::Playlists => return,
         };
         if more.as_deref() != Some(token.as_str()) {
             return;
@@ -1144,9 +1358,11 @@ impl App {
         // The listener's bans reach the feed's own shelves (Mochy filters its home
         // feed the same way); what lands here is what shows and what the cache keeps.
         let page = HomePage { shelves: drop_banned_shelves(page.shelves, &self.listening.banned), ..page };
+        // A new feed: next pages asked of the old one no longer belong here.
+        self.home_gen = self.home_gen.wrapping_add(1);
         // Until the account menu answers (Req::Account).
         if self.account_avatar.is_none() {
-            self.account_avatar = page.shelves.iter().find(|s| s.title == "Listen again").and_then(|s| s.strap_thumb.clone());
+            self.account_avatar = page.shelves.iter().find(|s| s.own).and_then(|s| s.strap_thumb.clone());
         }
         let mut chips = page.chips;
         // The feed marks the active mood itself; keep the bar when it doesn't send chips.
@@ -1162,12 +1378,18 @@ impl App {
             picks_expanded: false,
         });
         self.home_loading = false;
+        // Only a reply covering every invalidation so far clears staleness: one asked
+        // before a newer invalidation (a speed-dial change, Restricted Mode) leaves the
+        // feed due again, so the next visit asks for it as it did before.
+        if self.home_revision == self.home_asked {
+            self.home_stale = false;
+        }
         if self.page == Page::Home {
             self.loading = false;
         }
         // Kept for the next launch, unless a mood filters it.
         if let Some(h) = self.home.as_ref().filter(|h| !self.home_mood && !h.shelves.is_empty() && !h.chips.iter().any(|c| c.selected)) {
-            let cache = super::HomeCache { logged_in: self.logged_in, chips: h.chips.clone(), shelves: h.shelves.clone() };
+            let cache = super::HomeCache { logged_in: self.logged_in, videos: self.home_videos, chips: h.chips.clone(), shelves: h.shelves.clone() };
             super::HomeCache::store(self.backend.data_dir(), Some(cache));
         }
     }
@@ -1185,6 +1407,15 @@ impl App {
     pub(super) fn read_local(&mut self) {
         self.local = crate::local::tracks();
         self.local_seen = crate::local::revision();
+    }
+
+    /// A new Uploads list. Picks are row numbers, so they go when the rows change.
+    fn set_uploads(&mut self, t: Vec<Track>) {
+        let ids = |t: &[Track]| t.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        if self.selection.page == Some(Page::Library(LibTab::Uploads)) && self.uploads.as_deref().map(ids) != Some(ids(&t)) {
+            self.selection.clear();
+        }
+        self.uploads = Some(t);
     }
 
     /// The Downloads page takes on the songs saved since it was read, at the top, from
@@ -1265,7 +1496,9 @@ impl App {
 
     /// A playlist was edited, added to, removed from, saved or deleted; `message` is the
     /// locale id that says which. `seq`: for a removal that succeeded, its edit number.
-    fn on_playlist_changed(&mut self, id: String, message: &'static str, seq: Option<u64>) {
+    /// `show_toast`: false for an add the Add to playlist dialog's Done sent — its own
+    /// toast already told of it.
+    fn on_playlist_changed(&mut self, id: String, message: &'static str, seq: Option<u64>, show_toast: bool) {
         self.request_library();
         // A sort taken waits on, for the reload in its order; anything else ends it.
         match self.sorting.get_mut(&id) {
@@ -1294,15 +1527,18 @@ impl App {
                 self.load_list(&id, false, true);
             }
         }
+        if !show_toast {
+            return;
+        }
         // These the toast said when they were made (and another now would take an Undo's place).
-        if !matches!(message, "status-removed-playlist" | "status-playlist-deleted") {
+        if !matches!(message, "status-removed-playlist" | "status-playlist-deleted" | "status-library-removed") {
             self.toast(crate::i18n::text(message));
         }
     }
 
     /// A song couldn't play: skip it, or stop when skipping can't help. A bot-checked
     /// stream refused is the backup stream's to offer first.
-    fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>) {
+    fn on_play_error(&mut self, generation: u64, msg: String, offer_backup_at: Option<Duration>, without_premium: bool) {
         if generation == self.generation {
             if super::connect::handle_local_play_error(self, generation) {
                 return;
@@ -1317,25 +1553,31 @@ impl App {
                 self.release_mix();
             }
             let title = self.current().map(|t| t.title.clone()).unwrap_or_default();
-            let reason = if msg.contains("age-restricted") || msg.contains("confirm your age") {
-                tr!("status-age-restricted").to_owned()
-            } else {
-                msg
-            };
             let has_next = !self.queue.at_end() && self.queue.index.is_some();
             // Skipping can't help when the account is the problem: the rest of
-            // an album like this needs it too. Stop on the song instead.
-            if let Some(why) = account_block(&reason, self.logged_in) {
+            // an album like this needs it too. Stop on the song instead. The raw
+            // answer decides — the reason below is words for the toast, and an upload
+            // without Premium says "Premium" in them without being an account block.
+            if let Some(why) = account_block(&msg, self.logged_in) {
                 self.skip_streak = 0;
                 self.toast(why.replace("{title}", &title));
-            } else if has_next && self.skip_streak < MAX_SKIPS {
-                // Don't stall the queue on one unplayable song.
-                self.skip_streak += 1;
-                self.toast(format!("Skipped \"{title}\": {reason}"));
-                self.next();
             } else {
-                self.skip_streak = 0;
-                self.toast(format!("Can't play \"{title}\": {reason}"));
+                let upload = self.current().is_some_and(crate::ytm::is_upload);
+                let reason = failure_reason(&msg, upload, without_premium && self.logged_in).to_owned();
+                if has_next && self.skip_streak < MAX_SKIPS {
+                    // Don't stall the queue on one unplayable song.
+                    self.skip_streak += 1;
+                    self.toast(format!("Skipped \"{title}\": {reason}"));
+                    self.next();
+                } else {
+                    self.skip_streak = 0;
+                    // The last song (or one that can't be skipped past) waits at its start:
+                    // Play or its row starts it again as a new play.
+                    if !self.jam.follows() {
+                        self.park_at_start();
+                    }
+                    self.toast(format!("Can't play \"{title}\": {reason}"));
+                }
             }
         }
     }
@@ -1343,10 +1585,9 @@ impl App {
     /// Signed in or out: what belonged to the last account goes, and the new one's home,
     /// library and likes load.
     fn on_logged_in(&mut self, v: bool, now: f64) {
-        // A question about adding to a playlist was the last account's: it isn't asked as this one.
-        if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. })) {
-            self.dialog = None;
-        }
+        // Picks of its playlists were the last account's: they aren't made or asked about
+        // as this one.
+        super::dialogs::forget_account(&mut self.dialog, &mut self.done_adds);
         // The listening is the account's own: what was listened to as the last one (or
         // signed out) stays that scope's, and the new scope's store takes over — fresh
         // for an account's first sign-in here, so its own history and likes seed the
@@ -1373,6 +1614,8 @@ impl App {
         // An Undo made meanwhile was the last account's: it isn't sent as this one.
         self.undo = None;
         self.removal_intents.clear();
+        self.library_removals = Default::default();
+        self.suggested.sync_account(self.backend.api().epoch());
         self.logged_in = v;
         super::saved::reset(v);
         self.channels = None;
@@ -1391,6 +1634,10 @@ impl App {
         self.library = None;
         self.history = None;
         self.uploads = None;
+        // Playlists made here lately belong to the account that made them: keep_made
+        // would otherwise put the last account's into this one's list for their two
+        // minutes.
+        self.made_playlists = Vec::new();
         // Whether it's subscribed is this account's (or channel's) to say.
         self.artist = None;
         self.subscriptions = Default::default();
@@ -1542,6 +1789,20 @@ fn close_upgrade_ask(asked: &mut Option<u64>, ask: u64, upgraded: bool) -> bool 
     !upgraded
 }
 
+/// Why a song didn't play, as its toast says it. Without Premium, YouTube answers for the
+/// account's own uploads as it does for a video that's gone ("Video unavailable"), so
+/// that's said as what it is: only for an upload, as a video that is gone says the same.
+/// `without_premium` is set only for that answer; an age restriction still says so.
+fn failure_reason(msg: &str, upload: bool, without_premium: bool) -> &str {
+    if msg.contains("age-restricted") || msg.contains("confirm your age") {
+        tr!("status-age-restricted")
+    } else if upload && without_premium {
+        tr!("status-upload-premium")
+    } else {
+        msg
+    }
+}
+
 /// When a song failed because of the account (Premium-only, or needs signing in),
 /// the message to show instead of skipping: the rest of an album like that fails the
 /// same way.
@@ -1558,7 +1819,37 @@ fn account_block(msg: &str, logged_in: bool) -> Option<&'static str> {
 
 #[cfg(test)]
 mod account_block_tests {
-    use super::account_block;
+    use super::{account_block, failure_reason};
+
+    #[test]
+    fn an_upload_without_premium_says_it_needs_premium() {
+        let gone = "[youtube] cy5_wOUTsfU: Video unavailable. This video is not available";
+        // An upload the account can't play without Premium: not "unavailable", nor a stop.
+        let reason = failure_reason(gone, true, true);
+        assert_eq!(reason, crate::tr!("status-upload-premium"));
+        // The reason is words for the toast; the decision reads the raw answer, which stays
+        // a skip — classified off the reason, the "Premium" in it would stop the queue.
+        assert!(account_block(gone, true).is_none());
+        assert!(account_block(reason, true).is_some());
+        // A song that's gone, or blocked here, keeps YouTube's words, Premium or not.
+        assert_eq!(failure_reason(gone, false, true), gone);
+        assert_eq!(failure_reason(gone, false, false), gone);
+        // An upload with Premium (or not known to be without it) failed for another reason.
+        assert_eq!(failure_reason(gone, true, false), gone);
+        assert_eq!(failure_reason("Sign in to confirm your age", false, false), crate::tr!("status-age-restricted"));
+    }
+
+    #[test]
+    fn an_upload_without_premium_keeps_other_reasons() {
+        // An age restriction says so, upload or not.
+        assert_eq!(failure_reason("LOGIN_REQUIRED: Sign in to confirm your age", true, true), crate::tr!("status-age-restricted"));
+        assert_eq!(failure_reason("This video is age-restricted", true, true), crate::tr!("status-age-restricted"));
+        // Rate limits, timeouts and network errors never set `without_premium` (backend `gone`),
+        // so they keep their own words.
+        for msg in ["HTTP status client error (429 Too Many Requests)", "operation timed out", "error sending request: connection reset"] {
+            assert_eq!(failure_reason(msg, true, false), msg);
+        }
+    }
 
     #[test]
     fn account_errors_stop_instead_of_skipping() {
@@ -1678,12 +1969,14 @@ mod drop_banned_shelves_tests {
 
     #[test]
     fn banned_songs_leave_the_feed_and_emptied_shelves_leave_the_page() {
-        let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, kind };
+        // `speed_dial` and `own` came to `Shelf` after this test was written (ytm-rs
+        // b7d406c3's port, and #1049's): a plain shelf here has always meant both off.
+        let shelf = |title: &str, kind: ShelfKind| Shelf { title: title.into(), strapline: None, strap_thumb: None, own: false, speed_dial: false, kind };
         let card = |id: &str| Card { title: id.into(), subtitle: String::new(), thumbs: vec![], target: Target::Song(song(id)), round: false, links: vec![], album: None };
         let shelves = vec![
-            shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2 }),
+            shelf(tr!("nav-listen-again"), ShelfKind::Songs { tracks: vec![song("keep"), song("gone")], rows: 2, episodes: false }),
             shelf("For you", ShelfKind::Cards(vec![card("stay"), card("gone")])),
-            shelf("Only the one", ShelfKind::Songs { tracks: vec![song("gone")], rows: 1 }),
+            shelf("Only the one", ShelfKind::Songs { tracks: vec![song("gone")], rows: 1, episodes: false }),
             shelf(tr!("nav-albums"), ShelfKind::Cards(vec![Card { title: "After Hours".into(), subtitle: "Album".into(), thumbs: vec![], target: Target::Album("ALB".into()), round: false, links: vec![], album: None }])),
         ];
         let out = drop_banned_shelves(shelves, &["gone".to_owned()]);
@@ -1693,5 +1986,32 @@ mod drop_banned_shelves_tests {
         assert!(matches!(&out[1].kind, ShelfKind::Cards(c) if c.iter().all(|c| !matches!(&c.target, Target::Song(t) if t.id == "gone"))));
         // an album card isn't a song target: the ban doesn't touch it
         assert!(matches!(&out[2].kind, ShelfKind::Cards(c) if c.len() == 1));
+    }
+}
+
+/// A Home page (or more of it) parsed under the other Show music videos on Home setting:
+/// asked for before it was switched, and answered after.
+fn home_is_stale(page: &crate::ytm::HomePage, home_videos: bool) -> bool {
+    page.videos != home_videos
+}
+
+#[cfg(test)]
+mod home_videos_tests {
+    use super::home_is_stale;
+    use crate::ytm::HomePage;
+
+    fn page(videos: bool) -> HomePage {
+        HomePage { chips: vec![], shelves: vec![], continuation: None, videos }
+    }
+
+    #[test]
+    fn a_home_page_from_before_the_switch_is_dropped() {
+        // Asked for with videos shown, answered after they were hidden: dropped.
+        assert!(home_is_stale(&page(true), false));
+        // And the other way round.
+        assert!(home_is_stale(&page(false), true));
+        // Answered under the setting it was asked for with: kept.
+        assert!(!home_is_stale(&page(true), true));
+        assert!(!home_is_stale(&page(false), false));
     }
 }

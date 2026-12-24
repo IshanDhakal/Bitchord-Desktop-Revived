@@ -1143,7 +1143,7 @@ mod tests {
         assert!(!endpoint.is_empty(), "no default render endpoint");
         for name in names {
             let bytes = std::fs::read(dir.join(format!("{name}.mp4"))).unwrap();
-            let audio = crate::dash::decode_dolby_track(&bytes, 0).unwrap();
+            let audio = crate::dash::decode_dolby_track(bytes, 0).unwrap();
             let song = audio.native.clone().expect("single-track Dolby source");
             song.force_bed_for_test();
             let control = std::sync::Arc::new(Mutex::new(Control::new(super::super::Transport {
