@@ -1005,6 +1005,7 @@ pub fn paint_disc(ui: &Ui, site: egui::Id, center: Pos2, r: f32, t: &Track, angl
     let px = fetch_px(px);
     if let Some((texture, uv)) = file_cover(ui, t, px) {
         disc_at(ui, center, r, &texture, uv, angle, tint);
+        shown_file_cover(ui, site, t, uv);
         return;
     }
     let Some(thumb) = pick_thumb(&t.thumbs, px.min(544)) else { return };
@@ -1109,6 +1110,20 @@ fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &m
     ctx.data_mut(|d| d.insert_temp(key, s));
 }
 
+/// A file's cover painted straight, without the dissolve: the site's history takes it as
+/// what's on screen, so the next track's change starts from it — not from the remote one
+/// before it, which would fade back up over the file's own cover. Rewritten only when it
+/// isn't already what's said: the file's cover paints every frame.
+fn shown_file_cover(ui: &Ui, site: egui::Id, t: &Track, uv: Rect) {
+    let ctx = ui.ctx();
+    let now = ctx.input(|i| i.time);
+    let key = site.with("cover-shown");
+    let url = format!("{}{}", crate::images::FILE_COVER, t.id);
+    if ctx.data(|d| d.get_temp::<Shown>(key)).as_ref().is_none_or(|s| s.url != url || s.to.is_some()) {
+        ctx.data_mut(|d| d.insert_temp(key, Shown { url, uv, to: None, swap_at: now, fade_from: None }));
+    }
+}
+
 /// [`paint_remote`] for a sleeve that dissolves between tracks instead of swapping.
 fn cover_xfade(ui: &Ui, site: egui::Id, rect: Rect, radius: f32, url: &str, uv: Rect, tint: Color32) {
     let ready = matches!(egui::Image::new(url).load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. }));
@@ -1128,6 +1143,7 @@ pub fn paint_song_cover_xfade_px(ui: &Ui, site: egui::Id, rect: Rect, t: &Track,
     if let Some((texture, uv)) = file_cover(ui, t, px) {
         let uv = if zoom > 1.0 { Rect::from_center_size(uv.center(), uv.size() / zoom) } else { uv };
         egui::Image::from_texture(texture).uv(uv).corner_radius(CornerRadius::same(radius as u8)).paint_at(ui, rect);
+        shown_file_cover(ui, site, t, uv);
         return;
     }
     paint_cover_xfade_px(ui, site, rect, &t.thumbs, radius, zoom, px);
