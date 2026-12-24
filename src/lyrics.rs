@@ -2823,7 +2823,7 @@ pub(crate) fn scrobble_title(title: &str) -> String {
 /// `title_before_translation`, or with `latin_only` taking off only what's in Latin letters.
 fn before_translation(title: &str, latin_only: bool) -> Option<String> {
     const VERSION_WORDS: &[&str] =
-        &["live", "remix", "mix", "edit", "slowed", "sped", "speed", "nightcore", "daycore", "reverb", "acoustic", "instrumental", "inst", "version", "ver", "cover", "demo", "karaoke", "remaster", "remastered", "piano", "tv", "short", "vocal", "from"];
+        &["live", "remix", "mix", "edit", "slowed", "sped", "speed", "nightcore", "daycore", "reverb", "acoustic", "unplugged", "orchestral", "instrumental", "inst", "version", "ver", "cover", "demo", "karaoke", "remaster", "remastered", "piano", "tv", "short", "vocal", "from"];
     const GUEST_WORDS: &[&str] = &["feat", "ft", "featuring", "with", "w", "prod"];
     const OPEN: [char; 5] = ['(', '[', '（', '［', '【'];
     const CLOSE: [char; 5] = [')', ']', '）', '］', '】'];
@@ -2875,6 +2875,8 @@ mod tests {
             "Lemon (Remix)",
             "夜に駆ける (Live)",
             "夜に駆ける（Ｌｉｖｅ）",
+            "夜に駆ける (Unplugged)",
+            "夜に駆ける (Orchestral)",
             "夜に駆ける (feat. Someone)",
             "夜に駆ける (Feat Someone)",
             "夜に駆ける (featuring Someone)",
@@ -2912,6 +2914,9 @@ mod tests {
             ("夜)", "夜)"),
             ("孤勇者 (《英雄聯盟》主題曲) - Warrior of the Darkness", "孤勇者 (《英雄聯盟》主題曲)"),
             ("夜に駆ける (Live)", "夜に駆ける (Live)"),
+            // A recording qualifier the romanization doesn't carry: it stays too.
+            ("夜に駆ける (Unplugged)", "夜に駆ける (Unplugged)"),
+            ("夜に駆ける (Orchestral)", "夜に駆ける (Orchestral)"),
             ("夜に駆ける (feat. Someone)", "夜に駆ける (feat. Someone)"),
             ("Yoru ni Kakeru (夜に駆ける)", "Yoru ni Kakeru (夜に駆ける)"),
             ("Lemon (Remix)", "Lemon (Remix)"),
