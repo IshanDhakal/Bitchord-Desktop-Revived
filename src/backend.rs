@@ -4843,6 +4843,17 @@ impl Backend {
         {
             self.audio.status.quality_revision.fetch_add(1, Ordering::AcqRel);
         }
+        drop(prefs);
+        // The revision covers only the current song: a copy prefetched or staged
+        // for the next one was prepared under the policy just rejected, so it
+        // plays there only after a fresh fetch, like a high-quality toggle.
+        let mut prefetched = self.prefetched.lock().unwrap();
+        if let Some((_, (stream, ..))) = prefetched.take() {
+            stream.cancel();
+        }
+        drop(prefetched);
+        self.audio.status.staged_gen.store(0, Ordering::Release);
+        self.audio.send(AudioCmd::ClearNext);
     }
 
     #[cfg(windows)]
