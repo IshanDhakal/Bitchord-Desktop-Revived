@@ -58,7 +58,12 @@ the truth.
   between runs without recompiling anything.
 
   If the dependencies are already built with debuginfo, relink only the
-  final test crate without it: `cargo rustc --bin bitchord --profile test -- -C debuginfo=0`.
+  final test crate without it:
+  `CARGO_PROFILE_TEST_DEBUG=false CARGO_INCREMENTAL=0 cargo rustc --bin bitchord --profile test -- -C debuginfo=0`
+  (the env pair keeps the relink itself OOM-safe), and run
+  `target/debug/build/bitchord/<hash>/out/bitchord-<hash>` directly — under
+  `--profile test` that build out dir is where cargo leaves the binary, it is
+  not installed as `target/debug/bitchord`.
 
   The durable alternative is `[profile.test] debug = false` in Cargo.toml
   (costs backtrace line info in tests). Never retry a killed link with
@@ -171,6 +176,15 @@ the truth.
 The loader names it: `apt-get download <the package that ships it>`,
 `dpkg-deb -x` it into `~/gtk-local`, re-run the `.so` loop (the bootstrap
 is idempotent — re-running the whole script also works).
+
+The webkit runtime is the usual gap: launching the app wants the runtime
+`.so` set (the `libgtk-3-0t64`, `libatk-bridge2.0-0t64`, pango/cairo/
+harfbuzz/gdk-pixbuf/glib/dbus/asound rows above — not just the `-dev`
+cutter the link needed), fetched the same private-apt way into
+`~/gtk-local`. A session did exactly this with a script kept at
+`/home/z/fetch-webkit-runtime.sh.keep` — outside the repo, so the wipe
+took it, and only this recipe survived. Keep such scripts in `scripts/`
+inside the repo: the repo is the one place that survives.
 
 ## Learned-something rule
 
