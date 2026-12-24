@@ -257,10 +257,12 @@ impl App {
     }
 
     /// Whether a key may seek: a song is on, no seek bar is being dragged (it has the
-    /// position, as it does from the wheel), and in a jam, only with the host's say-so.
+    /// position, as it does from the wheel), in a jam only with the host's say-so, and
+    /// not over an Automix hold, whose bar is the outgoing song's — the seek bar is
+    /// off for it, and a key that ended the crossfade wouldn't say so.
     fn key_can_seek(&self, ctx: &egui::Context) -> bool {
         let down = ctx.input(|i| i.pointer.any_down());
-        self.current().is_some() && !down && !self.jam.locked()
+        self.current().is_some() && !down && !self.jam.locked() && self.mix_hold().is_none()
     }
 
     /// 0 to 9: straight to that tenth of the song, as a click on the seek bar would.
