@@ -1006,6 +1006,10 @@ pub async fn playlist_start_as(api: &Api, id: &str, account: Option<&Session>, a
     if library_artist(id) {
         let account = account.ok_or_else(|| anyhow::anyhow!("sign in first"))?;
         let v = api.call_with("browse", json!({ "browseId": id }), Some(account)).await?;
+        // A session Google has revoked still gets answers, just signed-out ones — and an
+        // empty library page parses as an empty collection, which the UI would take as
+        // the library rather than the failed browse it is.
+        anyhow::ensure!(!crate::ytmapi::logged_out(&v), "Your YouTube sign-in has expired");
         let (c, token) = parse_library_artist(&v, id);
         return Ok((c, token, limit.unwrap_or(usize::MAX)));
     }
