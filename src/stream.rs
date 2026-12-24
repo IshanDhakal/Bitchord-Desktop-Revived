@@ -61,6 +61,7 @@ fn block_count(total: u64) -> usize {
 }
 
 /// What a download fetches.
+#[derive(Clone)]
 pub enum Media {
     /// One file, in ranges: `FIRST` bytes, then `BLOCK`s.
     File(String),
