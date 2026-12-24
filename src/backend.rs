@@ -5642,16 +5642,10 @@ impl Backend {
         let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
         self.audio.send(AudioCmd::Upgrade { generation, decoder, shared: shared.clone(), at: actual_pos, seekable, seek, accepted: Some(accepted_tx), revision, mode });
         let accept_deadline = tokio::time::Instant::now() + UPGRADE_ACCEPT_WAIT;
-        #[cfg(windows)]
-        let mut policy_changed = false;
         let accepted = loop {
             tokio::select! {
                 result = &mut accepted_rx => break result.ok().flatten(),
                 _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
-                    #[cfg(windows)]
-                    if !self.upgrade_mode_current(mode) || self.audio.status.quality_revision.load(Ordering::Acquire) != revision {
-                        policy_changed = true;
-                    }
                     if tokio::time::Instant::now() >= accept_deadline {
                         // The engine may have answered just as the wait expired.
                         break finish_upgrade_wait(&mut accepted_rx);
@@ -5662,16 +5656,13 @@ impl Backend {
         let Some(order) = accepted else {
             self.end_pending_commit(pending);
             shared.cancel();
-            // A transient route/quality change while the engine opened its output can
-            // reject the command even if the policy has since returned; ask for one
-            // settled re-evaluation instead of leaving the song on the old copy.
+            // The engine can reject for a route flip it saw at command time that
+            // reverted before this check, leaving every policy signal unchanged,
+            // so every rejection asks for one settled re-evaluation instead of
+            // only the ones the signals catch; `mark_cancelled` stays scoped to
+            // the applied policy, and non-Windows modes no-op.
             #[cfg(windows)]
-            if policy_changed
-                || !self.upgrade_mode_current(mode)
-                || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
-            {
-                self.windows_note_cancelled(generation, video_id, mode, revision);
-            }
+            self.windows_note_cancelled(generation, video_id, mode, revision);
             log::info!("{video_id}: the audio engine didn't take the upgrade, or couldn't open its output; keeping the playing copy");
             return InstallOutcome::Finished(false);
         };
